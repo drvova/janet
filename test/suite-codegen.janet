@@ -417,6 +417,62 @@
           (string/format "%v: %n" caller (find |(not= ;$) (map tuple interpreted results))))
   (assert (or (find |(not (empty? $)) ((disasm caller) :defs)) (> (length (codegen/code caller)) before)) "inlined functions"))
 
+# Operators and data structures as functions
+(def operator-callers
+  '[(fn caller [f n b] (var s 0) (for i 0 n (set s (f i b))) s)
+    (fn caller [f n b] (def g (fn [x y] (f x y))) (var s nil) (for i 0 n (set s [(g i b) (f b i)])) s)
+    (fn caller [f n b] (var s b) (for i 0 n (set s (f s i))) s)])
+(def operators [+ - * / div mod % band bor bxor blshift brshift brushift < > <= >= = not= get in compare max min])
+(def lookup-callers
+  '[(fn caller [f n] (var s 0) (for i 0 n (set s (f (% i 3)))) s)
+    (fn caller [f n] (def g (fn [x] (f x))) (var s 0) (for i 0 n (set s [(g 1) (g 0)])) s)
+    (fn caller [f n] (def g (fn [k] (k 1))) (var s 0) (for i 0 n (set s (g f))) s)
+    (fn caller [f n] (def g (fn [k] (def r (k 1)) [r])) (var s 0) (for i 0 n (set s (g f))) s)])
+(defn check-warm [form arguments & warm-ups]
+  (def results
+    (map (fn [caller]
+           (each arguments warm-ups (protect (caller ;arguments)))
+           (seq [a :in arguments] (map mask-addresses (map |(string/format "%n" $) (failure caller ;a)))))
+         (pair form)))
+  (each [want got a] (map tuple ;results arguments)
+    (assert (deep= want got) (string/format "%n with %n: %n %n" form a want got))))
+(each form operator-callers
+  (each f operators
+    (check-warm form (seq [other :in [f + :key] b :in [1 0 2.5 math/nan nil "a" (int/u64 3) [1 2]]] [other 3 b]) [f 3000 1])))
+(def data [[4 5 6] @[4 5 6] {0 1 1 2 2 3} @{0 1 1 2} (table/setproto @{0 1} @{1 :proto 2 3})])
+(each form lookup-callers
+  (each f data
+    (check-warm form (seq [other :in [;data f [] @[1] @{} "text" @"buffer" :key 'symbol nil 1 (int/s64 1) inc length type]] [other 3]) [f 3000]))
+  (check-warm form (seq [other :in data] [other 3]) [inc 3000] [first 3000] [[4 5 6] 3000]))
+(let [caller (pair '(fn caller [f n] (var s 0) (for i 0 n (set s (f i 1))) s))
+      results (map (fn [caller]
+                     (caller + 3000)
+                     (seq [limit :range [5 60]]
+                       (def fib (fiber/new (fn [] (caller + 3)) :e))
+                       (fiber/setmaxstack fib limit)
+                       (def result (resume fib))
+                       [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
+  (assert (deep= ;results) "stack limit with operators"))
+(let [caller (pair '(fn caller [f n] (def g (fn [k] (k 0))) (var s 0) (for i 0 n (set s (g f))) s))
+      results (map (fn [caller]
+                     (caller [1] 3000) (caller [1] 3000)
+                     (seq [limit :range [5 60]]
+                       (def fib (fiber/new (fn [] (caller [1] 3)) :e))
+                       (fiber/setmaxstack fib limit)
+                       (def result (resume fib))
+                       [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
+  (assert (deep= ;results) "stack limit with data"))
+
+# Interrupts of loops with inlined calls
+(each callee [inc + (eval '(fn callee [x &] x)) (eval '(fn callee [x] (+ x 1)))]
+  (def arguments (if (= callee +) '[i 1] '[i]))
+  (each caller [~(fn [f] (var i 0) (while true (set i (f ,;arguments)) (if (< i 0) (break))) i)
+                ~(fn [f] (var i 0) (while true (set i (,callee ,;arguments)) (if (= i nil) (set i 0))) i)]
+    (def compiled (codegen/compile (eval caller)))
+    (def spinner (coro (compiled callee)))
+    (ev/deadline 0.02 nil spinner true)
+    (assert-error "deadline interrupts inlined code" (resume spinner))))
+
 # Whatever a call checks can change after inlining as well
 (let [caller (codegen/compile (eval '(fn [f n y] (var s 0) (for i 0 n (+= s (f i y))) [s y])))
       callee (eval '(fn callee [a b] (+ a b)))
