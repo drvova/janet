@@ -207,6 +207,77 @@
   (assert false failure)
   (assert true "random loops"))
 
+# Known callees, which can change their minds
+(check-same '(do (defn callee [a b] (def c (+ a b)) (if (> c 10) :big [c (type nil)])) (fn [x] [(callee x 1) (callee 1 x)]))
+            [1] [20] ["a"])
+(check-same '(do (defn callee [a] a) (fn [& args] (callee ;args))) [] [1] [1 2])
+(check-same '(fn self [n] (if (= n 0) [] [n ;(self (- n 1))])) [5])
+(check-same '(fn self [n a b c] (def d (+ a b)) (if (= n 0) [a b c d] (self (- n 1) b c d))) [0 1 2 3] [9 1 2 3])
+(check-same '(fn self [n a b] (def f (fn [] [n a])) (if (= n 0) (f) (self (- n 1) (f) a))) [5 1 2])
+(check-same '(fn self [n] (var f self) (if (= n 0) :end (do (if (= n 2) (set f (fn [x] [:other x]))) (f (- n 1))))) [1] [5])
+(check-same '(fn self [n & more] (if (= n 0) more (self (- n 1) n ;more))) [4])
+(check-same '(do (defn ev? [n self other] (if (= n 0) true (other (- n 1) other self)))
+                 (defn od? [n self other] (if (= n 0) false (other (- n 1) other self)))
+                 (fn [n] (ev? n ev? od?)))
+            [10] [11] [1000])
+(check-same '(do (defn wide [a b c d e f g h] (def x (+ a h)) [a b c d e f g h x]) (defn small [x] (wide x 2 3 4 5 6 7 8)) (fn [x] [(small x) x])) [1])
+(def callee-b (codegen/compile (eval '(fn callee-b [x] (* x 2)))))
+(def caller-b (codegen/compile (eval ~(fn [x] (+ 1 (,callee-b x))))))
+(assert (= 7 (caller-b 3)) "known callee")
+(def negate-b (codegen/compile (eval '(fn negate-b [x] (- x)))))
+(def first-of-2 (codegen/compile (eval '(fn first-of-2 [x y] x))))
+(def fail-b (codegen/compile (eval '(fn fail-b [x] (error x)))))
+(check-same ~(fn [x] ((if (> x 0) ,callee-b ,negate-b) x)) [1] [-1])
+(check-same ~(fn [x] ((if (> x 0) ,negate-b ,callee-b) x)) [1] [-1])
+# The compiler checks the arity of constants, unless there is a splice
+(check-same ~(fn [x] (def y (,callee-b ;[x x])) y) [1])
+(check-same ~(fn [x] (def y (,first-of-2 ;[x])) y) [1])
+(check-same ~(fn [x] (,callee-b ;[])) [1])
+(check-same ~(fn [x] (,first-of-2 ;[x 1 2])) [1])
+(check-same '(fn self [x y] (def z (self x)) z) [1 2])
+(check-same '(fn self [x y] (self x)) [1 2])
+
+# Reused frames are marked as such
+(each form [~(fn [x] (,fail-b x)) '(fn self [x] (if (= x 0) (error :end) (self (- x 1))))]
+  (def f (codegen/compile (eval form)))
+  (def failing (fiber/new (fn [] (def y (f 3)) y) :e))
+  (resume failing)
+  (assert (= :error (fiber/status failing)) "error after tail call")
+  (assert (get (first (debug/stack failing)) :tail) "tail call flag"))
+
+# Slots start as nil, even if the stack has old values
+(def unset-slot (codegen/compile (asm '{:arity 1 :min-arity 1 :max-arity 1 :slotcount 6 :bytecode @[(ret 5)]})))
+(def fill-slots (codegen/compile (eval '(fn [x] (def a [x]) (def b [a]) (def c [b]) (def d [c]) (def e [d]) (def f [e]) [a b c d e f]))))
+(check-same ~(fn [x] (def y (,fill-slots x)) (def z (,unset-slot x)) z) [1])
+(check-same ~(fn [x] (def y (,fill-slots x)) (,unset-slot x)) [1])
+
+# The stack limit holds even if the stack has space left
+(defn depth-limit [recurse]
+  (def depth @[0])
+  (def limited (fiber/new (fn [] (recurse depth 1000) (fiber/setmaxstack (fiber/current) 500) (put depth 0 0) (recurse depth 1000)) :e))
+  (def message (resume limited))
+  [message (in depth 0)])
+(let [form '(fn self [depth n] (put depth 0 (+ 1 (in depth 0))) (if (> n 0) (+ 1 (self depth (- n 1))) 0))
+      expected (depth-limit (eval form))]
+  (assert (= "stack overflow" (first expected)) "stack limit reached")
+  (assert (= expected (depth-limit (codegen/compile (eval form)))) "stack limit"))
+
+(debug/fbreak callee-b 0)
+(def broken (fiber/new (fn [] (caller-b 3)) :d))
+(resume broken)
+(assert (= :debug (fiber/status broken)) "breakpoint in known callee")
+(assert (= 7 (resume broken)) "continue known callee")
+(debug/unfbreak callee-b 0)
+(let [err @""]
+  (with-dyns [:err err] (trace callee-b) (assert (= 7 (caller-b 3))) (untrace callee-b))
+  (assert (string/find "callee-b 3" err) "trace known callee"))
+(def self-break (codegen/compile (eval '(fn self [n f] (if (= n 2) (f)) (if (= n 0) 0 (+ 1 (self (- n 1) f)))))))
+(def recursing (fiber/new (fn [] (self-break 4 (fn [] (debug/fbreak self-break 0)))) :d))
+(resume recursing)
+(assert (= :debug (fiber/status recursing)) "breakpoint set during recursion")
+(debug/unfbreak self-break 0)
+(assert (= 4 (resume recursing)) "continue recursion")
+
 # Closures, on and off the stack
 (check-same '(fn [n]
                (var x 0)
@@ -348,9 +419,25 @@
 # Automatic compilation
 (codegen/auto true)
 (assert (= true (codegen/auto)) "auto is on")
-(assert (codegen/code (eval '(fn [x] x))) "auto compiles")
+(def once (eval '(fn [x] (+ x 1))))
+(def looping (eval '(fn [n] (var s 0) (for i 0 n (+= s i)) s)))
+(assert (nil? (codegen/code once)) "auto waits for calls")
+(once 1)
+(assert (nil? (codegen/code once)) "auto ignores one call")
+(once 1)
+(assert (codegen/code once) "auto compiles after two calls")
+(looping 1)
+(assert (codegen/code looping) "auto compiles loops at once")
+(assert (= 3 (once 2) (looping 3)) "auto result")
+(filter odd? (range 9))
+(assert (codegen/code filter) "auto compiles core library")
+(def fiber-body (eval '(fn [] (for i 0 3 (yield i)))))
+(assert (deep= @[0 1 2] (seq [x :in (fiber/new fiber-body :yi)] x)) "auto with fiber")
+(assert (codegen/code fiber-body) "auto compiles fiber")
 (codegen/auto false)
-(assert (nil? (codegen/code (eval '(fn [x] x)))) "auto is off")
+(def not-compiled (eval '(fn [x] x)))
+(repeat 3 (not-compiled 1))
+(assert (nil? (codegen/code not-compiled)) "auto is off")
 
 # Compiling in another thread, and in a sandbox
 (def thread-chan (ev/thread-chan 1))

@@ -162,13 +162,14 @@ struct JanetVM {
     uint32_t sandbox_flags;
 
     /* Machine code generation. The stubs are mapped upon first use. */
-    int codegen_auto; /* Compile all new functions */
+    int codegen_auto; /* Compile functions when they are called */
     void *codegen_stubs;
     size_t codegen_stubs_size;
     void *codegen_exit;
     void *codegen_call;
     void *codegen_return;
     void *codegen_tailcall;
+    void *codegen_collect;
 
     /* Random number generator */
     JanetRNG rng;

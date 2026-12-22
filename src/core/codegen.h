@@ -55,8 +55,8 @@ struct JanetMachineCode {
  * any of them stays interpreted, which is always safe. */
 int janet_codegen_compile(JanetFuncDef *def);
 
-/* Hook for the bytecode compiler, for when automatic compilation is on. */
-void janet_codegen_toplevel(JanetFuncDef *thunk);
+/* Set in the gc flags of a funcdef once it was called with automatic compilation */
+#define JANET_FUNCDEF_GCFLAG_CALLED (1 << 16)
 
 /* Make the interpreter run def until the next janet_codegen_compile. The code
  * is kept because it may be running at the moment. */
@@ -74,6 +74,10 @@ void janet_codegen_deinit(void);
  * return, the interpreter must continue at the pc stored in the current frame,
  * which might be a different frame. */
 void janet_codegen_run(JanetFiber *fiber, const uint32_t *pc);
+
+/* Compile a funcdef that is about to run if that seems worthwhile. Only for use
+ * with automatic compilation, and if there is no machine code yet. */
+void janet_codegen_called(JanetFuncDef *def);
 
 /* Address that continues the current frame at its stored pc, be it in compiled
  * code or by leaving to the interpreter. */

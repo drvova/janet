@@ -3,7 +3,7 @@ All notable changes to this project will be documented in this file.
 
 ## 1.43.2
 - Add the `codegen/` module to compile functions to x86-64 machine code at runtime. Compile single functions with
-  `codegen/compile`, or everything with `codegen/auto` or the new `-g` (`--codegen`) flag.
+  `codegen/compile`, or all that are in use with `codegen/auto` or the new `-g` (`--codegen`) flag.
   Loops are specialized for numbers, which are kept in registers.
 - Fix garbage value in the error message for bitwise operators with a right hand side out of range.
 - Give `loop` an `:into` to specify where to accumulate: `(let [arr @[1 2 3]] (loop [:into arr x :range [4 7]] x) arr)`

@@ -23,7 +23,6 @@
 #ifndef JANET_AMALG
 #include "features.h"
 #include <janet.h>
-#include "codegen.h"
 #include "compile.h"
 #include "emit.h"
 #include "vector.h"
@@ -1294,7 +1293,6 @@ JanetCompileResult janet_compile_lint(Janet source,
         JanetFuncDef *def = janetc_pop_funcdef(&c, janet_cstring("thunk"));
         janet_def_addflags(def);
         janet_bytecode_optimize(def, c.optimize);
-        janet_codegen_toplevel(def);
         c.result.funcdef = def;
     } else {
         c.result.error_mapping = c.current_mapping;

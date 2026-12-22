@@ -104,8 +104,12 @@
         vm_restore(); \
     } \
 } while (0)
+#define vm_auto_compile(func) do { \
+    if (janet_vm.codegen_auto && !(func)->def->machine_code) janet_codegen_called((func)->def); \
+} while (0)
 #else
 #define vm_enter_compiled()
+#define vm_auto_compile(func)
 #endif
 
 /* Handle certain errors in main vm loop */
@@ -846,6 +850,7 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
 #ifdef JANET_CODEGEN
     /* A function with a breakpoint has no active machine code, so
      * JANET_FIBER_BREAKPOINT needs no special care here. */
+    if (pc == func->def->bytecode) vm_auto_compile(func);
     if (func->def->machine_code && func->def->machine_code->active) {
         fiber->flags &= ~JANET_FIBER_FLAG_MASK;
         vm_enter_compiled();
@@ -1204,6 +1209,7 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             stack = fiber->data + fiber->frame;
             pc = func->def->bytecode;
             maybe_collect();
+            vm_auto_compile(func);
             vm_enter_compiled();
             vm_next();
         } else if (janet_checktype(callee, JANET_CFUNCTION)) {
@@ -1246,6 +1252,7 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             stack = fiber->data + fiber->frame;
             pc = func->def->bytecode;
             maybe_collect();
+            vm_auto_compile(func);
             vm_enter_compiled();
             vm_next();
         } else {
@@ -1617,6 +1624,7 @@ static void *vm_op_enter_function(JanetFiber *fiber, uint32_t *pc, Janet callee,
                      callee, n, n == 1 ? "" : "s", func->def->arity);
     }
     maybe_collect();
+    vm_auto_compile(func);
     return janet_codegen_continue(fiber);
 }
 

@@ -5058,7 +5058,7 @@
                --expression (-E) code arguments... : Evaluate an expression as a short-fn with arguments
                --debug (-d)            : Set the debug flag in the REPL
                --repl (-r)             : Enter the REPL after running all scripts
-               --codegen (-g)          : Compile functions to machine code instead of bytecode
+               --codegen (-g)          : Compile functions to machine code when they are called
                --noprofile (-R)        : Disables loading profile.janet when JANET_PROFILE is present
                --persistent (-p)       : Keep on executing if there is a top-level error (persistent)
                --quiet (-q)            : Hide logo (quiet)

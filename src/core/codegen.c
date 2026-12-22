@@ -72,6 +72,7 @@ typedef enum {
 
 /* Condition codes. Flipping the lowest bit negates the condition. */
 typedef enum {
+    CC_B = 0x2,
     CC_AE = 0x3,
     CC_E = 0x4,
     CC_NE = 0x5,
@@ -114,6 +115,7 @@ typedef struct {
 
 typedef struct {
     JanetFuncDef *def;
+    const JanetMachineCode *machine_code; /* That is going to have the code */
     uint8_t *code;
     size_t count;
     size_t capacity;
@@ -529,13 +531,6 @@ static void cg_branch(Codegen *c, Cond cc, int32_t pc, int32_t target) {
     cg_jump_to_instruction(c, cc, pc, target);
 }
 
-/* Go to a stub that changes the current frame, with pc in rsi. This never comes
- * back here directly, as doing so may free the running code. */
-#define CG_TRANSFER(c, pc, stub) do { \
-    cg_load_pc((c), RSI, (pc)); \
-    cg_op_rm((c), CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, stub)); \
-} while (0)
-
 /* Compiled comparisons are most often followed by a jump on their result */
 static int cg_is_fused_jump(Codegen *c, int32_t pc) {
     uint32_t *bytecode = c->def->bytecode;
@@ -748,6 +743,347 @@ static void cg_compare_equality(Codegen *c, int32_t pc, Cond cc) {
     cg_finish_comparison(c, pc, cc);
 }
 
+/* What an instruction does to its slots, as far as numbers are concerned. Slots
+ * are -1 if there are none. */
+typedef struct {
+    int32_t operands[2]; /* Need to be numbers for the fast path, which checks that */
+    int32_t written;
+    int32_t moved;       /* Slot that written is a copy of */
+    int is_number;       /* written is a number, at least after the fast path */
+} Effects;
+
+static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
+    Effects e = { { -1, -1 }, (int32_t) CG_IA(instr), -1, 0 };
+    switch (CG_OPCODE(instr)) {
+        default:
+            break;
+        case JOP_ADD:
+        case JOP_SUBTRACT:
+        case JOP_MULTIPLY:
+        case JOP_DIVIDE:
+        case JOP_DIVIDE_FLOOR:
+        case JOP_MODULO:
+        case JOP_REMAINDER:
+        case JOP_BAND:
+        case JOP_BOR:
+        case JOP_BXOR:
+        case JOP_SHIFT_LEFT:
+        case JOP_SHIFT_RIGHT:
+            e.is_number = 1;
+        /* fallthrough */
+        case JOP_GREATER_THAN:
+        case JOP_GREATER_THAN_EQUAL:
+        case JOP_LESS_THAN:
+        case JOP_LESS_THAN_EQUAL:
+            e.operands[0] = CG_IB(instr);
+            e.operands[1] = CG_IC(instr);
+            break;
+        case JOP_ADD_IMMEDIATE:
+        case JOP_SUBTRACT_IMMEDIATE:
+        case JOP_MULTIPLY_IMMEDIATE:
+        case JOP_DIVIDE_IMMEDIATE:
+        case JOP_SHIFT_LEFT_IMMEDIATE:
+        case JOP_SHIFT_RIGHT_IMMEDIATE:
+            e.is_number = 1;
+        /* fallthrough */
+        case JOP_GREATER_THAN_IMMEDIATE:
+        case JOP_LESS_THAN_IMMEDIATE:
+            e.operands[0] = CG_IB(instr);
+            break;
+        case JOP_BNOT:
+        case JOP_SHIFT_RIGHT_UNSIGNED:
+        case JOP_SHIFT_RIGHT_UNSIGNED_IMMEDIATE:
+        case JOP_COMPARE:
+        case JOP_LENGTH:
+            /* Always out of line, so a guard checks the result */
+            e.is_number = 1;
+            break;
+        case JOP_LOAD_INTEGER:
+            e.is_number = 1;
+            break;
+        case JOP_LOAD_CONSTANT:
+            e.is_number = (int32_t) CG_IE(instr) < def->constants_length &&
+                          janet_checktype(def->constants[CG_IE(instr)], JANET_NUMBER);
+            break;
+        case JOP_MOVE_NEAR:
+            e.moved = (int32_t) CG_IE(instr);
+            break;
+        case JOP_MOVE_FAR:
+            e.moved = (int32_t) CG_IA(instr);
+            e.written = (int32_t) CG_IE(instr);
+            break;
+        case JOP_LOAD_NIL:
+        case JOP_LOAD_TRUE:
+        case JOP_LOAD_FALSE:
+        case JOP_LOAD_SELF:
+        case JOP_MAKE_ARRAY:
+        case JOP_MAKE_BUFFER:
+        case JOP_MAKE_STRING:
+        case JOP_MAKE_STRUCT:
+        case JOP_MAKE_TABLE:
+        case JOP_MAKE_TUPLE:
+        case JOP_MAKE_BRACKET_TUPLE:
+            e.written = (int32_t) CG_ID(instr);
+            break;
+        case JOP_NOOP:
+        case JOP_ERROR:
+        case JOP_TYPECHECK:
+        case JOP_RETURN:
+        case JOP_RETURN_NIL:
+        case JOP_TAILCALL:
+        case JOP_JUMP:
+        case JOP_JUMP_IF:
+        case JOP_JUMP_IF_NOT:
+        case JOP_JUMP_IF_NIL:
+        case JOP_JUMP_IF_NOT_NIL:
+        case JOP_SET_UPVALUE:
+        case JOP_PUSH:
+        case JOP_PUSH_2:
+        case JOP_PUSH_3:
+        case JOP_PUSH_ARRAY:
+        case JOP_PUT:
+        case JOP_PUT_INDEX:
+            e.written = -1;
+            break;
+    }
+    return e;
+}
+
+/* Jumps to a slow path that follows later on */
+typedef struct {
+    size_t positions[16];
+    int count;
+} SlowJumps;
+
+static void cg_slow_if(Codegen *c, SlowJumps *slow, Cond cc) {
+    janet_assert(slow->count < 16, "too many jumps");
+    slow->positions[slow->count++] = cg_jump_start(c, cc);
+}
+
+static void cg_slow_here(Codegen *c, SlowJumps *slow) {
+    for (int i = 0; i < slow->count; i++) cg_jump_here(c, slow->positions[i]);
+}
+
+/* Load the active machine code of the funcdef in def, or take the slow path */
+static void cg_load_machine_code(Codegen *c, SlowJumps *slow, Reg mc, Reg def) {
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, mc, def, CG_FIELD(JanetFuncDef, machine_code));
+    cg_op_rr(c, CG_W | CG_TEST, mc, mc);
+    cg_slow_if(c, slow, CC_E);
+    cg_cmp_mem_imm(c, mc, CG_FIELD(JanetMachineCode, active), 0);
+    cg_slow_if(c, slow, CC_E);
+}
+
+/* What is known about a callee when compiling a call */
+typedef enum {
+    CALLEE_ANY,
+    CALLEE_CONSTANT, /* A function in the constants of the caller */
+    CALLEE_SELF      /* The function that contains the call */
+} CalleeKind;
+
+/* JOP_CALL and JOP_TAILCALL for a compiled function without variable arguments,
+ * as in janet_fiber_funcframe and janet_fiber_funcframe_tail. Expects the callee
+ * as a value in rax, and pc in rsi.
+ *
+ * A callee that is known also needs a fixed arity. Jumps to slow happen before
+ * anything has changed, but clobber rax. */
+static void cg_call_function(Codegen *c, SlowJumps *slow, int tail, CalleeKind kind, const JanetFunction *constant) {
+    const Reg func = RAX, top = RCX, def = RDX, argc = RDI, mc = R8, args = R9, next_top = R10, data = R11;
+    const JanetFuncDef *known = kind == CALLEE_SELF ? c->def : kind == CALLEE_CONSTANT ? constant->def : NULL;
+#ifndef JANET_NO_INTERPRETER_INTERRUPT
+    cg_cmp_mem_imm(c, CG_VM, CG_FIELD(JanetVM, auto_suspend), 0);
+    cg_slow_if(c, slow, CC_NE);
+#endif
+
+    /* Get the function, and its active machine code */
+    if (kind == CALLEE_ANY) {
+        cg_split_pointer(c, func, RCX);
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_FUNCTION));
+        cg_slow_if(c, slow, CC_NE);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, def, func, CG_FIELD(JanetFunction, def));
+    } else {
+        /* Nothing guarantees that the slot still contains the known callee */
+        if (kind == CALLEE_SELF) {
+            cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_FUNCTION));
+            cg_op_rm(c, CG_W | 0x0B, RCX, CG_STACK, CG_FRAME(func)); /* or */
+        } else {
+            cg_mov_imm64(c, RCX, janet_nanbox_from_cpointer(constant, janet_nanbox_tag(JANET_FUNCTION)).u64);
+            cg_mov_imm64(c, def, (uint64_t)(uintptr_t) known);
+        }
+        cg_op_rr(c, CG_W | 0x39, RCX, func); /* cmp func, rcx */
+        cg_slow_if(c, slow, CC_NE);
+        if (kind == CALLEE_SELF) cg_op_rm(c, CG_W | CG_MOV_LOAD, func, CG_STACK, CG_FRAME(func));
+        else cg_mov_imm64(c, func, (uint64_t)(uintptr_t) constant);
+    }
+    cg_op_rm(c, CG_TEST_IMM, 0, func, CG_FIELD(JanetFunction, gc.flags));
+    cg_emit4(c, JANET_FUNCFLAG_TRACE);
+    cg_slow_if(c, slow, CC_NE);
+    if (kind == CALLEE_SELF) {
+        cg_mov_imm64(c, mc, (uint64_t)(uintptr_t) c->machine_code);
+        cg_cmp_mem_imm(c, mc, CG_FIELD(JanetMachineCode, active), 0);
+        cg_slow_if(c, slow, CC_E);
+    } else {
+        cg_load_machine_code(c, slow, mc, def);
+    }
+
+    /* Stack depth and arity */
+    cg_op_rm(c, CG_MOVSXD_LOAD, top, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_op_rm(c, CG_CMP_LOAD, top, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
+    cg_slow_if(c, slow, CC_G);
+    cg_op_rm(c, CG_MOVSXD_LOAD, args, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    if (known) {
+        cg_op_rr(c, 0x29, args, top); /* sub top, args */
+        cg_cmp_imm(c, top, known->arity);
+        cg_slow_if(c, slow, CC_NE);
+    } else {
+        cg_op_rm(c, CG_TEST_IMM, 0, def, CG_FIELD(JanetFuncDef, flags));
+        cg_emit4(c, JANET_FUNCDEF_FLAG_VARARG);
+        cg_slow_if(c, slow, CC_NE);
+        cg_op_rr(c, CG_MOV_STORE, top, argc);
+        cg_op_rr(c, 0x29, args, argc); /* sub argc, args */
+        cg_op_rm(c, CG_CMP_LOAD, argc, def, CG_FIELD(JanetFuncDef, min_arity));
+        cg_slow_if(c, slow, CC_L);
+        cg_op_rm(c, CG_CMP_LOAD, argc, def, CG_FIELD(JanetFuncDef, max_arity));
+        cg_slow_if(c, slow, CC_G);
+    }
+
+    /* Capacity, with 64 bit arithmetic to rule out overflow */
+    const Reg new_frame = tail ? RCX : args;
+    if (tail) {
+        cg_op_rm(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_CMP, CG_STACK, CG_FRAME(env));
+        cg_emit1(c, 0);
+        cg_slow_if(c, slow, CC_NE); /* captured variables */
+        cg_op_rm(c, CG_MOVSXD_LOAD, new_frame, CG_FIBER, CG_FIELD(JanetFiber, frame));
+    }
+    if (known) {
+        cg_op_rm(c, CG_W | CG_LEA, next_top, new_frame, known->slotcount + JANET_FRAME_SIZE);
+    } else {
+        cg_op_rm(c, CG_MOVSXD_LOAD, next_top, def, CG_FIELD(JanetFuncDef, slotcount));
+        cg_op_rx(c, CG_W | CG_LEA, next_top, next_top, new_frame, 0);
+        cg_op_rm(c, CG_W | CG_LEA, next_top, next_top, JANET_FRAME_SIZE);
+    }
+    cg_op_rm(c, CG_MOVSXD_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, capacity));
+    cg_op_rr(c, CG_W | 0x39, data, next_top); /* cmp next_top, data */
+    cg_slow_if(c, slow, CC_G);
+
+    /* Nothing has been changed until here. Set up the frame. */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, data));
+    cg_op_rx(c, CG_W | CG_LEA, data, data, args, 3); /* now the address of the arguments */
+    if (tail) {
+        cg_op_rm(c, CG_ALU_IMM8, 1, CG_STACK, CG_FRAME(flags)); /* or */
+        cg_emit1(c, JANET_STACKFRAME_TAILCALL);
+    } else {
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RSI, CG_STACK, CG_FRAME(pc));
+        cg_op_rr(c, CG_W | CG_MOV_STORE, data, CG_STACK);
+        cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+        cg_op_rm(c, CG_MOV_STORE, args, CG_FIBER, CG_FIELD(JanetFiber, frame));
+        cg_op_rm(c, CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(prevframe));
+        cg_mov_imm64(c, RCX, 0);
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(env));
+        cg_op_rm(c, CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(flags));
+    }
+    cg_op_rm(c, CG_MOV_STORE, next_top, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    cg_op_rm(c, CG_MOV_STORE, next_top, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, func, CG_STACK, CG_FRAME(func));
+    if (known) cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) known->bytecode);
+    else cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, def, CG_FIELD(JanetFuncDef, bytecode));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, CG_FRAME(pc));
+
+    /* Move arguments to the reused frame, and set all other slots to nil */
+    if (known) {
+        for (int32_t i = 0; tail && i < known->arity; i++) {
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, data, CG_SLOT(i));
+            cg_store_slot(c, (uint32_t) i, RAX);
+        }
+        cg_mov_imm64(c, RAX, janet_wrap_nil().u64);
+        for (int32_t i = known->arity; i < known->slotcount; i++) cg_store_slot(c, (uint32_t) i, RAX);
+    } else {
+        const Reg i = RCX, end = R9;
+        for (int fill = !tail; fill < 2; fill++) {
+            if (fill) {
+                cg_mov_imm64(c, RAX, janet_wrap_nil().u64);
+                cg_op_rr(c, CG_MOV_STORE, argc, i);
+                cg_op_rm(c, CG_MOVSXD_LOAD, end, def, CG_FIELD(JanetFuncDef, slotcount));
+            } else {
+                cg_mov_imm64(c, i, 0);
+                cg_op_rr(c, CG_MOV_STORE, argc, end);
+            }
+            size_t check = cg_jump_start(c, CC_ALWAYS);
+            size_t loop = c->count;
+            if (!fill) cg_op_rx(c, CG_W | CG_MOV_LOAD, RAX, data, i, 3);
+            cg_op_rx(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, i, 3);
+            cg_op_rm(c, CG_W | CG_LEA, i, i, 1);
+            cg_jump_here(c, check);
+            cg_op_rr(c, CG_W | 0x39, end, i); /* cmp i, end */
+            cg_jump_patch(c, cg_jump_start(c, CC_L), loop);
+        }
+    }
+
+    /* Start the function, unless it is time to collect garbage */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    size_t start = cg_jump_start(c, CC_B);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_collect));
+    cg_jump_here(c, start);
+    if (kind == CALLEE_SELF) {
+        cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, 0);
+    } else {
+        cg_op_rm(c, CG_MOV_LOAD, RAX, mc, CG_FIELD(JanetMachineCode, offsets));
+        cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, mc, CG_FIELD(JanetMachineCode, code));
+        cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
+    }
+}
+
+/* Limits on the size of calls to known functions */
+#define CG_KNOWN_CALL_DISTANCE 256
+#define CG_KNOWN_CALL_ARITY 16
+#define CG_KNOWN_CALL_LOCALS 32
+
+/* Find out what a call most likely calls, by looking for the closest previous
+ * instruction that sets the callee. */
+static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t slot, const JanetFunction **constant) {
+    int32_t end = pc > CG_KNOWN_CALL_DISTANCE ? pc - CG_KNOWN_CALL_DISTANCE : 0;
+    for (int32_t i = pc - 1; i >= end; i--) {
+        uint32_t instr = def->bytecode[i];
+        if (cg_effects(def, instr).written != (int32_t) slot) continue;
+        const JanetFuncDef *callee = def;
+        CalleeKind kind = CALLEE_SELF;
+        if (CG_OPCODE(instr) == JOP_LOAD_CONSTANT) {
+            if ((int32_t) CG_IE(instr) >= def->constants_length) return CALLEE_ANY;
+            Janet value = def->constants[CG_IE(instr)];
+            if (!janet_checktype(value, JANET_FUNCTION)) return CALLEE_ANY;
+            *constant = janet_unwrap_function(value);
+            callee = (*constant)->def;
+            kind = CALLEE_CONSTANT;
+        } else if (CG_OPCODE(instr) != JOP_LOAD_SELF) {
+            return CALLEE_ANY;
+        }
+        if ((callee->flags & JANET_FUNCDEF_FLAG_VARARG) ||
+                callee->min_arity != callee->arity ||
+                callee->max_arity != callee->arity ||
+                callee->arity > CG_KNOWN_CALL_ARITY ||
+                callee->slotcount - callee->arity > CG_KNOWN_CALL_LOCALS) return CALLEE_ANY;
+        return kind;
+    }
+    return CALLEE_ANY;
+}
+
+static void cg_call(Codegen *c, int32_t pc, int tail) {
+    uint32_t instr = c->def->bytecode[pc];
+    uint32_t slot = tail ? CG_ID(instr) : CG_IE(instr);
+    const JanetFunction *constant = NULL;
+    CalleeKind kind = cg_find_callee(c->def, pc, slot, &constant);
+    cg_load_slot(c, RAX, slot);
+    cg_load_pc(c, RSI, pc);
+    if (kind != CALLEE_ANY) {
+        SlowJumps slow = { {0}, 0 };
+        cg_call_function(c, &slow, tail, kind, constant);
+        cg_slow_here(c, &slow);
+        cg_load_slot(c, RAX, slot);
+    }
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM,
+             tail ? CG_FIELD(JanetVM, codegen_tailcall) : CG_FIELD(JanetVM, codegen_call));
+}
+
 static void cg_compile_instruction(Codegen *c, int32_t pc) {
     JanetFuncDef *def = c->def;
     uint32_t instr = def->bytecode[pc];
@@ -766,14 +1102,14 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_jump_to(c, CC_NE, TO_INTERPRETER, pc);
             if (CG_OPCODE(instr) == JOP_RETURN) cg_load_slot(c, RAX, CG_ID(instr));
             else cg_mov_imm64(c, RAX, janet_wrap_nil().u64);
-            CG_TRANSFER(c, pc, codegen_return);
+            cg_load_pc(c, RSI, pc);
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_return));
             break;
         case JOP_CALL:
-            cg_load_slot(c, RAX, CG_IE(instr));
-            CG_TRANSFER(c, pc, codegen_call);
+            cg_call(c, pc, 0);
             break;
         case JOP_TAILCALL:
-            CG_TRANSFER(c, pc, codegen_tailcall);
+            cg_call(c, pc, 1);
             break;
         case JOP_ADD_IMMEDIATE:
             cg_arithmetic(c, pc, CG_ADDSD, 1);
@@ -995,110 +1331,12 @@ static void cg_stub_transfer(Codegen *c, void *(*fn)(JanetFiber *, uint32_t *)) 
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
 }
 
-/* Jumps within a stub to its slow path */
-typedef struct {
-    size_t positions[16];
-    int count;
-} SlowJumps;
-
-static void cg_slow_if(Codegen *c, SlowJumps *slow, Cond cc) {
-    janet_assert(slow->count < 16, "too many jumps in stub");
-    slow->positions[slow->count++] = cg_jump_start(c, cc);
-}
-
-static void cg_slow_here(Codegen *c, SlowJumps *slow) {
-    for (int i = 0; i < slow->count; i++) cg_jump_here(c, slow->positions[i]);
-}
-
-/* Load the active machine code of the funcdef in def, or take the slow path */
-static void cg_load_machine_code(Codegen *c, SlowJumps *slow, Reg mc, Reg def) {
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, mc, def, CG_FIELD(JanetFuncDef, machine_code));
-    cg_op_rr(c, CG_W | CG_TEST, mc, mc);
-    cg_slow_if(c, slow, CC_E);
-    cg_cmp_mem_imm(c, mc, CG_FIELD(JanetMachineCode, active), 0);
-    cg_slow_if(c, slow, CC_E);
-}
-
-/* JOP_CALL, with the callee in rax and pc in rsi. This is
- * janet_fiber_funcframe for a compiled function without variable arguments, and
- * leaves all other cases to janet_vm_op_call. */
-static void cg_stub_call(Codegen *c) {
+/* Calls with any callee in rax, and pc in rsi */
+static void cg_stub_call(Codegen *c, int tail) {
     SlowJumps slow = { {0}, 0 };
-    const Reg func = RAX, def = RDX, top = RCX, mc = R8, frame = R9, next_top = R10, data = R11;
-#ifndef JANET_NO_INTERPRETER_INTERRUPT
-    cg_cmp_mem_imm(c, CG_VM, CG_FIELD(JanetVM, auto_suspend), 0);
-    cg_slow_if(c, &slow, CC_NE);
-#endif
-    cg_split_pointer(c, func, RCX);
-    cg_cmp_imm(c, RCX, CG_TAG(JANET_FUNCTION));
-    cg_slow_if(c, &slow, CC_NE);
-    cg_op_rm(c, CG_TEST_IMM, 0, func, CG_FIELD(JanetFunction, gc.flags));
-    cg_emit4(c, JANET_FUNCFLAG_TRACE);
-    cg_slow_if(c, &slow, CC_NE);
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, def, func, CG_FIELD(JanetFunction, def));
-    cg_load_machine_code(c, &slow, mc, def);
-    cg_op_rm(c, CG_TEST_IMM, 0, def, CG_FIELD(JanetFuncDef, flags));
-    cg_emit4(c, JANET_FUNCDEF_FLAG_VARARG);
-    cg_slow_if(c, &slow, CC_NE);
-
-    /* Stack depth, then arity */
-    cg_op_rm(c, CG_MOVSXD_LOAD, top, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
-    cg_op_rm(c, CG_CMP_LOAD, top, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
-    cg_slow_if(c, &slow, CC_G);
-    cg_op_rm(c, CG_MOVSXD_LOAD, frame, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
-    cg_op_rr(c, CG_MOV_STORE, top, RDI);
-    cg_op_rr(c, 0x29, frame, RDI); /* sub edi, frame */
-    cg_op_rm(c, CG_CMP_LOAD, RDI, def, CG_FIELD(JanetFuncDef, min_arity));
-    cg_slow_if(c, &slow, CC_L);
-    cg_op_rm(c, CG_CMP_LOAD, RDI, def, CG_FIELD(JanetFuncDef, max_arity));
-    cg_slow_if(c, &slow, CC_G);
-
-    /* Capacity, with 64 bit arithmetic to rule out overflow */
-    cg_op_rm(c, CG_MOVSXD_LOAD, next_top, def, CG_FIELD(JanetFuncDef, slotcount));
-    cg_op_rm(c, CG_MOVSXD_LOAD, RDI, CG_FIBER, CG_FIELD(JanetFiber, capacity));
-    cg_op_rx(c, CG_W | CG_LEA, next_top, next_top, frame, 0);
-    cg_op_rm(c, CG_W | CG_LEA, next_top, next_top, JANET_FRAME_SIZE);
-    cg_op_rr(c, CG_W | 0x39, RDI, next_top); /* cmp next_top, rdi */
-    cg_slow_if(c, &slow, CC_G);
-
-    /* Nothing has been changed until here. Set unused slots to nil. */
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RSI, CG_STACK, CG_FRAME(pc));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, data));
-    cg_mov_imm64(c, RDI, janet_wrap_nil().u64);
-    size_t check = cg_jump_start(c, CC_ALWAYS);
-    size_t loop = c->count;
-    cg_op_rx(c, CG_W | CG_MOV_STORE, RDI, data, top, 3);
-    cg_op_rm(c, CG_W | CG_LEA, top, top, 1);
-    cg_jump_here(c, check);
-    cg_op_rr(c, CG_W | 0x39, next_top, top); /* cmp top, next_top */
-    cg_jump_patch(c, cg_jump_start(c, CC_L), loop);
-
-    /* Set up the frame */
-    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
-    cg_op_rm(c, CG_MOV_STORE, frame, CG_FIBER, CG_FIELD(JanetFiber, frame));
-    cg_op_rm(c, CG_MOV_STORE, next_top, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
-    cg_op_rm(c, CG_MOV_STORE, next_top, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
-    cg_op_rx(c, CG_W | CG_LEA, CG_STACK, data, frame, 3);
-    cg_op_rm(c, CG_W | CG_MOV_STORE, func, CG_STACK, CG_FRAME(func));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, def, CG_FIELD(JanetFuncDef, bytecode));
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, CG_FRAME(pc));
-    cg_op_rm(c, CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(prevframe));
-    cg_mov_imm64(c, RCX, 0);
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(env));
-    cg_op_rm(c, CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(flags));
-
-    /* Start the function, unless it is time to collect garbage */
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, next_collection));
-    cg_op_rm(c, CG_W | CG_CMP_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
-    size_t collect = cg_jump_start(c, CC_AE);
-    cg_op_rm(c, CG_MOV_LOAD, RAX, mc, CG_FIELD(JanetMachineCode, offsets));
-    cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, mc, CG_FIELD(JanetMachineCode, code));
-    cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
-
-    cg_jump_here(c, collect);
-    cg_stub_transfer(c, janet_vm_op_collect);
+    cg_call_function(c, &slow, tail, CALLEE_ANY, NULL);
     cg_slow_here(c, &slow);
-    cg_stub_transfer(c, janet_vm_op_call);
+    cg_stub_transfer(c, tail ? janet_vm_op_tailcall : janet_vm_op_call);
 }
 
 /* JOP_RETURN outside of entrance frames, with the value in rax and pc in rsi.
@@ -1170,11 +1408,13 @@ static int cg_ensure_stubs(void) {
     cg_emit_bytes(&c, restore, sizeof(restore));
 
     size_t call_offset = c.count;
-    cg_stub_call(&c);
+    cg_stub_call(&c, 0);
     size_t return_offset = c.count;
     cg_stub_return(&c);
     size_t tailcall_offset = c.count;
-    cg_stub_transfer(&c, janet_vm_op_tailcall);
+    cg_stub_call(&c, 1);
+    size_t collect_offset = c.count;
+    cg_stub_transfer(&c, janet_vm_op_collect);
 
     size_t mapped_size;
     uint8_t *code = cg_map_code(&c, &mapped_size);
@@ -1186,6 +1426,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_call = code + call_offset;
     janet_vm.codegen_return = code + return_offset;
     janet_vm.codegen_tailcall = code + tailcall_offset;
+    janet_vm.codegen_collect = code + collect_offset;
     return 1;
 }
 
@@ -1251,112 +1492,6 @@ static int cg_set_intersect(SlotSet *set, const SlotSet *other) {
         set->bits[i] &= other->bits[i];
     }
     return change != 0;
-}
-
-/* What an instruction does to its slots, as far as numbers are concerned. Slots
- * are -1 if there are none. */
-typedef struct {
-    int32_t operands[2]; /* Need to be numbers for the fast path, which checks that */
-    int32_t written;
-    int32_t moved;       /* Slot that written is a copy of */
-    int is_number;       /* written is a number, at least after the fast path */
-} Effects;
-
-static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
-    Effects e = { { -1, -1 }, (int32_t) CG_IA(instr), -1, 0 };
-    switch (CG_OPCODE(instr)) {
-        default:
-            break;
-        case JOP_ADD:
-        case JOP_SUBTRACT:
-        case JOP_MULTIPLY:
-        case JOP_DIVIDE:
-        case JOP_DIVIDE_FLOOR:
-        case JOP_MODULO:
-        case JOP_REMAINDER:
-        case JOP_BAND:
-        case JOP_BOR:
-        case JOP_BXOR:
-        case JOP_SHIFT_LEFT:
-        case JOP_SHIFT_RIGHT:
-            e.is_number = 1;
-        /* fallthrough */
-        case JOP_GREATER_THAN:
-        case JOP_GREATER_THAN_EQUAL:
-        case JOP_LESS_THAN:
-        case JOP_LESS_THAN_EQUAL:
-            e.operands[0] = CG_IB(instr);
-            e.operands[1] = CG_IC(instr);
-            break;
-        case JOP_ADD_IMMEDIATE:
-        case JOP_SUBTRACT_IMMEDIATE:
-        case JOP_MULTIPLY_IMMEDIATE:
-        case JOP_DIVIDE_IMMEDIATE:
-        case JOP_SHIFT_LEFT_IMMEDIATE:
-        case JOP_SHIFT_RIGHT_IMMEDIATE:
-            e.is_number = 1;
-        /* fallthrough */
-        case JOP_GREATER_THAN_IMMEDIATE:
-        case JOP_LESS_THAN_IMMEDIATE:
-            e.operands[0] = CG_IB(instr);
-            break;
-        case JOP_BNOT:
-        case JOP_SHIFT_RIGHT_UNSIGNED:
-        case JOP_SHIFT_RIGHT_UNSIGNED_IMMEDIATE:
-        case JOP_COMPARE:
-        case JOP_LENGTH:
-            /* Always out of line, so a guard checks the result */
-            e.is_number = 1;
-            break;
-        case JOP_LOAD_INTEGER:
-            e.is_number = 1;
-            break;
-        case JOP_LOAD_CONSTANT:
-            e.is_number = (int32_t) CG_IE(instr) < def->constants_length &&
-                          janet_checktype(def->constants[CG_IE(instr)], JANET_NUMBER);
-            break;
-        case JOP_MOVE_NEAR:
-            e.moved = (int32_t) CG_IE(instr);
-            break;
-        case JOP_MOVE_FAR:
-            e.moved = (int32_t) CG_IA(instr);
-            e.written = (int32_t) CG_IE(instr);
-            break;
-        case JOP_LOAD_NIL:
-        case JOP_LOAD_TRUE:
-        case JOP_LOAD_FALSE:
-        case JOP_LOAD_SELF:
-        case JOP_MAKE_ARRAY:
-        case JOP_MAKE_BUFFER:
-        case JOP_MAKE_STRING:
-        case JOP_MAKE_STRUCT:
-        case JOP_MAKE_TABLE:
-        case JOP_MAKE_TUPLE:
-        case JOP_MAKE_BRACKET_TUPLE:
-            e.written = (int32_t) CG_ID(instr);
-            break;
-        case JOP_NOOP:
-        case JOP_ERROR:
-        case JOP_TYPECHECK:
-        case JOP_RETURN:
-        case JOP_RETURN_NIL:
-        case JOP_TAILCALL:
-        case JOP_JUMP:
-        case JOP_JUMP_IF:
-        case JOP_JUMP_IF_NOT:
-        case JOP_JUMP_IF_NIL:
-        case JOP_JUMP_IF_NOT_NIL:
-        case JOP_SET_UPVALUE:
-        case JOP_PUSH:
-        case JOP_PUSH_2:
-        case JOP_PUSH_3:
-        case JOP_PUSH_ARRAY:
-        case JOP_PUT:
-        case JOP_PUT_INDEX:
-            e.written = -1;
-            break;
-    }
-    return e;
 }
 
 /* Get the instructions that can follow an instruction */
@@ -1634,6 +1769,7 @@ static int cg_compile_def(JanetFuncDef *def) {
     /* The first offset table stays with the machine code */
     JanetMachineCode *mc = janet_malloc(sizeof(JanetMachineCode) + length * sizeof(uint32_t));
     uint32_t *out_of_line = janet_malloc((TARGET_COUNT - 1) * length * sizeof(uint32_t));
+    c.machine_code = mc;
     c.needed = janet_calloc(length, 1);
     if (NULL == mc || NULL == out_of_line || NULL == c.needed) {
         JANET_OUT_OF_MEMORY;
@@ -1668,29 +1804,22 @@ int janet_codegen_compile(JanetFuncDef *def) {
     return ok;
 }
 
-void janet_codegen_toplevel(JanetFuncDef *thunk) {
-    if (!janet_vm.codegen_auto || (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT)) return;
-    /* A thunk runs only once, which is not worth it unless there is a loop */
-    int has_loop = 0;
-    for (int32_t i = 0; i < thunk->bytecode_length; i++) {
-        uint32_t instr = thunk->bytecode[i];
-        switch (CG_OPCODE(instr)) {
-            default:
-                break;
-            case JOP_JUMP:
-                has_loop |= CG_IDS(instr) <= 0;
-                break;
-            case JOP_JUMP_IF:
-            case JOP_JUMP_IF_NOT:
-            case JOP_JUMP_IF_NIL:
-            case JOP_JUMP_IF_NOT_NIL:
-                has_loop |= CG_IES(instr) <= 0;
-                break;
-        }
+static int cg_has_loop(const JanetFuncDef *def) {
+    for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
+        int32_t next[2];
+        int count = cg_successors(def, pc, next);
+        if (count && next[0] <= pc) return 1;
     }
-    if (has_loop) cg_compile_def(thunk);
-    for (int32_t i = 0; i < thunk->defs_length; i++)
-        janet_codegen_compile(thunk->defs[i]);
+    return 0;
+}
+
+void janet_codegen_called(JanetFuncDef *def) {
+    if (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT) return;
+    if (!(def->gc.flags & JANET_FUNCDEF_GCFLAG_CALLED)) {
+        def->gc.flags |= JANET_FUNCDEF_GCFLAG_CALLED;
+        if (!cg_has_loop(def)) return;
+    }
+    cg_compile_def(def);
 }
 
 void janet_codegen_deactivate(JanetFuncDef *def) {
@@ -1709,10 +1838,6 @@ void janet_codegen_free(JanetFuncDef *def) {
 int janet_codegen_compile(JanetFuncDef *def) {
     (void) def;
     return 0;
-}
-
-void janet_codegen_toplevel(JanetFuncDef *thunk) {
-    (void) thunk;
 }
 
 void janet_codegen_deactivate(JanetFuncDef *def) {
@@ -1778,8 +1903,9 @@ JANET_CORE_FN(cfun_codegen_code,
 
 JANET_CORE_FN(cfun_codegen_auto,
               "(codegen/auto &opt enable)",
-              "Set if the current thread compiles all new functions to machine code, "
-              "including those from `eval` and `import`. Off by default. Returns the current setting.") {
+              "Set if the current thread compiles functions to machine code when it calls them, "
+              "including those from the core library. As many functions run only once, those without a loop "
+              "are compiled upon their second call. Off by default. Returns the current setting.") {
     janet_arity(argc, 0, 1);
     if (argc == 1) {
         int enable = janet_getboolean(argv, 0);
