@@ -54,7 +54,10 @@
  * Most other calls count how often they run. After a while, the function gets
  * compiled again with a copy of whatever they call, which is used as long as the
  * callee has the same funcdef. This is what makes functions such as map fast.
- * Operators and data structures that are called with a key become single instructions. */
+ * Operators and data structures that are called with a key become single instructions.
+ *
+ * The garbage collector does not know about values in inlined code. It never runs
+ * there, but only once the outermost inlined function has returned. */
 
 #ifdef JANET_CODEGEN
 
@@ -137,6 +140,7 @@ typedef struct {
     int32_t is_tail;    /* If the call would replace the frame of the caller */
     int32_t base;       /* Slot of source at which the slots of def start */
     int32_t constants;  /* Index at which the constants of def start */
+    int32_t pushed;     /* The most values that are pushed at once */
     SlotSet nil_before; /* Slots that have to start as nil, as only some paths set them */
 } Inlined;
 
@@ -177,6 +181,9 @@ typedef struct {
     /* Inlining. The arrays are NULL if def is source. */
     int32_t *origins;                /* Per pc, the pc in source or in the inlined function */
     int32_t *sites;                  /* Per pc, 1 + the index in inlined, 0 for source, or CG_REPLACEMENT */
+    int32_t *pushed;                 /* Per pc, how many values its function has pushed */
+    int32_t pushed_count;            /* The same for instructions to add */
+    int has_makes;                   /* If inlined functions have added a CG_MAKE */
     SlotSet *unset;                  /* Per pc, slots of an inlined function without any value yet */
     Inlined *inlined;
     int32_t inlined_count;
@@ -414,6 +421,12 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 /* Go on with the next instruction if slot A contains a data structure that gives
  * the value for a key when it is called, or jump by E */
 #define CG_EXPECT_DATA (JOP_INSTRUCTION_COUNT + 5)
+
+/* Store a new data structure in slot A, from C values that start at slot B. The
+ * original instruction has its type. */
+#define CG_MAKE (JOP_INSTRUCTION_COUNT + 6)
+/* Collect garbage when it is time to */
+#define CG_COLLECT (JOP_INSTRUCTION_COUNT + 7)
 
 /* While a function is inlined whose identity is only known at runtime, it is in the
  * slot that would be the func of its frame */
@@ -1014,6 +1027,7 @@ static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
         case CG_EXPECT:
         case CG_EXPECT_DATA:
         case CG_PUSHED:
+        case CG_COLLECT:
         case JOP_NOOP:
         case JOP_ERROR:
         case JOP_TYPECHECK:
@@ -1633,6 +1647,7 @@ static void cg_check_inlined(Codegen *c, int32_t pc) {
             const Inlined *site = c->inlined + i;
             if (site->parent < 0 && site->call != c->inlined[first].call) break;
             int32_t site_top = site->base + site->def->slotcount + JANET_FRAME_SIZE;
+            site_top += site->pushed;
             if (site_top > top) top = site_top;
         }
         if (c->inlined[first].func) cg_check_functions(c, pc, first, otherwise);
@@ -1650,8 +1665,9 @@ static void cg_check_inlined(Codegen *c, int32_t pc) {
     cg_op_rm(c, CG_LEA, RCX, RAX, top);
     cg_op_rm(c, CG_CMP_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
     cg_jump_to_instruction(c, CC_G, pc, otherwise);
+    /* Regular calls might never need as much, and so not help with this */
     cg_op_rm(c, CG_CMP_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, capacity));
-    cg_jump_to_instruction(c, CC_G, pc, otherwise);
+    cg_jump_slow(c, CC_G, pc);
 }
 
 /* Set the frame pc of a function in the frame at CG_STACK */
@@ -1672,6 +1688,7 @@ static void cg_leave_inlined(Codegen *c, int32_t pc) {
     const JanetFuncDef *def = c->source;
     int32_t frame = 0;
     int32_t origin = c->origins[pc];
+    int32_t pushed = 0;
     cg_clear_slots(c, c->unset + pc);
     cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
     for (int32_t i = depth - 1; i >= 0; i--) {
@@ -1687,7 +1704,12 @@ static void cg_leave_inlined(Codegen *c, int32_t pc) {
             cg_load_slot(c, RDX, (uint32_t)(CG_FUNCTION_SLOT(site->base) - frame));
             cg_split_pointer(c, RDX, RAX);
         }
-        for (int32_t slot = 0; site->base != next_frame && slot < def->slotcount; slot++) {
+        int32_t length = def->slotcount;
+        if (i == 0) {
+            pushed = c->pushed[pc];
+            if (pushed) length += JANET_FRAME_SIZE + pushed;
+        }
+        for (int32_t slot = 0; site->base != next_frame && slot < length; slot++) {
             cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_STACK, CG_SLOT(site->base - frame + slot));
             cg_op_rm(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, CG_SLOT(next_frame - frame + slot));
         }
@@ -1706,6 +1728,7 @@ static void cg_leave_inlined(Codegen *c, int32_t pc) {
     cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
     cg_op_rm(c, CG_LEA, RCX, RCX, def->slotcount + JANET_FRAME_SIZE);
     cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    if (pushed) cg_op_rm(c, CG_LEA, RCX, RCX, pushed);
     cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
 
     /* Neither this address nor active can change before getting here */
@@ -1743,6 +1766,14 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_op_rm(c, CG_LEA, RCX, RCX, -CG_TAG(JANET_ARRAY));
             cg_cmp_imm(c, RCX, CG_TAG(JANET_STRUCT) - CG_TAG(JANET_ARRAY));
             cg_jump_to_instruction(c, CC_A, pc, pc + CG_IES(instr));
+            break;
+        case CG_MAKE:
+            cg_jump_slow(c, CC_ALWAYS, pc);
+            break;
+        case CG_COLLECT:
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, next_collection));
+            cg_op_rm(c, CG_W | CG_CMP_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+            cg_jump_slow(c, CC_AE, pc);
             break;
         case CG_PUSHED:
             cg_op_rm(c, CG_ALU_IMM, 0, CG_FIBER, CG_FIELD(JanetFiber, stacktop)); /* add */
@@ -2871,17 +2902,48 @@ static void cg_compile_instructions(Codegen *c, int specialize) {
     c->specialize = 0;
 }
 
-/* Call the out of line version of an instruction */
+static void cg_call_c(Codegen *c, uintptr_t address) {
+    cg_mov_imm64(c, RAX, (uint64_t) address);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+}
+
+/* If the slow path of an instruction is the same in inlined code */
+static int cg_has_own_slow_path(const Codegen *c, int32_t pc) {
+    uint32_t opcode = CG_OPCODE(c->def->bytecode[pc]);
+    return opcode == CG_INLINE || opcode == CG_MAKE || opcode == CG_COLLECT;
+}
+
+/* Run an instruction in C and continue with the next one, or get enough room on the
+ * stack for inlined code and start it again. */
 static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
+    uint32_t instr = c->def->bytecode[pc];
+    int32_t next = pc + 1;
     c->offsets[target][pc] = (uint32_t) c->count;
-    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
-    cg_load_pc(c, RSI, pc);
-    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(c->def->bytecode[pc])));
-    cg_reload_stack(c);
-    if (target == TO_LOOP_SLOW && cg_in_loop(c, pc + 1))
-        cg_jump_to(c, CC_ALWAYS, TO_LOOP_GUARD, pc + 1);
+    if (CG_OPCODE(instr) == CG_INLINE) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
+        cg_op_rr(c, CG_MOV_STORE, RCX, RSI);
+        cg_call_c(c, (uintptr_t) janet_fiber_grow);
+        cg_reload_stack(c);
+        next = pc;
+    } else if (CG_OPCODE(instr) == CG_MAKE) {
+        const JanetFuncDef *def = c->inlined[c->sites[pc] - 1].def;
+        cg_op_rm(c, CG_W | CG_LEA, RDI, CG_STACK, CG_SLOT(CG_IA(instr)));
+        cg_mov_imm64(c, RSI, CG_OPCODE(def->bytecode[c->origins[pc]]));
+        cg_op_rm(c, CG_W | CG_LEA, RDX, CG_STACK, CG_SLOT(CG_IB(instr)));
+        cg_mov_imm64(c, RCX, CG_IC(instr));
+        cg_call_c(c, (uintptr_t) janet_vm_make);
+    } else if (CG_OPCODE(instr) == CG_COLLECT) {
+        cg_call_c(c, (uintptr_t) janet_collect);
+    } else {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
+        cg_load_pc(c, RSI, pc);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(instr)));
+        cg_reload_stack(c);
+    }
+    if (target == TO_LOOP_SLOW && cg_in_loop(c, next))
+        cg_jump_to(c, CC_ALWAYS, TO_LOOP_GUARD, next);
     else
-        cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, pc + 1);
+        cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, next);
 }
 
 /* Check and load everything that specialized code takes for granted */
@@ -2907,7 +2969,8 @@ static void cg_compile_body(Codegen *c) {
 
     /* Out of line code, in an order such that nothing needs earlier parts */
     for (int32_t pc = 0; pc < length; pc++) {
-        if (cg_is_inlined(c, pc)) {
+        int has_own = cg_has_own_slow_path(c, pc);
+        if (cg_is_inlined(c, pc) && !has_own) {
             if (!(c->needed[pc] & (1 << TO_SLOW | 1 << TO_LOOP_SLOW | 1 << TO_INTERPRETER))) continue;
             offsets[TO_SLOW][pc] = (uint32_t) c->count;
             offsets[TO_LOOP_SLOW][pc] = (uint32_t) c->count;
@@ -2915,7 +2978,7 @@ static void cg_compile_body(Codegen *c) {
             cg_leave_inlined(c, pc);
             continue;
         }
-        if (cg_is_replacement(c, pc)) {
+        if (cg_is_replacement(c, pc) && !has_own) {
             if (!(c->needed[pc] & (1 << TO_SLOW | 1 << TO_LOOP_SLOW | 1 << TO_INTERPRETER))) continue;
             int32_t regular = pc;
             while (c->sites[regular]) regular++;
@@ -3310,10 +3373,13 @@ static int32_t cg_add_instruction(Codegen *c, uint32_t instr, int32_t origin, in
     c->origins = cg_grow(c->origins, &capacity, count, sizeof(int32_t));
     capacity = c->instruction_capacity;
     c->sites = cg_grow(c->sites, &capacity, count, sizeof(int32_t));
+    capacity = c->instruction_capacity;
+    c->pushed = cg_grow(c->pushed, &capacity, count, sizeof(int32_t));
     c->instruction_capacity = capacity;
     def->bytecode[pc] = instr;
     c->origins[pc] = origin;
     c->sites[pc] = site + 1;
+    c->pushed[pc] = c->pushed_count;
     return pc;
 }
 
@@ -3436,7 +3502,8 @@ static void cg_inline_operator(Codegen *c, uint32_t opcode, const JanetFuncDef *
                                int32_t parent, int32_t base, InlineReturn *ret) {
     int32_t index = cg_add_site(c, NULL, callee, call, parent, base);
     cg_add_instruction(c, CG_ENTER, 0, index);
-    cg_add_instruction(c, opcode | ret->result << 8 | (uint32_t) base << 16 | (uint32_t)(base + 1) << 24, origin, parent);
+    uint32_t operands = (uint32_t) base << 16 | (uint32_t)(base + 1) << 24;
+    cg_add_instruction(c, opcode | ret->result << 8 | operands, origin, parent);
     cg_add_return(c, ret, origin, parent);
 }
 
@@ -3483,11 +3550,66 @@ static int cg_inline_inner_call(Codegen *c, const InlineCall *call, int32_t orig
     return is_inlined;
 }
 
+static int cg_count_pushes(uint32_t instr) {
+    switch (CG_OPCODE(instr)) {
+        default:
+            return 0;
+        case JOP_PUSH:
+            return 1;
+        case JOP_PUSH_2:
+            return 2;
+        case JOP_PUSH_3:
+            return 3;
+    }
+}
+
+/* What an inlined function pushes for a new data structure, and other instructions
+ * in between. Nothing jumps into or out of that. */
+typedef struct {
+    int32_t count; /* Number of values */
+    int32_t make;  /* pc of the instruction that uses them */
+} InlineMake;
+
+/* Match an InlineMake that starts at pc, with at least one push unless it is empty */
+static int cg_match_make(const JanetFuncDef *def, int32_t pc, const uint8_t *is_target, InlineMake *make) {
+    make->count = 0;
+    for (int32_t start = pc; pc < def->bytecode_length; pc++) {
+        uint32_t instr = def->bytecode[pc];
+        int32_t next[2];
+        if (pc > start && is_target[pc]) return 0;
+        make->make = pc;
+        switch (CG_OPCODE(instr)) {
+            default:
+                make->count += cg_count_pushes(instr);
+                if (!make->count) return 0;
+                if (cg_count_pushes(instr)) break;
+                if (cg_inline_slots(instr) < 0 || cg_is_jump(instr) || cg_successors(def, pc, next) != 1) return 0;
+                break;
+            case JOP_MAKE_ARRAY:
+            case JOP_MAKE_TUPLE:
+            case JOP_MAKE_BRACKET_TUPLE:
+                return 1;
+            case JOP_MAKE_TABLE:
+            case JOP_MAKE_STRUCT:
+                return !(make->count & 1);
+        }
+    }
+    return 0;
+}
+
+/* Add an instruction of an inlined function, which uses the same slots relative to
+ * base and has its constants somewhere else */
+static void cg_add_inlined(Codegen *c, uint32_t instr, int32_t pc, int32_t index) {
+    const Inlined *site = c->inlined + index;
+    instr = cg_move_slots(instr, (uint32_t) site->base);
+    if (CG_OPCODE(instr) == JOP_LOAD_CONSTANT) instr += (uint32_t) site->constants << 16;
+    cg_add_instruction(c, instr, pc, index);
+}
+
 /* Add the instructions of a function instead of a call to it. Parts that are not
  * possible to inline leave to the function itself. */
 static void cg_inline_callee(Codegen *c, const JanetFunction *func, const JanetFuncDef *callee, int32_t call,
                              int32_t parent, int32_t base, int32_t tree, InlineReturn *ret) {
-    int32_t constants = c->def->constants_length;
     int32_t starts[CG_INLINE_LENGTH];
     uint8_t is_reached[CG_INLINE_LENGTH + 1] = {1};
     uint8_t is_target[CG_INLINE_LENGTH] = {0};
@@ -3497,7 +3619,8 @@ static void cg_inline_callee(Codegen *c, const JanetFunction *func, const JanetF
         c->def->constants_length += callee->constants_length;
         c->def->constants = cg_grow(c->def->constants, &c->constant_capacity,
                                     (size_t) c->def->constants_length, sizeof(Janet));
-        memcpy(c->def->constants + constants, callee->constants, (size_t) callee->constants_length * sizeof(Janet));
+        memcpy(c->def->constants + c->inlined[index].constants, callee->constants,
+               (size_t) callee->constants_length * sizeof(Janet));
     }
     cg_add_instruction(c, CG_ENTER, 0, index);
 
@@ -3527,7 +3650,32 @@ static void cg_inline_callee(Codegen *c, const JanetFunction *func, const JanetF
                 continue;
             }
         }
-        if (cg_inline_slots(instr) < 0) {
+        InlineMake make;
+        int32_t values = base + callee->slotcount + JANET_FRAME_SIZE;
+        if (cg_match_make(callee, pc, is_target, &make) && values + make.count <= CG_TRACKED_SLOTS) {
+            /* The values go where pushing them would put them */
+            for (; pc < make.make; pc++) {
+                instr = callee->bytecode[pc];
+                int pushes = cg_count_pushes(instr);
+                uint32_t slots[3] = {CG_IA(instr), CG_IB(instr), CG_IC(instr)};
+                if (pushes == 1) slots[0] = CG_ID(instr);
+                if (pushes == 2) slots[1] = CG_IE(instr);
+                for (int i = 0; i < pushes; i++) {
+                    uint32_t from = slots[i] + (uint32_t) base;
+                    uint32_t to = (uint32_t)(values + c->pushed_count);
+                    cg_add_instruction(c, JOP_MOVE_NEAR | to << 8 | from << 16, pc, index);
+                    c->pushed_count++;
+                }
+                if (!pushes) cg_add_inlined(c, instr, pc, index);
+            }
+            uint32_t result = CG_ID(callee->bytecode[pc]) + (uint32_t) base;
+            instr = CG_MAKE | result << 8 | (uint32_t) values << 16 | (uint32_t) make.count << 24;
+            cg_add_instruction(c, instr, pc, index);
+            c->pushed_count = 0;
+            if (make.count > c->inlined[index].pushed) c->inlined[index].pushed = make.count;
+            c->has_makes = 1;
+            is_reached[pc + 1] = 1;
+        } else if (cg_inline_slots(instr) < 0) {
             cg_add_instruction(c, CG_LEAVE, pc, index);
         } else if (CG_OPCODE(instr) == JOP_RETURN || CG_OPCODE(instr) == JOP_RETURN_NIL) {
             uint32_t value = CG_ID(instr) + (uint32_t) base;
@@ -3539,9 +3687,7 @@ static void cg_inline_callee(Codegen *c, const JanetFunction *func, const JanetF
             int32_t next[2];
             int count = cg_successors(callee, pc, next);
             for (int i = 0; i < count; i++) is_reached[next[i]] = 1;
-            instr = cg_move_slots(instr, (uint32_t) base);
-            if (CG_OPCODE(instr) == JOP_LOAD_CONSTANT) instr += (uint32_t) constants << 16;
-            cg_add_instruction(c, instr, pc, index);
+            cg_add_inlined(c, instr, pc, index);
         }
     }
     for (int32_t pc = 0; pc < callee->bytecode_length; pc++) {
@@ -3579,6 +3725,7 @@ static void cg_free_inlined(Codegen *c) {
     janet_free(c->def);
     janet_free(c->origins);
     janet_free(c->sites);
+    janet_free(c->pushed);
     janet_free(c->unset);
     janet_free(c->inlined);
 }
@@ -3594,11 +3741,16 @@ static int cg_inline_outer_callee(Codegen *c, const InlineCall *call, JanetFuncD
     InlineReturn ret;
     ret.result = CG_IA(c->source->bytecode[call->call]);
     ret.last = -1;
+    c->has_makes = 0;
     if (!cg_accepts_call(c, callee, call->argument_count, -1, base, start)) return 0;
     uint32_t operator = cg_find_operator(callee, call->argument_count);
     if (operator != JOP_NOOP) cg_inline_operator(c, operator, callee, call->call, origin, -1, base, &ret);
     else cg_inline_callee(c, call->func, callee, call->call, -1, base, start, &ret);
     cg_return_here(c, &ret);
+    if (c->has_makes) {
+        cg_add_instruction(c, CG_COLLECT, origin, -1);
+        cg_add_instruction(c, cg_set_jump(JOP_JUMP, 1), origin, -1);
+    }
     *end = c->def->bytecode_length;
     if (cg_can_return(c, start)) return 1;
     c->def->bytecode_length = start;
@@ -3720,6 +3872,7 @@ static int32_t *cg_inline_calls(Codegen *c) {
         c->def = source;
         c->origins = NULL;
         c->sites = NULL;
+        c->pushed = NULL;
         c->inlined = NULL;
         return NULL;
     }

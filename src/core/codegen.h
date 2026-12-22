@@ -112,4 +112,9 @@ void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects gar
 
 #endif
 
+/* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the
+ * garbage collector, and cannot fail except for strings and buffers. Tables and
+ * structs need an even number of values. */
+void janet_vm_make(Janet *result, uint32_t type, const Janet *values, int32_t count);
+
 #endif

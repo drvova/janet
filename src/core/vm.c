@@ -480,66 +480,65 @@ static void vm_op_closure(JanetFiber *fiber, uint32_t *pc) {
     stack[A] = janet_wrap_function(fn);
 }
 
-/* All JOP_MAKE_* instructions, which build a value from the pushed arguments */
-static void vm_op_make(JanetFiber *fiber, uint32_t *pc) {
-    Janet *stack = fiber->data + fiber->frame;
-    int32_t count = fiber->stacktop - fiber->stackstart;
-    Janet *mem = fiber->data + fiber->stackstart;
-    Janet value;
-    switch (*pc & 0x7F) {
+void janet_vm_make(Janet *result, uint32_t type, const Janet *values, int32_t count) {
+    switch (type) {
         default:
         case JOP_MAKE_ARRAY:
-            value = janet_wrap_array(janet_array_n(mem, count));
+            *result = janet_wrap_array(janet_array_n(values, count));
             break;
         case JOP_MAKE_TUPLE:
-            value = janet_wrap_tuple(janet_tuple_n(mem, count));
+            *result = janet_wrap_tuple(janet_tuple_n(values, count));
             break;
         case JOP_MAKE_BRACKET_TUPLE: {
-            const Janet *tup = janet_tuple_n(mem, count);
+            const Janet *tup = janet_tuple_n(values, count);
             janet_tuple_flag(tup) |= JANET_TUPLE_FLAG_BRACKETCTOR;
-            value = janet_wrap_tuple(tup);
+            *result = janet_wrap_tuple(tup);
             break;
         }
         case JOP_MAKE_TABLE: {
-            if (count & 1) {
-                vm_commit();
-                janet_panicf("expected even number of arguments to table constructor, got %d", count);
-            }
             JanetTable *table = janet_table(count / 2);
             for (int32_t i = 0; i < count; i += 2)
-                janet_table_put(table, mem[i], mem[i + 1]);
-            value = janet_wrap_table(table);
+                janet_table_put(table, values[i], values[i + 1]);
+            *result = janet_wrap_table(table);
             break;
         }
         case JOP_MAKE_STRUCT: {
-            if (count & 1) {
-                vm_commit();
-                janet_panicf("expected even number of arguments to struct constructor, got %d", count);
-            }
             JanetKV *st = janet_struct_begin(count / 2);
             for (int32_t i = 0; i < count; i += 2)
-                janet_struct_put(st, mem[i], mem[i + 1]);
-            value = janet_wrap_struct(janet_struct_end(st));
+                janet_struct_put(st, values[i], values[i + 1]);
+            *result = janet_wrap_struct(janet_struct_end(st));
             break;
         }
         case JOP_MAKE_STRING: {
             JanetBuffer buffer;
             janet_buffer_init(&buffer, 10 * count);
             for (int32_t i = 0; i < count; i++)
-                janet_to_string_b(&buffer, mem[i]);
-            value = janet_stringv(buffer.data, buffer.count);
+                janet_to_string_b(&buffer, values[i]);
+            *result = janet_stringv(buffer.data, buffer.count);
             janet_buffer_deinit(&buffer);
             break;
         }
         case JOP_MAKE_BUFFER: {
             JanetBuffer *buffer = janet_buffer(10 * count);
             for (int32_t i = 0; i < count; i++)
-                janet_to_string_b(buffer, mem[i]);
-            value = janet_wrap_buffer(buffer);
+                janet_to_string_b(buffer, values[i]);
+            *result = janet_wrap_buffer(buffer);
             break;
         }
     }
-    stack[D] = value;
+}
+
+/* All JOP_MAKE_* instructions, which build a value from the pushed arguments */
+static void vm_op_make(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    int32_t count = fiber->stacktop - fiber->stackstart;
+    uint32_t type = *pc & 0x7F;
+    if ((count & 1) && (type == JOP_MAKE_TABLE || type == JOP_MAKE_STRUCT)) {
+        vm_commit();
+        janet_panicf("expected even number of arguments to %s constructor, got %d",
+                     type == JOP_MAKE_TABLE ? "table" : "struct", count);
+    }
+    janet_vm_make(stack + D, type, fiber->data + fiber->stackstart, count);
     fiber->stacktop = fiber->stackstart;
 }
 

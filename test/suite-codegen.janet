@@ -463,6 +463,88 @@
                        [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
   (assert (deep= ;results) "stack limit with data"))
 
+# Functions that create data structures
+(def making-functions
+  '[(fn callee [x] [x (+ x 1)])
+    (fn callee [x] (tuple/brackets x))
+    (fn callee [x] ~[,x 1])
+    (fn callee [x] @[])
+    (fn callee [x] @[x [x x] x])
+    (fn callee [x] {:a x :b [x] :c 1 :d nil x :e})
+    (fn callee [x] @{:a x x @{:b x}})
+    (fn callee [x] {x 1 x 2})
+    (fn callee [x] (def [a b] [x 2]) (if (= x 3) @[b a] {a b}))
+    (fn callee [x] (def a [x]) (def b [a a]) (error [b x]))
+    (fn callee [x] [1 2 3 4 5 6 (in [x 1] 0) 8 9 10])])
+(each callee making-functions
+  (def f (eval callee))
+  (each caller ['(fn caller [f n] (def out @[]) (for i 0 n (array/push out (f i))) out)
+                '(fn caller [f n] (def g (fn [y] (def z (f y)) [z y])) (var z nil) (for i 0 n (set z [(g i) (g z)])) z)
+                '(fn caller [f n] (def g (fn [y] (f y))) (def out @[]) (for i 0 n (array/push out (g (+ i 0.5)))) out)
+                ~(fn caller [f n] (def out @[]) (for i 0 n (def a (,f i)) (def b (,f a)) (array/push out a b)) out)]
+    (check-warm caller (seq [n :in [0 1 5]] [f n]) [f 3000])))
+
+# Leaving a function between what it pushes, also when tail calls have replaced frames
+(let [maker (fn [& bytecode]
+              (asm {:name "maker" :arity 2 :min-arity 2 :max-arity 2 :slotcount 5 :constants [:a [1 2]] :bytecode bytecode}))
+      makers [(maker '(push 1) '(geti 2 0 1) '(push3 2 1 0) '(mktup 3) '(ret 3))
+              (maker '(push3 0 1 0) '(geti 2 0 1) '(add 3 2 1) '(push3 3 2 1) '(mkstu 0) '(ret 0))
+              (maker '(push3 0 1 0) '(mktab 0) '(ret 0))
+              (maker '(push 0) '(jmpif 1 :other) '(push 1) :other '(geti 2 0 1) '(push 2) '(mkarr 2) '(ret 2))
+              (maker '(jmpno 1 :other) '(push 1) :other '(geti 2 0 1) '(push 2) '(mktup 2) '(ret 2))]]
+  (each f makers
+    (each caller ['(fn caller [f x n] (var z nil) (for i 0 n (set z (f x i))) z)
+                  '(fn caller [f x n] (def g (fn [x y] (def a [x]) (f x y))) (var z nil) (for i 0 n (set z [(g x i) z])) z)]
+      (check-warm caller (seq [x :in [[1 2 3] @[4 5] "text" {1 2} 5 nil @{}] n :in [1 3]] [f x n]) [f [1 2 3] 3000])))
+  # Numbers that are objects have no fast path, and do not end in an error
+  (each f [(maker '(push 1) '(addim 2 0 1) '(push3 2 1 0) '(mktup 3) '(ret 3))
+           (maker '(push3 0 1 0) '(add 3 0 1) '(push3 3 1 1) '(mkstu 0) '(ret 0))
+           (maker '(mkarr 2) '(push3 0 1 2) '(add 3 0 1) '(push 3) '(mul 3 0 3) '(push2 3 0) '(mkarr 0) '(ret 0))]
+    (each caller ['(fn caller [f x n] (var z nil) (for i 0 n (set z (f x i))) z)
+                  '(fn caller [f x n] (def g (fn [x y] (def a [x]) (f x y))) (var z nil) (for i 0 n (set z [(g x i) z])) z)
+                  '(fn caller [f x n] (def g (fn [x y] (def h (fn [x y] (f x y))) (h x y))) (var z nil) (for i 0 n (set z (g x i))) z)]
+      (check-warm caller (seq [x :in [1 (int/s64 3) (int/u64 4)] n :in [1 3]] [f x n]) [f 1 3000]))))
+
+# The garbage collector has to find everything that is in use after a call
+(let [caller (codegen/compile
+               (eval '(fn caller [f n] (var list nil) (for i 0 n (set list (f i (if (= 0 (% i 50)) nil list)))) list)))
+      interval (gcinterval)]
+  (gcsetinterval 1000)
+  (each f [(fn [x rest] [x rest]) (fn [x rest] @{:x [x] :rest rest}) (fn [x rest] @[x rest])]
+    (caller f 3000)
+    (var list (caller f 5050))
+    (for i 0 50
+      (def [x rest] (if (table? list) [(in (list :x) 0) (list :rest)] list))
+      (assert (= x (- 5049 i)) "contents of new data structures")
+      (set list rest)))
+  # Without any other calls, inlined code has to collect as well
+  (let [caller (codegen/compile (eval '(fn caller [f n weak] (var s 0) (for i 0 n (set s (f i))) (length weak))))
+        weak (table/weak 1)]
+    (each f [(fn [x] [x]) (fn [x] @{x x})]
+      (caller f 5000 weak)
+      (put weak @[] 1)
+      (assert (= 1 (length weak)) "weak reference")
+      (assert (= 0 (caller f 20000 weak)) "inlined code collects garbage")))
+  (gcsetinterval interval))
+(let [caller (pair '(fn caller [f n] (var s 0) (for i 0 n (set s (f i))) s))
+      f (eval '(fn callee [x] [x x x x x x x x x x x x x x x x x x x x x x x x x x]))
+      results (map (fn [caller]
+                     (caller f 3000)
+                     (seq [limit :range [5 90]]
+                       (def fib (fiber/new (fn [] (caller f 3)) :e))
+                       (fiber/setmaxstack fib limit)
+                       (def result (resume fib))
+                       [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
+  (assert (deep= ;results) "stack limit with data to create"))
+# From any distance to the end of the memory for the stack
+(let [caller (codegen/compile (eval '(fn caller [f n] (var s 0) (for i 0 n (set s (f i))) s)))
+      f (eval ~(fn callee [x] [,;(map (fn [i] 'x) (range 60))]))
+      want (tuple ;(map (fn [i] 2) (range 60)))]
+  (caller f 3000)
+  (for slots 1 130
+    (def deeper (asm {:arity 2 :slotcount (+ 3 slots) :constants [caller] :bytecode '[(push2 0 1) (ldc 2 0) (call 2 2) (ret 2)]}))
+    (assert (= want (resume (fiber/new (fn [] (def r (deeper f 3)) r)))) "room on the stack")))
+
 # Interrupts of loops with inlined calls
 (each callee [inc + (eval '(fn callee [x &] x)) (eval '(fn callee [x] (+ x 1)))]
   (def arguments (if (= callee +) '[i 1] '[i]))

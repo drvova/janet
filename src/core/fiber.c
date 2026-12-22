@@ -127,7 +127,7 @@ void janet_fiber_setcapacity(JanetFiber *fiber, int32_t n) {
 }
 
 /* Grow fiber if needed */
-static void janet_fiber_grow(JanetFiber *fiber, int32_t needed) {
+void janet_fiber_grow(JanetFiber *fiber, int32_t needed) {
     int32_t cap = needed > (INT32_MAX / 2) ? INT32_MAX : 2 * needed;
     janet_fiber_setcapacity(fiber, cap);
 }
