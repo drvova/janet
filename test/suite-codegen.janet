@@ -1401,4 +1401,76 @@
 (assert (= [45 false "operation forbidden by sandbox" 45] (ev/take thread-chan)) "thread and sandbox")
 
 (codegen/auto old-auto)
+# Tuples and closures that are allocated in machine code
+(def tuple-items
+  [0 (/ -1 math/inf) 1 -2.5 1e300 5e-324 math/inf math/nan nil true false "" "text" 'symbol :keyword
+   [] [1 2] '[] '[1 2] [[nil] '[true]] {} {:a 1} @[1] @{:a 1} @"buffer" (int/s64 7) (int/u64 7) print inc
+   (fiber/new (fn [] 1)) stdout])
+(def tuple-sizes [0 1 2 3 4 5 11 12 13 20])
+(defn names [n] (seq [i :range [0 n]] (symbol "p" i)))
+(defn same-tuple? [a b]
+  (and (= (type a) (type b)) (= (length a) (length b)) (= (hash a) (hash b)) (= (tuple/type a) (tuple/type b))
+       (= (tuple/sourcemap a) (tuple/sourcemap b))
+       (all (fn [x y] (or (= x y) (and (= x math/nan) (= y math/nan)) (and (number? x) (not= x x) (not= y y)))) a b)))
+(each size tuple-sizes
+  (def params (names size))
+  (def contents
+    (array/concat (seq [offset :range [0 (length tuple-items)]]
+                    (seq [i :range [0 size]] (in tuple-items (% (+ offset (* i 7)) (length tuple-items)))))
+                  (map |(array/new-filled size $) tuple-items)))
+  (each make [(tuple/brackets ;params) (tuple 'quasiquote (tuple/brackets ;(map |(tuple 'unquote $) params)))]
+    (each form [~(fn caller ,(tuple/brackets ;params) ,make)
+                ~(fn caller ,(tuple/brackets ;params) (def f (fn ,(tuple/brackets ;params) ,make)) (f ,;params))
+                ~(fn caller ,(tuple/brackets ;params) (var r nil) (for i 0 3 (set r ,make)) r)]
+      (def [plain compiled] (pair form))
+      (each items contents
+        (def [want got] [(plain ;items) (compiled ;items)])
+        (assert (same-tuple? want got) (string/format "%n %n: %n" form items got))
+        # As keys, from either side
+        (when (= want got)
+          (assert (= :found (in {want :found} got) (in {got :found} want)) "tuple as a key"))))))
+# A number of values that is only known at runtime
+(let [[plain compiled] (pair '(fn caller [xs ys] [;xs 1 ;ys :a]))]
+  (each n [0 1 5 6 10 11 40]
+    (def args [(range n) (map string (range (- 10 (min n 10))))])
+    (assert (same-tuple? (plain ;args) (compiled ;args)) (string "spliced tuple " n))))
+
+(each form
+  '[(fn caller [n] (def out @[]) (for i 0 n (array/push out (fn [] i))) (map |($) out))
+    (fn caller [n] (def out @[]) (for i 0 n (var x i) (array/push out (fn [] (++ x)) (fn [] (* 2 x)))) (map |[($) ($)] out))
+    (fn caller [n] (defn outer [a] (fn [b] (fn [c] (fn [] [a b c n])))) (map |((((outer $) (* 2 $)) (* 3 $))) (range n)))
+    (fn caller [n] (var x 1) (var i 0) (while (< i n) (def f (fn [] (set x (+ x 0.5)))) (f) (set x (* x 1.01)) (f) (++ i)) [x i])
+    (fn caller [n] (def out @[]) (for i 0 n (array/push out (fn [a &opt b] 1))) (map (fn [f] [(f 1) (f 1 2)]) out))
+    (fn caller [n] (defn f [k] (def g (fn [] (if (> k 0) (f (- k 1)) :end))) (g)) (seq [i :range [0 n]] (f i)))]
+  (def [plain compiled] (pair form))
+  (each n [0 1 2 30 200]
+    (def results (seq [f :in [plain compiled]]
+                   (def before (gcinterval))
+                   (gcsetinterval 5000)
+                   (def result (f n))
+                   (gcsetinterval before)
+                   result))
+    (assert (deep= ;results) (string/format "%n with %d" form n))))
+
+# Garbage is collected at the same time as without machine code
+(each form
+  '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last '[]) (set last [i]) (set last [i i i i i i i i i i i i]) (++ i)) i)
+    (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)]
+  (def before (gcinterval))
+  (def results
+    (seq [f :in (pair form)]
+      (f @{1 2} 2000)
+      (gcsetinterval 100000)
+      (gccollect)
+      (def weak (table/weak-values 1))
+      ((fn [] (put weak 1 @[1 2 3])))
+      ((fn [& xs] (length xs)) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+      (def steps (f weak 100000))
+      (gcsetinterval before)
+      steps))
+  (assert (< 100 (results 0) 100000) "garbage was collected")
+  # What surrounds the loop allocates less when it is compiled as well
+  (assert (< (math/abs (- ;results)) (* 0.02 (results 0))) (string/format "%n collected after %n" form results)))
+
 (end-suite)

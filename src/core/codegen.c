@@ -63,6 +63,10 @@
  * Other C functions can look at frames, or never return. Inlined code creates all frames
  * that would exist before it calls one, and removes them again afterwards.
  *
+ * Small tuples and closures take their memory from the lists of free blocks in the VM. C
+ * code takes over when a list is empty or it is time to collect garbage, so that this
+ * happens at the same time as without machine code.
+ *
  * The garbage collector does not know about values in inlined code. It never runs
  * there, but only once the outermost inlined function has returned, or while there are
  * frames for everything. */
@@ -285,6 +289,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 
 #define CG_MOV_LOAD (0x8B)
 #define CG_MOV_STORE (0x89)
+#define CG_MOV_STORE_IMM (0xC7)
 #define CG_MOVSXD_LOAD (CG_W | 0x63)
 #define CG_LEA (0x8D)
 #define CG_ADD_LOAD (0x03)
@@ -301,11 +306,13 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_MOVZX_LOAD16 (0x0FB7)
 #define CG_ALU_IMM8 (0x83)
 #define CG_ALU_IMM (0x81)
+#define CG_ALU_IMM_OR 1
 #define CG_ALU_IMM_AND 4
 #define CG_ALU_IMM_SUB 5
 #define CG_ALU_IMM_CMP 7
 #define CG_SHIFT_IMM (0xC1)
 #define CG_SHIFT_CL (0xD3)
+#define CG_SHIFT_ROL 0
 #define CG_SHIFT_SHL 4
 #define CG_SHIFT_SHR 5
 #define CG_SHIFT_SAR 7
@@ -399,8 +406,7 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 #define CG_FIELD(type, field) ((int32_t) offsetof(type, field))
 
 /* Relative to the contents of a tuple */
-#define CG_TUPLE_LENGTH \
-    ((int32_t) offsetof(JanetTupleHead, length) - (int32_t) offsetof(JanetTupleHead, data))
+#define CG_TUPLE_LENGTH CG_TUPLE_FIELD(length)
 
 /* Relative to the contents of a struct */
 #define CG_STRUCT_FIELD(field) \
@@ -416,6 +422,10 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 #define CG_ICS(instr) ((int32_t)(instr) >> 24)
 #define CG_IDS(instr) ((int32_t)(instr) >> 8)
 #define CG_IES(instr) ((int32_t)(instr) >> 16)
+
+/* Relative to the contents of a tuple */
+#define CG_TUPLE_FIELD(field) \
+    ((int32_t) offsetof(JanetTupleHead, field) - (int32_t) offsetof(JanetTupleHead, data))
 
 /* The most inlined calls inside of each other */
 #define CG_INLINE_DEPTH 8
@@ -1574,6 +1584,104 @@ static void cg_get_index(Codegen *c, int32_t pc) {
     cg_store_slot(c, CG_IA(instr), RAX);
 }
 
+/* The largest block from a list of free blocks */
+#define CG_BLOCK_MAX ((JANET_GC_POOL_CLASSES - 1) * JANET_GC_POOL_UNIT)
+
+/* Allocate a block with a constant size of at most CG_BLOCK_MAX, as janet_gcalloc. Runs the
+ * instruction in C if there is no free block, or when it would be time to collect garbage
+ * afterwards. Clobbers rdx. */
+static void cg_allocate(Codegen *c, int32_t pc, Reg block, enum JanetMemoryType type, int32_t size) {
+    int32_t size_class = (size + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT;
+    int32_t list = CG_FIELD(JanetVM, gc_free) + size_class * (int32_t) sizeof(JanetGCObject *);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_LEA, RDX, RDX, size);
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    cg_jump_slow(c, CC_AE, pc);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, block, CG_VM, list);
+    cg_op_rr(c, CG_W | CG_TEST, block, block);
+    cg_jump_slow(c, CC_E, pc);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, block, CG_FIELD(JanetGCObject, data.next));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, list);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, block, CG_FIELD(JanetGCObject, flags));
+    cg_emit4(c, (int32_t) type | size_class << JANET_MEM_CLASS_SHIFT);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, block, CG_FIELD(JanetGCObject, data.next));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, block, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
+}
+
+/* Tag the pointer in rax, and store it in a slot */
+static void cg_store_pointer(Codegen *c, uint32_t slot, JanetType type) {
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(type));
+    cg_op_rr(c, CG_W | CG_OR, RCX, RAX);
+    cg_store_slot(c, slot, RAX);
+}
+
+/* As vm_op_closure */
+static void cg_closure(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    int32_t index = (int32_t) CG_IE(instr);
+    JanetFuncDef *def = index < c->source->defs_length ? c->source->defs[index] : NULL;
+    int32_t count = def ? def->environments_length : 0;
+    if (!def || count > (CG_BLOCK_MAX - (int32_t) sizeof(JanetFunction)) / (int32_t) sizeof(JanetFuncEnv *)) {
+        cg_jump_slow(c, CC_ALWAYS, pc);
+        return;
+    }
+
+    /* If creating the function fails, C code finds the environment in the frame */
+    int32_t parent_count = c->source->environments_length;
+    int needs_frame = 0;
+    for (int32_t i = 0; i < count; i++)
+        needs_frame |= def->environments[i] < 0 || def->environments[i] >= parent_count;
+    if (needs_frame) {
+        cg_op_rm(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_CMP, CG_STACK, CG_FRAME(env));
+        cg_emit1(c, 0);
+        size_t has_env = cg_jump_start(c, CC_NE);
+        cg_allocate(c, pc, RSI, JANET_MEMORY_FUNCENV, sizeof(JanetFuncEnv));
+        cg_op_rm(c, CG_MOV_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+        cg_op_rm(c, CG_MOV_STORE, RDX, RSI, CG_FIELD(JanetFuncEnv, offset));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, CG_FIBER, RSI, CG_FIELD(JanetFuncEnv, as.fiber));
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, RSI, CG_FIELD(JanetFuncEnv, length));
+        cg_emit4(c, c->source->slotcount);
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RSI, CG_STACK, CG_FRAME(env));
+        cg_jump_here(c, has_env);
+    }
+
+    cg_allocate(c, pc, RAX, JANET_MEMORY_FUNCTION,
+                (int32_t) sizeof(JanetFunction) + count * (int32_t) sizeof(JanetFuncEnv *));
+    cg_mov_imm64(c, RDX, (uint64_t)(uintptr_t) def);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, RAX, CG_FIELD(JanetFunction, def));
+    if (count) cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_STACK, CG_FRAME(func));
+    for (int32_t i = 0; i < count; i++) {
+        int32_t inherit = def->environments[i];
+        if (inherit < 0 || inherit >= parent_count)
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_STACK, CG_FRAME(env));
+        else
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RCX, CG_FIELD(JanetFunction, envs) + inherit * (int32_t) sizeof(JanetFuncEnv *));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, RAX, CG_FIELD(JanetFunction, envs) + i * (int32_t) sizeof(JanetFuncEnv *));
+    }
+    cg_store_pointer(c, CG_IA(instr), JANET_FUNCTION);
+}
+
+/* The longest tuple with a block from a list of free blocks */
+#define CG_TUPLE_MAX ((CG_BLOCK_MAX - (int32_t) sizeof(JanetTupleHead)) / (int32_t) sizeof(Janet))
+
+static int cg_is_tuple(uint32_t opcode) {
+    return opcode == JOP_MAKE_TUPLE || opcode == JOP_MAKE_BRACKET_TUPLE;
+}
+
+/* Store a new tuple in a slot, of the ecx values that start at r8 */
+static void cg_make_tuple(Codegen *c, int32_t pc, uint32_t opcode, uint32_t slot) {
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_tuple));
+    cg_jump_slow(c, CC_B, pc);
+    if (opcode == JOP_MAKE_BRACKET_TUPLE) {
+        cg_op_rm(c, CG_ALU_IMM, CG_ALU_IMM_OR, RAX, CG_TUPLE_FIELD(gc.flags));
+        cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
+    }
+    cg_store_pointer(c, slot, JANET_TUPLE);
+}
+
 static void cg_length(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
     SlowJumps other = { {0}, 0 };
@@ -1966,7 +2074,31 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_cmp_imm(c, RCX, CG_TAG(JANET_STRUCT) - CG_TAG(JANET_ARRAY));
             cg_jump_to_instruction(c, CC_A, pc, pc + CG_IES(instr));
             break;
-        case CG_MAKE:
+        case CG_MAKE: {
+            uint32_t type = CG_OPCODE(c->inlined[c->sites[pc] - 1].def->bytecode[c->origins[pc]]);
+            if (cg_is_tuple(type) && CG_IC(instr) <= CG_TUPLE_MAX) {
+                cg_op_rm(c, CG_W | CG_LEA, R8, CG_STACK, CG_SLOT(CG_IB(instr)));
+                cg_mov_imm64(c, RCX, CG_IC(instr));
+                cg_make_tuple(c, pc, type, CG_IA(instr));
+            } else {
+                cg_jump_slow(c, CC_ALWAYS, pc);
+            }
+            break;
+        }
+        case JOP_CLOSURE:
+            cg_closure(c, pc);
+            break;
+        case JOP_MAKE_TUPLE:
+        case JOP_MAKE_BRACKET_TUPLE:
+            cg_op_rm(c, CG_MOVSXD_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, R8, CG_FIBER, CG_FIELD(JanetFiber, data));
+            cg_op_rx(c, CG_W | CG_LEA, R8, R8, RDX, 3);
+            cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+            cg_op_rm(c, CG_SUB_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+            cg_make_tuple(c, pc, CG_OPCODE(instr), CG_ID(instr));
+            cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+            cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+            break;
         case CG_NATIVE:
             cg_jump_slow(c, CC_ALWAYS, pc);
             break;
@@ -2457,7 +2589,7 @@ static void cg_hash_bits(Codegen *c) {
     cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDI, 32);
 }
 
-/* Return from a find stub. The carry flag tells the caller to use C code. */
+/* Return from a stub. The carry flag tells the caller to use C code. */
 static void cg_find_return(Codegen *c, MatchKind match, int use_c) {
     static const uint8_t restore[] = { 0x41, 0x5F, 0x41, 0x5C, 0x5D, 0x5B }; /* pop r15, r12, rbp, rbx */
     if (match == MATCH_STRING) cg_emit_bytes(c, restore, sizeof(restore));
@@ -2805,6 +2937,143 @@ static void cg_stub_find(Codegen *c, FindKind kind) {
     cg_find_return(c, MATCH_BITS, 1);
 }
 
+/* Load janet_hash of the value in rsi to rdi. Clobbers rax and rdx. */
+static void cg_hash_value(Codegen *c, SlowJumps *use_c) {
+    const Reg value = RSI, hash = RDI, tag = RAX, pointer = RDX;
+    SlowJumps done = { {0}, 0 };
+    cg_op_rr(c, CG_MOVQ_XMM_REG, 0, value);
+    cg_op_rr(c, CG_UCOMISD, 0, 0);
+    size_t not_number = cg_jump_start(c, CC_P);
+    cg_op_rr(c, CG_XORPS, 1, 1);
+    cg_op_rr(c, CG_ADDSD, 0, 1); /* -0 has the hash of 0 */
+    cg_op_rr(c, CG_MOVQ_REG_XMM, 0, value);
+    size_t hash_bits = c->count;
+    cg_hash_bits(c);
+    cg_slow_if(c, &done, CC_ALWAYS);
+
+    cg_jump_here(c, not_number);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, value, pointer);
+    cg_split_pointer(c, pointer, tag);
+    cg_op_rm(c, CG_LEA, hash, tag, -CG_TAG(JANET_STRING));
+    cg_cmp_imm(c, hash, CG_TAG(JANET_KEYWORD) - CG_TAG(JANET_STRING));
+    size_t not_string = cg_jump_start(c, CC_A);
+    cg_op_rm(c, CG_MOV_LOAD, hash, pointer, CG_STRING_FIELD(hash));
+    cg_slow_if(c, &done, CC_ALWAYS);
+
+    cg_jump_here(c, not_string);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_TUPLE));
+    size_t not_tuple = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_MOV_LOAD, hash, pointer, CG_TUPLE_FIELD(gc.flags));
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, hash);
+    cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, hash, 16);
+    cg_op_rm(c, CG_ADD_LOAD, hash, pointer, CG_TUPLE_FIELD(hash));
+    cg_slow_if(c, &done, CC_ALWAYS);
+
+    cg_jump_here(c, not_tuple);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_STRUCT));
+    size_t not_struct = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_MOV_LOAD, hash, pointer, CG_STRUCT_FIELD(hash));
+    cg_slow_if(c, &done, CC_ALWAYS);
+
+    cg_jump_here(c, not_struct);
+    cg_op_rr(c, CG_XOR, hash, hash);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_NIL));
+    cg_slow_if(c, &done, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_NUMBER)); /* NaN */
+    cg_slow_if(c, use_c, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_ABSTRACT));
+    cg_slow_if(c, use_c, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_BOOLEAN));
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), hash_bits); /* addresses */
+    cg_op_rr(c, CG_MOV_STORE, value, hash);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, hash);
+    cg_emit4(c, 1);
+    cg_slow_here(c, &done);
+}
+
+/* Create a tuple of the ecx values that start at r8, as janet_tuple_n, and return its
+ * contents in rax. This is a normal call. Sets the carry flag, without any change, if C code
+ * needs to handle the case instead: larger tuples, values with other hash functions, when there
+ * is no free block, and when it would be time to collect garbage afterwards. Keeps all
+ * registers that hold numbers in specialized code. */
+static void cg_stub_tuple(Codegen *c) {
+    static const uint64_t factors[] = { 0xc2b2ae3d27d4eb4fULL, 0x9e3779b185ebca87ULL };
+    const int32_t head = (int32_t) sizeof(JanetTupleHead);
+    const Reg count = RCX, values = R8, index = R9, hash = R10, data = R11;
+    SlowJumps use_c = { {0}, 0 };
+
+    cg_cmp_imm(c, count, CG_TUPLE_MAX);
+    cg_slow_if(c, &use_c, CC_A);
+    cg_op_rr(c, CG_MOV_STORE, count, RAX);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, RAX, 3);
+    cg_op_rm(c, CG_W | CG_LEA, RDX, RAX, head);
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    cg_slow_if(c, &use_c, CC_AE);
+
+    /* The block stays in the list of free blocks until the end */
+    cg_op_rm(c, CG_LEA, RAX, RAX, head + JANET_GC_POOL_UNIT - 1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, 4);
+    cg_op_rm(c, CG_W | CG_LEA, RDX, CG_VM, CG_FIELD(JanetVM, gc_free));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, data, RDX, RAX, 3);
+    cg_op_rr(c, CG_W | CG_TEST, data, data);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rm(c, CG_W | CG_LEA, data, data, head);
+
+    cg_op_rm(c, CG_LEA, hash, count, 1);
+    cg_mov_imm64(c, RAX, factors[0]);
+    cg_op_rr(c, CG_W | CG_IMUL, hash, RAX);
+    cg_op_rr(c, CG_XOR, index, index);
+    size_t check = cg_jump_start(c, CC_ALWAYS);
+    size_t loop = c->count;
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, RSI, values, index, 3);
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RSI, data, index, 3);
+    cg_hash_value(c, &use_c);
+    cg_mov_imm64(c, RAX, factors[0]);
+    cg_op_rr(c, CG_W | CG_IMUL, RDI, RAX);
+    cg_op_rx(c, CG_W | CG_LEA, hash, hash, RDI, 0);
+    cg_shift_imm(c, CG_W, CG_SHIFT_ROL, hash, 31);
+    cg_mov_imm64(c, RAX, factors[1]);
+    cg_op_rr(c, CG_W | CG_IMUL, hash, RAX);
+    cg_op_rm(c, CG_LEA, index, index, 1);
+    cg_jump_here(c, check);
+    cg_op_rr(c, CG_CMP, count, index);
+    cg_jump_patch(c, cg_jump_start(c, CC_L), loop);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, hash, RSI);
+    cg_hash_bits(c);
+
+    /* Track the block, as janet_gcalloc */
+    cg_op_rm(c, CG_MOV_STORE, RDI, data, CG_TUPLE_FIELD(hash));
+    cg_op_rm(c, CG_MOV_STORE, count, data, CG_TUPLE_FIELD(length));
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, data, CG_TUPLE_FIELD(sm_line));
+    cg_emit4(c, -1);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, data, CG_TUPLE_FIELD(sm_column));
+    cg_emit4(c, -1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, count, 3);
+    cg_op_rm(c, CG_W | CG_LEA, RDX, count, head);
+    cg_op_rm(c, CG_W | 0x01, RDX, CG_VM, CG_FIELD(JanetVM, next_collection)); /* add */
+    cg_op_rm(c, CG_LEA, RAX, count, head + JANET_GC_POOL_UNIT - 1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, 4);
+    cg_op_rm(c, CG_W | CG_LEA, RDX, CG_VM, CG_FIELD(JanetVM, gc_free));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, data, CG_TUPLE_FIELD(gc.data.next));
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RCX, RDX, RAX, 3);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, RAX, JANET_MEM_CLASS_SHIFT);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, RAX);
+    cg_emit4(c, JANET_MEMORY_TUPLE);
+    cg_op_rm(c, CG_MOV_STORE, RAX, data, CG_TUPLE_FIELD(gc.flags));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, data, CG_TUPLE_FIELD(gc.data.next));
+    cg_op_rm(c, CG_W | CG_LEA, RCX, data, -head);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, data, RAX);
+    cg_find_return(c, MATCH_BITS, 0);
+
+    cg_slow_here(c, &use_c);
+    cg_find_return(c, MATCH_BITS, 1);
+}
+
 /* Map the code that connects C with compiled functions, and those to each
  * other. Unlike the functions it is never freed while the VM exists. */
 static void *cg_sample_call(JanetFiber *fiber, uint32_t *pc);
@@ -2857,6 +3126,8 @@ static int cg_ensure_stubs(void) {
     cg_stub_find(&c, FIND_NEXT);
     size_t length_offset = c.count;
     cg_stub_length(&c);
+    size_t tuple_offset = c.count;
+    cg_stub_tuple(&c);
     size_t sample_offset = c.count;
     cg_stub_transfer(&c, cg_sample_call);
 
@@ -2877,6 +3148,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_find_put = code + find_put_offset;
     janet_vm.codegen_find_next = code + find_next_offset;
     janet_vm.codegen_length = code + length_offset;
+    janet_vm.codegen_tuple = code + tuple_offset;
     janet_vm.codegen_sample = code + sample_offset;
     return 1;
 }
