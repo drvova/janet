@@ -2059,6 +2059,12 @@ int janet_init(void) {
     janet_vm.gc_threshold = janet_vm.gc_interval;
     janet_vm.gc_live_bytes = 0;
     janet_vm.block_count = 0;
+    memset(janet_vm.gc_free, 0, sizeof(janet_vm.gc_free));
+    janet_vm.gc_chunks = NULL;
+    janet_vm.gc_last_chunk = NULL;
+    janet_vm.gc_chunk_count = 0;
+    janet_vm.gc_pool_live = 0;
+    janet_vm.gc_pool_credit = 0;
     janet_vm.gc_mark_phase = 0;
 
     janet_symcache_init();

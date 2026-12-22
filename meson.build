@@ -102,6 +102,7 @@ conf.set('JANET_NO_FFI', not get_option('ffi'))
 conf.set('JANET_NO_FFI_JIT', not get_option('ffi_jit'))
 conf.set('JANET_NO_FILEWATCH', not get_option('filewatch'))
 conf.set('JANET_NO_CRYPTORAND', not get_option('cryptorand'))
+conf.set('JANET_NO_GC_POOL', not get_option('gc_pool'))
 if get_option('os_name') != ''
   conf.set('JANET_OS_NAME', get_option('os_name'))
 endif
@@ -288,6 +289,7 @@ test_files = [
   'test/suite-ev.janet',
   'test/suite-ev2.janet',
   'test/suite-ffi.janet',
+  'test/suite-gc.janet',
   'test/suite-filewatch.janet',
   'test/suite-inttypes.janet',
   'test/suite-io.janet',

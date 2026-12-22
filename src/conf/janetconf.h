@@ -39,6 +39,7 @@
 /* #define JANET_NO_FFI */
 /* #define JANET_NO_FFI_JIT */
 /* #define JANET_NO_CODEGEN */
+/* #define JANET_NO_GC_POOL */
 
 /* Other settings */
 /* #define JANET_DEBUG */

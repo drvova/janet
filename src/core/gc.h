@@ -35,6 +35,33 @@
 #define JANET_MEM_REACHABLE 0x100
 #define JANET_MEM_DISABLED 0x200
 
+/* Small blocks are carved from chunks, which are owned by one VM. The size class is
+ * the block size in units of JANET_GC_POOL_UNIT, and is kept in bits 10 to 13 of the flags
+ * for the lifetime of a block. Flags that are specific to a type start at bit 16.
+ * Class 0 means the block was allocated with janet_malloc. */
+#define JANET_MEM_CLASS_SHIFT 10
+#define JANET_MEM_CLASSBITS 0x3C00
+#define JANET_GC_POOL_UNIT 16
+#define janet_gc_class(m) ((uint32_t)(janet_gc_header(m)->flags & JANET_MEM_CLASSBITS) >> JANET_MEM_CLASS_SHIFT)
+
+/* AddressSanitizer can only check blocks that are allocated one by one. */
+#ifndef JANET_NO_GC_POOL
+#if defined(__SANITIZE_ADDRESS__)
+#define JANET_NO_GC_POOL
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JANET_NO_GC_POOL
+#endif
+#endif
+#endif
+
+/* Largest block that is carved from a chunk */
+#ifdef JANET_NO_GC_POOL
+#define JANET_GC_POOL_MAX 0
+#else
+#define JANET_GC_POOL_MAX ((JANET_GC_POOL_CLASSES - 1) * JANET_GC_POOL_UNIT)
+#endif
+
 #define janet_gc_settype(m, t) ((janet_gc_header(m)->flags |= (0xFF & (t))))
 #define janet_gc_type(m) (janet_gc_header(m)->flags & 0xFF)
 

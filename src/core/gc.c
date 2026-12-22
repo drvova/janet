@@ -32,6 +32,11 @@
 #include "vector.h"
 #endif
 
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#include <malloc.h>
+#define JANET_MALLOC_TRIM
+#endif
+
 /* Helpers for marking the various gc types */
 static void janet_mark_funcenv(JanetFuncEnv *env);
 static void janet_mark_funcdef(JanetFuncDef *def);
@@ -436,10 +441,154 @@ static int janet_check_liveref(Janet x) {
     }
 }
 
+/* One reachable block keeps the whole chunk, and other sizes cannot use the rest of it. When
+ * the sizes in use change over time, larger chunks need a multiple of the memory, and are
+ * hardly faster. This leaves room for the header of the system allocator. */
+#define JANET_GC_CHUNK_SIZE (1024 - JANET_GC_POOL_UNIT)
+
+/* Offset of the first block. Blocks get the same alignment as the chunk. */
+#define JANET_GC_CHUNK_HEADER \
+    ((sizeof(JanetGCChunk) + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT * JANET_GC_POOL_UNIT)
+
+/* Release the memory of a block */
+static void janet_gc_free_block(JanetVM *vm, JanetGCObject *mem) {
+    uint32_t size_class = janet_gc_class(mem);
+    if (size_class) {
+        mem->flags = 0;
+        mem->data.next = vm->gc_free[size_class];
+        vm->gc_free[size_class] = mem;
+    } else {
+        janet_free(mem);
+    }
+}
+
+/* Add a chunk to an empty free list, in order of address. The list of chunks starts with the
+ * oldest one: most allocators merge chunks better when they are freed in order of address,
+ * and the oldest chunks are the most likely to have a size that is no longer in use. */
+static void janet_gc_add_chunk(uint32_t size_class) {
+    JanetGCChunk *chunk = janet_malloc(JANET_GC_CHUNK_SIZE);
+    if (NULL == chunk) {
+        JANET_OUT_OF_MEMORY;
+    }
+    chunk->size_class = size_class;
+    chunk->next = NULL;
+    if (NULL == janet_vm.gc_chunks) {
+        janet_vm.gc_chunks = chunk;
+    } else {
+        janet_vm.gc_last_chunk->next = chunk;
+    }
+    janet_vm.gc_last_chunk = chunk;
+    janet_vm.gc_chunk_count++;
+    size_t size = (size_t) size_class * JANET_GC_POOL_UNIT;
+    char *first = (char *) chunk + JANET_GC_CHUNK_HEADER;
+    char *block = first + (JANET_GC_CHUNK_SIZE - JANET_GC_CHUNK_HEADER) / size * size;
+    JanetGCObject *list = NULL;
+    while (block > first) {
+        block -= size;
+        JanetGCObject *mem = (JanetGCObject *) block;
+        mem->flags = 0;
+        mem->data.next = list;
+        list = mem;
+    }
+    janet_vm.gc_free[size_class] = list;
+}
+
+/* Return empty chunks to the system when much more is free than will be allocated until the
+ * next collection. This visits every block in every chunk, so only do that after a proportional
+ * amount of allocation, even if the last attempt found few empty chunks. */
+static void janet_gc_trim_chunks(void) {
+    size_t total = janet_vm.gc_chunk_count * JANET_GC_CHUNK_SIZE;
+    size_t unused = total - janet_vm.gc_pool_live;
+    size_t keep = janet_vm.gc_threshold;
+    size_t released = 0;
+    if (janet_vm.gc_pool_credit < total) janet_vm.gc_pool_credit += janet_vm.next_collection;
+    if (janet_vm.gc_pool_credit < total || unused - unused / 4 <= keep) return;
+    janet_vm.gc_pool_credit = 0;
+
+    /* Rebuild the free lists without the blocks of released chunks */
+    memset(janet_vm.gc_free, 0, sizeof(janet_vm.gc_free));
+    JanetGCChunk **link = &janet_vm.gc_chunks;
+    JanetGCChunk *chunk;
+    while (NULL != (chunk = *link)) {
+        size_t size = (size_t) chunk->size_class * JANET_GC_POOL_UNIT;
+        char *first = (char *) chunk + JANET_GC_CHUNK_HEADER;
+        char *block = first + (JANET_GC_CHUNK_SIZE - JANET_GC_CHUNK_HEADER) / size * size;
+        JanetGCObject *list = janet_vm.gc_free[chunk->size_class];
+        int is_empty = 1;
+        while (block > first) {
+            block -= size;
+            JanetGCObject *mem = (JanetGCObject *) block;
+            if (mem->flags) {
+                is_empty = 0;
+            } else {
+                mem->data.next = list;
+                list = mem;
+            }
+        }
+        if (is_empty && unused > keep) {
+            *link = chunk->next;
+            janet_free(chunk);
+            janet_vm.gc_chunk_count--;
+            unused -= JANET_GC_CHUNK_SIZE;
+            released += JANET_GC_CHUNK_SIZE;
+        } else {
+            janet_vm.gc_free[chunk->size_class] = list;
+            janet_vm.gc_last_chunk = chunk;
+            link = &chunk->next;
+        }
+    }
+
+#ifdef JANET_MALLOC_TRIM
+    /* By default, free only returns memory at the end of the heap to the system. Do not
+     * bother if the memory is likely to be used again soon. */
+    if (released > total / 2) malloc_trim(keep);
+#endif
+}
+
+/* Types for which janet_deinit_block does nothing */
+#define JANET_GC_PLAIN_TYPES \
+    ((1u << JANET_MEMORY_STRING) | (1u << JANET_MEMORY_TUPLE) | \
+     (1u << JANET_MEMORY_STRUCT) | (1u << JANET_MEMORY_FUNCTION))
+
+/* Free the blocks in a list that are not marked as reachable, and reset the mark of
+ * all others. Returns the size of the remaining blocks that are in chunks. */
+static size_t janet_sweep_list(void **list) {
+    JanetGCObject *previous = NULL;
+    JanetGCObject *current = *list;
+    JanetVM *vm = &janet_vm;
+    size_t live = 0;
+    size_t freed = 0;
+    while (NULL != current) {
+        JanetGCObject *next = current->data.next;
+        if (current->flags & (JANET_MEM_REACHABLE | JANET_MEM_DISABLED)) {
+            /* Blocks in between were freed */
+            if (NULL != previous) {
+                previous->data.next = current;
+            } else {
+                *list = current;
+            }
+            previous = current;
+            current->flags &= ~JANET_MEM_REACHABLE;
+            live += janet_gc_class(current);
+        } else {
+            freed++;
+            if (!((JANET_GC_PLAIN_TYPES >> janet_gc_type(current)) & 1)) janet_deinit_block(current);
+            janet_gc_free_block(vm, current);
+        }
+        current = next;
+    }
+    if (NULL != previous) {
+        previous->data.next = NULL;
+    } else {
+        *list = NULL;
+    }
+    vm->block_count -= freed;
+    return live * JANET_GC_POOL_UNIT;
+}
+
 /* Iterate over all allocated memory, and free memory that is not
  * marked as reachable. Flip the gc color flag for next sweep. */
 void janet_sweep() {
-    JanetGCObject *previous = NULL;
     JanetGCObject *current = janet_vm.weak_blocks;
     JanetGCObject *next;
 
@@ -480,47 +629,9 @@ void janet_sweep() {
         current = next;
     }
 
-    /* Sweep weak heap to free blocks */
-    previous = NULL;
-    current = janet_vm.weak_blocks;
-    while (NULL != current) {
-        next = current->data.next;
-        if (current->flags & (JANET_MEM_REACHABLE | JANET_MEM_DISABLED)) {
-            previous = current;
-            current->flags &= ~JANET_MEM_REACHABLE;
-        } else {
-            janet_vm.block_count--;
-            janet_deinit_block(current);
-            if (NULL != previous) {
-                previous->data.next = next;
-            } else {
-                janet_vm.weak_blocks = next;
-            }
-            janet_free(current);
-        }
-        current = next;
-    }
-
-    /* Sweep main heap to free blocks */
-    previous = NULL;
-    current = janet_vm.blocks;
-    while (NULL != current) {
-        next = current->data.next;
-        if (current->flags & (JANET_MEM_REACHABLE | JANET_MEM_DISABLED)) {
-            previous = current;
-            current->flags &= ~JANET_MEM_REACHABLE;
-        } else {
-            janet_vm.block_count--;
-            janet_deinit_block(current);
-            if (NULL != previous) {
-                previous->data.next = next;
-            } else {
-                janet_vm.blocks = next;
-            }
-            janet_free(current);
-        }
-        current = next;
-    }
+    /* Free blocks */
+    janet_vm.gc_pool_live = janet_sweep_list(&janet_vm.weak_blocks);
+    janet_vm.gc_pool_live += janet_sweep_list(&janet_vm.blocks);
 
 #ifdef JANET_EV
     /* Sweep threaded abstract types for references to decrement */
@@ -557,36 +668,64 @@ void janet_sweep() {
 #endif
 }
 
-/* Allocate some memory that is tracked for garbage collection */
-void *janet_gcalloc(enum JanetMemoryType type, size_t size) {
-    JanetGCObject *mem;
-
-    /* Make sure everything is inited */
-    janet_assert(NULL != janet_vm.cache, "please initialize janet before use");
-    mem = janet_malloc(size);
-
-    /* Check for bad malloc */
-    if (NULL == mem) {
-        JANET_OUT_OF_MEMORY;
-    }
-
-    /* Configure block */
-    mem->flags = type;
+/* Track a new block. The address of the VM is passed because looking up a thread local
+ * variable can take a function call in position independent code. */
+static void *janet_gc_add_block(JanetVM *vm, JanetGCObject *mem, enum JanetMemoryType type, size_t size, uint32_t size_class) {
+    mem->flags = (int32_t)(type | (size_class << JANET_MEM_CLASS_SHIFT));
 
     /* Prepend block to heap list */
-    janet_vm.next_collection += size;
+    vm->next_collection += size;
+    vm->block_count++;
     if (type < JANET_MEMORY_TABLE_WEAKK) {
         /* normal heap */
-        mem->data.next = janet_vm.blocks;
-        janet_vm.blocks = mem;
+        mem->data.next = vm->blocks;
+        vm->blocks = mem;
     } else {
         /* weak heap */
-        mem->data.next = janet_vm.weak_blocks;
-        janet_vm.weak_blocks = mem;
+        mem->data.next = vm->weak_blocks;
+        vm->weak_blocks = mem;
     }
-    janet_vm.block_count++;
 
     return (void *)mem;
+}
+
+#if defined(__GNUC__)
+#define JANET_NO_INLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define JANET_NO_INLINE __declspec(noinline)
+#else
+#define JANET_NO_INLINE
+#endif
+
+/* Allocate a block that needs memory from the system. This is a separate function to keep
+ * the common path in janet_gcalloc short. */
+static JANET_NO_INLINE void *janet_gcalloc_system(enum JanetMemoryType type, size_t size, uint32_t size_class) {
+    JanetGCObject *mem;
+
+    /* Make sure everything is inited. All free lists are empty if not. */
+    janet_assert(NULL != janet_vm.cache, "please initialize janet before use");
+    if (size_class) {
+        janet_gc_add_chunk(size_class);
+        mem = janet_vm.gc_free[size_class];
+        janet_vm.gc_free[size_class] = mem->data.next;
+    } else {
+        mem = janet_malloc(size);
+        if (NULL == mem) {
+            JANET_OUT_OF_MEMORY;
+        }
+    }
+    return janet_gc_add_block(&janet_vm, mem, type, size, size_class);
+}
+
+/* Allocate some memory that is tracked for garbage collection */
+void *janet_gcalloc(enum JanetMemoryType type, size_t size) {
+    if (size > JANET_GC_POOL_MAX) return janet_gcalloc_system(type, size, 0);
+    uint32_t size_class = (uint32_t)((size + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT);
+    JanetVM *vm = &janet_vm;
+    JanetGCObject *mem = vm->gc_free[size_class];
+    if (NULL == mem) return janet_gcalloc_system(type, size, size_class);
+    vm->gc_free[size_class] = mem->data.next;
+    return janet_gc_add_block(vm, mem, type, size, size_class);
 }
 
 static void free_one_scratch(JanetScratch *s) {
@@ -634,9 +773,10 @@ void janet_collect(void) {
     }
     janet_vm.gc_mark_phase = 0;
     janet_sweep();
-    janet_vm.next_collection = 0;
     janet_vm.gc_live_bytes = live_bytes;
     janet_gc_update_threshold();
+    janet_gc_trim_chunks();
+    janet_vm.next_collection = 0;
     janet_free_all_scratch();
 }
 
@@ -708,6 +848,18 @@ int janet_gcunrootall(Janet root) {
     return ret;
 }
 
+/* Free all blocks in a list that is no longer used */
+static void janet_clear_list(void **list) {
+    JanetGCObject *current = *list;
+    while (NULL != current) {
+        janet_deinit_block(current);
+        JanetGCObject *next = current->data.next;
+        if (!janet_gc_class(current)) janet_free(current);
+        current = next;
+    }
+    *list = NULL;
+}
+
 /* Free all allocated memory */
 void janet_clear_memory(void) {
 #ifdef JANET_EV
@@ -723,14 +875,15 @@ void janet_clear_memory(void) {
         }
     }
 #endif
-    JanetGCObject *current = janet_vm.blocks;
-    while (NULL != current) {
-        janet_deinit_block(current);
-        JanetGCObject *next = current->data.next;
-        janet_free(current);
-        current = next;
+    janet_clear_list(&janet_vm.weak_blocks);
+    janet_clear_list(&janet_vm.blocks);
+    while (NULL != janet_vm.gc_chunks) {
+        JanetGCChunk *next = janet_vm.gc_chunks->next;
+        janet_free(janet_vm.gc_chunks);
+        janet_vm.gc_chunks = next;
     }
-    janet_vm.blocks = NULL;
+    janet_vm.gc_chunk_count = 0;
+    memset(janet_vm.gc_free, 0, sizeof(janet_vm.gc_free));
     janet_free_all_scratch();
     janet_free(janet_vm.scratch_mem);
     janet_buffer_deinit(&janet_vm.string_scratch);

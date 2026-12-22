@@ -88,6 +88,18 @@ typedef struct {
     /* int32_t max_arity; */
 } JanetCFunRegistry;
 
+/* Number of size classes for small garbage collected blocks. Class 0 is unused.
+ * Each class can hold on to unused memory, so only cover the most common sizes. */
+#define JANET_GC_POOL_CLASSES 9
+
+/* Blocks of a single size class. The chunk is allocated with janet_malloc, the blocks
+ * follow the header. A free block has 0 as flags, and is in the free list of its class. */
+typedef struct JanetGCChunk JanetGCChunk;
+struct JanetGCChunk {
+    JanetGCChunk *next;
+    uint32_t size_class;
+};
+
 struct JanetVM {
     /* Place for user data */
     void *user;
@@ -141,6 +153,12 @@ struct JanetVM {
     size_t gc_threshold;
     size_t gc_live_bytes;
     size_t next_collection;
+    JanetGCObject *gc_free[JANET_GC_POOL_CLASSES]; /* Free blocks by size class */
+    JanetGCChunk *gc_chunks;
+    JanetGCChunk *gc_last_chunk; /* Only valid if there are chunks */
+    size_t gc_chunk_count;
+    size_t gc_pool_live; /* Bytes in chunks used by blocks that survived the last sweep */
+    size_t gc_pool_credit; /* Bytes allocated since chunks were last trimmed */
     size_t block_count;
     int gc_suspend;
     int gc_mark_phase;
