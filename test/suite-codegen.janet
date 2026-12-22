@@ -46,7 +46,7 @@
   [f args]
   (def fib (fiber/new (fn [] (f ;args)) :a))
   (def value (resume fib))
-  (string/format "%v %q" (fiber/status fib) value))
+  (string/format "%v %n" (fiber/status fib) value))
 
 (defn check-with
   [prepare form & arglists]
@@ -206,7 +206,7 @@
   (while (and (fiber/can-resume? fib) (< (++ steps) 100))
     (def value (resume fib answer))
     (set answer (if (= 0 (% steps 5)) :other steps))
-    (buffer/format log "%v %q\n" (fiber/status fib) value))
+    (buffer/format log "%v %n\n" (fiber/status fib) value))
   (string log))
 
 (defn fuzz-loops [seed n]
@@ -327,6 +327,64 @@
 (resume failing-operator)
 (assert (= "+" (get (first (debug/stack failing-operator)) :name)) "operator in stack trace")
 (codegen/compile +)
+
+# Tables and structs
+(def dict-keys [:a 'a "a" "" "1234567" "12345678" "123456789" "X23456789" "a longer string with the same end" "A longer string with the same end" 1 -1 0 -0 0.5 1e300 math/inf math/nan nil true false [1 2] {:k 1} (int/s64 1) type 2147483648])
+(def dicts
+  [@{} {} (table/new 0) (table/new 100) @{nil 1} (struct :a nil)
+   (tabseq [[i k] :pairs dict-keys :when (and (not (nil? k)) (= k k))] k i)
+   (table/to-struct (tabseq [[i k] :pairs dict-keys :when (and (not (nil? k)) (= k k))] k i))
+   (table/setproto @{:a 1} @{:a 2 0.5 :proto}) (table/setproto @{} (table/setproto @{} @{:a :deep 'a :symbol}))
+   (struct/with-proto {0.5 :proto 'a 3} :a 1) (struct/with-proto (struct/with-proto {:a :deep}) 1 1)
+   @{0 :zero} @{-0 :zero} {-0 :zero} @{"" 1 "12345678" 2 "a longer string with the same end" 3}
+   (table/setproto @{"b" 1} @{"a" 2 0 3 true 4 type 5})
+   (table/weak-keys 4) (table/weak-values 4)])
+(def dict-pairs (seq [d :in dicts k :in dict-keys] [d k]))
+(each form ['(fn [d k] (get d k)) '(fn [d k] (in d k)) '(fn [d k] (next d k))
+            '(fn [d k] (var r nil) (for i 0 3 (set r [r (get d k) (get d i)])) r)]
+  (check-same form ;dict-pairs))
+(each form ['(fn [d k] (put d k :new) (put d k :newer) [(get d k) (length d) d])
+            '(fn [d k] (put d k :new) (put d k nil) (put d k false) [(get d k) (length d) d])]
+  (check-changing form ;(filter (fn [[d k]] (table? d)) dict-pairs)))
+(check-same '(fn [d] (def seen @[]) (eachp [k v] d (array/push seen k v)) seen) ;(map tuple dicts))
+(check-changing '(fn [d] (def seen @[]) (each k (keys d) (put d k nil)) (eachk k d (array/push seen k)) [seen d]) ;(map tuple (filter table? dicts)))
+(check-same '(fn [] (def d (tabseq [i :range [1 40]] i i)) (def seen @[]) (eachk k d (array/push seen k) (put d k nil)) [seen d]) [])
+(let [cycle @{:a 1}]
+  (table/setproto cycle cycle)
+  (check-same '(fn [d] [(get d :a) (get d :b)]) [cycle]))
+# The limit for the length of a prototype chain
+(let [chain (seq [i :range [0 205]] @{i i :last i})]
+  (for i 0 204 (table/setproto (chain i) (chain (+ i 1))))
+  (check-same '(fn [d k] (get d k)) ;(seq [k :in [1 198 199 200 201]] [(chain 0) k])))
+
+# Different strings with the same hash, with equal and different lengths
+(each [a b] [["key-149702" "key-162580"] ["key-102862" "key-259024"] ["key-46752" "k64531"] ["k9663" "key-79626"]]
+  (check-same '(fn [a b] (def d @{a 1}) [(get d b) (do (put d b 2) (get d a)) (get d b) (length d)]) [a b] [b a]))
+# Deleted entries count when deciding to grow, which shows in the order of keys
+(check-same '(fn [] (def d @{}) (def log @[]) (for i 1 200 (put d i i) (put d (- i 3) nil) (array/push log ;(keys d))) log) [])
+
+# The same random changes to tables with many collisions and deleted entries
+(defn table-changes [seed]
+  ~(fn []
+     (def rng (math/rng ,seed))
+     (def d @{})
+     (def log @[])
+     (def ks [,;(seq [i :range [0 24]] (case (% i 6) 0 (keyword "k" i) 1 ~(quote ,(symbol "s" i)) 2 (/ (- i 2) 2) 3 (string "text " i) 4 (string/repeat (string i) 9) (if (< i 12) (odd? i) (- i))))])
+     (var last nil)
+     (for i 0 400
+       (def k (in ks (math/rng-int rng (if (< (% i 100) 50) 24 8))))
+       (def action (math/rng-int rng 6))
+       (cond
+         (< action 2) (put d (if (string? k) (string/slice k) k) i)
+         (= action 2) (put d k nil)
+         (= action 3) (array/push log (get d k))
+         (= action 4) (do (set last (next d last)) (array/push log last))
+         (array/push log (length d)))
+       (if (nil? (get d last)) (set last nil)))
+     (eachp [k v] d (array/push log k v))
+     (eachp [k v] (table/to-struct d) (array/push log k v (get d k)))
+     log))
+(each seed (range 40) (check-same (table-changes seed) []))
 
 # Closures, on and off the stack
 (check-same '(fn [n]

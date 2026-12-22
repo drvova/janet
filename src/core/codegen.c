@@ -212,11 +212,16 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_SUB_LOAD (0x2B)
 #define CG_CMP_LOAD (0x3B)
 #define CG_TEST (0x85)
+#define CG_XOR (0x31)
+#define CG_AND (0x21)
+#define CG_CMP (0x39)
+#define CG_IMUL (0x0FAF)
 #define CG_TEST_IMM (0xF7)
 #define CG_MOVZX_LOAD8 (0x0FB6)
 #define CG_MOVZX_LOAD16 (0x0FB7)
 #define CG_ALU_IMM8 (0x83)
 #define CG_ALU_IMM (0x81)
+#define CG_ALU_IMM_AND 4
 #define CG_ALU_IMM_CMP 7
 #define CG_SHIFT_IMM (0xC1)
 #define CG_SHIFT_CL (0xD3)
@@ -224,6 +229,8 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_SHIFT_SHR 5
 #define CG_SHIFT_SAR 7
 #define CG_GROUP5 (0xFF)
+#define CG_GROUP5_INC 0
+#define CG_GROUP5_DEC 1
 #define CG_GROUP5_CALL 2
 #define CG_GROUP5_JMP 4
 #define CG_MOVSD_LOAD (0xF20F10)
@@ -311,6 +318,10 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 /* Relative to the contents of a tuple */
 #define CG_TUPLE_LENGTH \
     ((int32_t) offsetof(JanetTupleHead, length) - (int32_t) offsetof(JanetTupleHead, data))
+
+/* Relative to the contents of a struct */
+#define CG_STRUCT_FIELD(field) \
+    ((int32_t) offsetof(JanetStructHead, field) - (int32_t) offsetof(JanetStructHead, data))
 
 /* Instruction fields, as in vm.c */
 #define CG_OPCODE(instr) ((instr) & 0x7F)
@@ -459,8 +470,25 @@ static void cg_split_pointer(Codegen *c, Reg reg, Reg tag) {
 
 #define CG_TAG(type) ((int32_t) janet_nanbox_lowtag(type))
 
-/* Load the items of an array or tuple to rax, and its length to edx. */
-static void cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot, int allow_tuple) {
+/* Jumps to a slow path that follows later on */
+typedef struct {
+    size_t positions[16];
+    int count;
+} SlowJumps;
+
+static void cg_slow_if(Codegen *c, SlowJumps *slow, Cond cc) {
+    janet_assert(slow->count < 16, "too many jumps");
+    slow->positions[slow->count++] = cg_jump_start(c, cc);
+}
+
+static void cg_slow_here(Codegen *c, SlowJumps *slow) {
+    for (int i = 0; i < slow->count; i++) cg_jump_here(c, slow->positions[i]);
+}
+
+/* Load the items of an array or tuple to rax, and its length to edx. Any other
+ * type jumps to other with its pointer in rax and tag in rcx, or takes the slow
+ * path if other is NULL. */
+static void cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot, int allow_tuple, SlowJumps *other) {
     cg_load_slot(c, RAX, slot);
     cg_split_pointer(c, RAX, RCX);
     cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
@@ -473,7 +501,8 @@ static void cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot, int allow_tu
         size_t done = cg_jump_start(c, CC_ALWAYS);
         cg_jump_here(c, not_array);
         cg_cmp_imm(c, RCX, CG_TAG(JANET_TUPLE));
-        cg_jump_slow(c, CC_NE, pc);
+        if (other) cg_slow_if(c, other, CC_NE);
+        else cg_jump_slow(c, CC_NE, pc);
         cg_op_rm(c, CG_MOV_LOAD, RDX, RAX, CG_TUPLE_LENGTH);
         cg_jump_here(c, done);
     }
@@ -856,21 +885,6 @@ static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
     return e;
 }
 
-/* Jumps to a slow path that follows later on */
-typedef struct {
-    size_t positions[16];
-    int count;
-} SlowJumps;
-
-static void cg_slow_if(Codegen *c, SlowJumps *slow, Cond cc) {
-    janet_assert(slow->count < 16, "too many jumps");
-    slow->positions[slow->count++] = cg_jump_start(c, cc);
-}
-
-static void cg_slow_here(Codegen *c, SlowJumps *slow) {
-    for (int i = 0; i < slow->count; i++) cg_jump_here(c, slow->positions[i]);
-}
-
 /* Load the active machine code of the funcdef in def, or take the slow path */
 static void cg_load_machine_code(Codegen *c, SlowJumps *slow, Reg mc, Reg def) {
     cg_op_rm(c, CG_W | CG_MOV_LOAD, mc, def, CG_FIELD(JanetFuncDef, machine_code));
@@ -1094,10 +1108,31 @@ static void cg_call(Codegen *c, int32_t pc, int tail) {
              tail ? CG_FIELD(JanetVM, codegen_tailcall) : CG_FIELD(JanetVM, codegen_call));
 }
 
-/* The key after a key of an array or tuple, or nil */
+/* Call a stub from cg_stub_find with the pointer and tag in rax and rcx */
+static void cg_find(Codegen *c, int32_t pc, uint32_t key, int32_t stub) {
+    cg_load_slot(c, RSI, key);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, stub);
+    cg_jump_slow(c, CC_B, pc);
+}
+
+static void cg_get(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    SlowJumps other = { {0}, 0 };
+    cg_load_sequence(c, pc, CG_IB(instr), 1, &other);
+    cg_load_index(c, pc, CG_IC(instr));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, RAX, RAX, RCX, 3);
+    size_t done = cg_jump_start(c, CC_ALWAYS);
+    cg_slow_here(c, &other);
+    cg_find(c, pc, CG_IC(instr), CG_FIELD(JanetVM, codegen_find_value));
+    cg_jump_here(c, done);
+    cg_store_slot(c, CG_IA(instr), RAX);
+}
+
+/* The key after another key, or nil */
 static void cg_next(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
-    cg_load_sequence(c, pc, CG_IB(instr), 1);
+    SlowJumps other = { {0}, 0 };
+    cg_load_sequence(c, pc, CG_IB(instr), 1, &other);
     cg_load_slot(c, RSI, CG_IC(instr));
     cg_mov_imm64(c, RDI, janet_wrap_nil().u64);
     cg_mov_imm64(c, RCX, 0);
@@ -1110,18 +1145,22 @@ static void cg_next(Codegen *c, int32_t pc) {
     size_t end = cg_jump_start(c, CC_AE); /* unsigned, so includes negative keys */
     cg_store_int(c, CG_IA(instr), RCX);
     size_t done = cg_jump_start(c, CC_ALWAYS);
+    cg_slow_here(c, &other);
+    cg_find(c, pc, CG_IC(instr), CG_FIELD(JanetVM, codegen_find_next));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, RDI);
     cg_jump_here(c, end);
     cg_store_slot(c, CG_IA(instr), RDI);
     cg_jump_here(c, done);
 }
 
-/* Replace an item of an array, or append one if there is capacity left */
+/* Change a table, replace an item of an array, or append one if there is capacity
+ * left */
 static void cg_put(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
     cg_load_slot(c, RAX, CG_IA(instr));
     cg_split_pointer(c, RAX, RCX);
     cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
-    cg_jump_slow(c, CC_NE, pc);
+    size_t other = cg_jump_start(c, CC_NE);
     cg_load_int(c, pc, RCX, CG_IB(instr));
     cg_op_rm(c, CG_CMP_LOAD, RCX, RAX, CG_FIELD(JanetArray, count));
     size_t replace = cg_jump_start(c, CC_B);
@@ -1134,6 +1173,12 @@ static void cg_put(Codegen *c, int32_t pc) {
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetArray, data));
     cg_load_slot(c, RDX, CG_IC(instr));
     cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, RAX, RCX, 3);
+    size_t done = cg_jump_start(c, CC_ALWAYS);
+
+    cg_jump_here(c, other);
+    cg_load_slot(c, R11, CG_IC(instr));
+    cg_find(c, pc, CG_IB(instr), CG_FIELD(JanetVM, codegen_find_put));
+    cg_jump_here(c, done);
 }
 
 /* Order two numbers as -1, 0 or 1. NaN takes the slow path. */
@@ -1342,13 +1387,10 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         }
         case JOP_IN:
         case JOP_GET:
-            cg_load_sequence(c, pc, CG_IB(instr), 1);
-            cg_load_index(c, pc, CG_IC(instr));
-            cg_op_rx(c, CG_W | CG_MOV_LOAD, RAX, RAX, RCX, 3);
-            cg_store_slot(c, CG_IA(instr), RAX);
+            cg_get(c, pc);
             break;
         case JOP_GET_INDEX:
-            cg_load_sequence(c, pc, CG_IB(instr), 1);
+            cg_load_sequence(c, pc, CG_IB(instr), 1, NULL);
             cg_check_constant_index(c, pc, CG_IC(instr));
             cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_SLOT(CG_IC(instr)));
             cg_store_slot(c, CG_IA(instr), RAX);
@@ -1360,14 +1402,14 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_next(c, pc);
             break;
         case JOP_LENGTH:
-            cg_load_sequence(c, pc, CG_IE(instr), 1);
+            cg_load_sequence(c, pc, CG_IE(instr), 1, NULL);
             cg_store_int(c, CG_IA(instr), RDX);
             break;
         case JOP_COMPARE:
             cg_order(c, pc);
             break;
         case JOP_PUT_INDEX:
-            cg_load_sequence(c, pc, CG_IA(instr), 0);
+            cg_load_sequence(c, pc, CG_IA(instr), 0, NULL);
             cg_check_constant_index(c, pc, CG_IC(instr));
             cg_load_slot(c, RDX, CG_IB(instr));
             cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, RAX, CG_SLOT(CG_IC(instr)));
@@ -1528,8 +1570,324 @@ static void cg_stub_return(Codegen *c) {
 
 /* Map the code that connects C with compiled functions, and those to each
  * other. Unlike the functions it is never freed while the VM exists. */
+/* What to do with a key of a table or struct */
+typedef enum {
+    FIND_VALUE, /* Get the value, or nil. Includes prototypes. */
+    FIND_NEXT,  /* Get the key that follows in iteration order, or nil */
+    FIND_PUT    /* Set the value to r11. Only for tables. */
+} FindKind;
+
+/* How to compare keys */
+typedef enum {
+    MATCH_BITS,  /* Equal keys have the same bits */
+    MATCH_ZERO,  /* For 0 and -0. The hash is always 0. */
+    MATCH_STRING /* Strings with the pointer in rdx */
+} MatchKind;
+
+/* Relative to the contents of a string */
+#define CG_STRING_FIELD(field) \
+    ((int32_t) offsetof(JanetStringHead, field) - (int32_t) offsetof(JanetStringHead, data))
+
+/* Hash the bits of rsi to edi, as janet_hash_u64 */
+static void cg_hash_bits(Codegen *c) {
+    static const uint64_t factors[] = { 0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL };
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RSI, RDI);
+    for (int i = 0;; i++) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, RDX);
+        cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDX, 33);
+        cg_op_rr(c, CG_W | CG_XOR, RDX, RDI);
+        if (i == 2) break;
+        cg_mov_imm64(c, RDX, factors[i]);
+        cg_op_rr(c, CG_W | CG_IMUL, RDI, RDX);
+    }
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDI, 32);
+}
+
+/* Return from a find stub. The carry flag tells the caller to use C code. */
+static void cg_find_return(Codegen *c, MatchKind match, int use_c) {
+    static const uint8_t restore[] = { 0x41, 0x5F, 0x41, 0x5C, 0x5D, 0x5B }; /* pop r15, r12, rbp, rbx */
+    if (match == MATCH_STRING) cg_emit_bytes(c, restore, sizeof(restore));
+    cg_emit1(c, use_c ? 0xF9 : 0xF8); /* stc or clc */
+    cg_emit1(c, 0xC3); /* ret */
+}
+
+/* Jump to equal if the string in entry has the same contents as the one that
+ * starts 8 bytes after r12, given the hash in edi. */
+static void cg_match_string(Codegen *c, SlowJumps *equal, Reg entry) {
+    SlowJumps differ = { {0}, 0 };
+    const Reg other = RBX, left = RBP, temp = R15;
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, other, entry, CG_FIELD(JanetKV, key));
+    cg_split_pointer(c, other, temp);
+    cg_cmp_imm(c, temp, CG_TAG(JANET_STRING));
+    cg_slow_if(c, &differ, CC_NE);
+    cg_op_rm(c, CG_CMP_LOAD, RDI, other, CG_STRING_FIELD(hash));
+    cg_slow_if(c, &differ, CC_NE);
+    cg_op_rm(c, CG_MOV_LOAD, left, R12, CG_STRING_FIELD(length) + 8);
+    cg_op_rm(c, CG_CMP_LOAD, left, other, CG_STRING_FIELD(length));
+    cg_slow_if(c, &differ, CC_NE);
+
+    /* Compare 8 bytes at a time from the end. The last ones may include the
+     * length and hash in front of the contents, which are known to be equal. */
+    cg_op_rm(c, CG_W | CG_LEA, other, other, -8);
+    size_t loop = c->count;
+    cg_op_rr(c, CG_TEST, left, left);
+    cg_slow_if(c, equal, CC_LE);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, temp, R12, left, 0);
+    cg_op_rx(c, CG_W | CG_CMP_LOAD, temp, other, left, 0);
+    cg_slow_if(c, &differ, CC_NE);
+    cg_op_rm(c, CG_LEA, left, left, -8);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), loop);
+    cg_slow_here(c, &differ);
+}
+
+/* Load the entries of the table or struct with its pointer and tag in rax and
+ * rcx: capacity to r8, and start to r9. */
+static void cg_load_entries(Codegen *c, FindKind kind) {
+    size_t is_struct = 0;
+    if (kind != FIND_PUT) {
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_TABLE));
+        is_struct = cg_jump_start(c, CC_NE);
+    }
+    cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_FIELD(JanetTable, capacity));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, RAX, CG_FIELD(JanetTable, data));
+    if (kind == FIND_VALUE) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_FIELD(JanetTable, proto));
+    if (kind != FIND_PUT) {
+        size_t done = cg_jump_start(c, CC_ALWAYS);
+        cg_jump_here(c, is_struct);
+        cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_STRUCT_FIELD(capacity));
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, R9);
+        if (kind == FIND_VALUE) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_STRUCT_FIELD(proto));
+        cg_jump_here(c, done);
+    }
+}
+
+/* Load the address after the last entry to r8, given the result of cg_load_entries */
+static void cg_load_end(Codegen *c) {
+    cg_op_rx(c, CG_W | CG_LEA, R8, R8, R8, 0); /* an entry has two words */
+    cg_op_rx(c, CG_W | CG_LEA, R8, R9, R8, 3);
+}
+
+/* Return the first key after the entry in rdx, up to the end in r8 */
+static void cg_find_next(Codegen *c, MatchKind match) {
+    const Reg nil = RAX, entry = RDX, end = R8;
+    size_t loop = c->count;
+    cg_op_rm(c, CG_W | CG_LEA, entry, entry, sizeof(JanetKV));
+    cg_op_rr(c, CG_W | CG_CMP, end, entry);
+    size_t none = cg_jump_start(c, CC_AE);
+    cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, key));
+    cg_jump_patch(c, cg_jump_start(c, CC_E), loop);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, entry, CG_FIELD(JanetKV, key));
+    cg_jump_here(c, none);
+    cg_find_return(c, match, 0);
+}
+
+/* Search for the key in rsi with its hash in edi, as janet_dict_find, and then
+ * return from the stub. */
+static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
+    SlowJumps use_c = { {0}, 0 };
+    SlowJumps found = { {0}, 0 };
+    const Reg nil = RAX, table = RCX, entry = RDX, key = RSI, hash = RDI, end = R8, start = R9;
+    const Reg proto = R10, depth = R11; /* FIND_VALUE */
+    const Reg value = R11;              /* FIND_PUT */
+
+    if (match == MATCH_STRING) {
+        static const uint8_t save[] = { 0x53, 0x55, 0x41, 0x54, 0x41, 0x57 }; /* push rbx, rbp, r12, r15 */
+        cg_emit_bytes(c, save, sizeof(save));
+        cg_op_rm(c, CG_W | CG_LEA, R12, RDX, -8);
+    }
+    if (kind == FIND_VALUE) cg_mov_imm64(c, depth, JANET_MAX_PROTO_DEPTH);
+    size_t next_proto = c->count;
+    cg_load_entries(c, kind);
+    if (kind == FIND_PUT) cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, table);
+
+    cg_op_rr(c, CG_TEST, R8, R8);
+    cg_slow_if(c, &use_c, CC_E);
+    if (match == MATCH_ZERO) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, start, entry);
+    } else {
+        cg_op_rm(c, CG_LEA, entry, R8, -1);
+        cg_op_rr(c, CG_AND, hash, entry);
+        cg_op_rx(c, CG_W | CG_LEA, entry, entry, entry, 0);
+        cg_op_rx(c, CG_W | CG_LEA, entry, start, entry, 3);
+    }
+    cg_load_end(c);
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
+
+    /* Unused entries have a nil key, and a value of false if they were deleted.
+     * The search only ends at an entry that was never in use. */
+    size_t probe = c->count;
+    cg_op_rm(c, CG_W | CG_CMP, key, entry, CG_FIELD(JanetKV, key));
+    cg_slow_if(c, &found, CC_E);
+    cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, key));
+    size_t used = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, value));
+    size_t missing = cg_jump_start(c, CC_E);
+    size_t deleted = cg_jump_start(c, CC_ALWAYS);
+    cg_jump_here(c, used);
+    if (match == MATCH_ZERO) {
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RDI, entry, CG_FIELD(JanetKV, key));
+        cg_op_rx(c, CG_W | CG_LEA, RDI, RDI, RDI, 0); /* drops the sign */
+        cg_op_rr(c, CG_W | CG_TEST, RDI, RDI);
+        cg_slow_if(c, &found, CC_E);
+    } else if (match == MATCH_STRING) {
+        cg_match_string(c, &found, entry);
+    }
+    cg_jump_here(c, deleted);
+    cg_op_rm(c, CG_W | CG_LEA, entry, entry, sizeof(JanetKV));
+    cg_op_rr(c, CG_W | CG_CMP, end, entry);
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), probe);
+
+    /* Go on from the start, but only once in case that everything is in use */
+    cg_op_rr(c, CG_W | CG_TEST, start, start);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, start, entry);
+    cg_mov_imm64(c, start, 0);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), probe);
+
+    cg_jump_here(c, missing);
+    if (kind == FIND_VALUE) {
+        cg_op_rr(c, CG_W | CG_TEST, proto, proto);
+        size_t no_proto = cg_jump_start(c, CC_E);
+        cg_op_rm(c, CG_LEA, depth, depth, -1);
+        cg_op_rr(c, CG_TEST, depth, depth);
+        size_t too_deep = cg_jump_start(c, CC_E);
+        cg_op_rr(c, CG_W | CG_MOV_STORE, proto, RAX);
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next_proto);
+        cg_jump_here(c, no_proto);
+        cg_jump_here(c, too_deep);
+        cg_find_return(c, match, 0); /* nil is in rax */
+        cg_slow_here(c, &found);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, entry, CG_FIELD(JanetKV, value));
+        cg_find_return(c, match, 0);
+    } else if (kind == FIND_NEXT) {
+        cg_slow_here(c, &found);
+        cg_find_next(c, match);
+    } else {
+        /* As janet_table_put for a new key. Only C code can make space. */
+        const Reg temp = R8;
+        cg_op_rr(c, CG_W | CG_CMP, nil, value);
+        size_t nothing = cg_jump_start(c, CC_E);
+        cg_op_rm(c, CG_MOV_LOAD, temp, table, CG_FIELD(JanetTable, count));
+        cg_op_rm(c, CG_ADD_LOAD, temp, table, CG_FIELD(JanetTable, deleted));
+        cg_op_rx(c, CG_W | CG_LEA, temp, temp, temp, 0);
+        cg_op_rm(c, CG_W | CG_LEA, temp, temp, 2);
+        cg_op_rm(c, CG_CMP_LOAD, temp, table, CG_FIELD(JanetTable, capacity));
+        cg_slow_if(c, &use_c, CC_G);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, table, CG_FIELD(JanetTable, count));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, key, entry, CG_FIELD(JanetKV, key));
+        size_t store = c->count;
+        cg_op_rm(c, CG_W | CG_MOV_STORE, value, entry, CG_FIELD(JanetKV, value));
+        cg_jump_here(c, nothing);
+        cg_find_return(c, match, 0);
+
+        /* Replace the value, or remove the key as janet_table_remove */
+        cg_slow_here(c, &found);
+        cg_op_rr(c, CG_W | CG_CMP, nil, value);
+        cg_jump_patch(c, cg_jump_start(c, CC_NE), store);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_DEC, table, CG_FIELD(JanetTable, count));
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, table, CG_FIELD(JanetTable, deleted));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, nil, entry, CG_FIELD(JanetKV, key));
+        cg_mov_imm64(c, value, janet_wrap_false().u64);
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), store);
+    }
+
+    cg_slow_here(c, &use_c);
+    cg_find_return(c, match, 1);
+}
+
+/* Handle a key of the table or struct with its pointer and tag in rax and rcx.
+ * This is a normal call, with the key in rsi and the result in rax. Sets the
+ * carry flag, without any change, if C code needs to handle the case instead:
+ * other types, keys that need code of their own to compare, and tables without
+ * space for a new key. Keeps all registers that hold numbers in specialized code. */
+static void cg_stub_find(Codegen *c, FindKind kind) {
+    static const JanetType needs_c[] = { JANET_TUPLE, JANET_STRUCT, JANET_ABSTRACT };
+    SlowJumps use_c = { {0}, 0 };
+    const Reg key = RSI, pointer = RDX, tag = RDI;
+
+    cg_cmp_imm(c, RCX, CG_TAG(JANET_TABLE));
+    if (kind == FIND_PUT) {
+        cg_slow_if(c, &use_c, CC_NE);
+    } else {
+        size_t is_table = cg_jump_start(c, CC_E);
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_STRUCT));
+        cg_slow_if(c, &use_c, CC_NE);
+        cg_jump_here(c, is_table);
+    }
+
+    cg_mov_imm64(c, RDI, janet_wrap_nil().u64);
+    cg_op_rr(c, CG_W | CG_CMP, RDI, key);
+    size_t not_nil = cg_jump_start(c, CC_NE);
+    if (kind == FIND_NEXT) {
+        cg_load_entries(c, kind);
+        cg_load_end(c);
+        cg_op_rm(c, CG_W | CG_LEA, RDX, R9, -(int32_t) sizeof(JanetKV));
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, RAX);
+        cg_find_next(c, MATCH_BITS);
+    } else {
+        /* Never in use */
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, RAX);
+        cg_find_return(c, MATCH_BITS, 0);
+    }
+    cg_jump_here(c, not_nil);
+
+    /* Numbers */
+    cg_op_rr(c, CG_MOVQ_XMM_REG, 0, key);
+    cg_op_rr(c, CG_UCOMISD, 0, 0);
+    size_t not_number = cg_jump_start(c, CC_P);
+    cg_op_rx(c, CG_W | CG_LEA, RDX, key, key, 0);
+    cg_op_rr(c, CG_W | CG_TEST, RDX, RDX);
+    size_t is_zero = cg_jump_start(c, CC_E);
+    size_t hash_bits = c->count;
+    cg_hash_bits(c);
+    size_t find_bits = c->count;
+    cg_find_key(c, kind, MATCH_BITS);
+    cg_jump_here(c, is_zero);
+    cg_find_key(c, kind, MATCH_ZERO);
+
+    cg_jump_here(c, not_number);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, key, pointer);
+    cg_split_pointer(c, pointer, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_KEYWORD));
+    size_t is_keyword = cg_jump_start(c, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_SYMBOL));
+    size_t not_symbol = cg_jump_start(c, CC_NE);
+    cg_jump_here(c, is_keyword);
+    cg_op_rm(c, CG_MOV_LOAD, RDI, pointer, CG_STRING_FIELD(hash));
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), find_bits);
+    cg_jump_here(c, not_symbol);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_STRING));
+    size_t is_string = cg_jump_start(c, CC_E);
+
+    for (size_t i = 0; i < sizeof(needs_c) / sizeof(needs_c[0]); i++) {
+        cg_cmp_imm(c, tag, CG_TAG(needs_c[i]));
+        cg_slow_if(c, &use_c, CC_E);
+    }
+    if (kind == FIND_PUT) {
+        /* NaN is ignored. All types besides numbers have a higher tag. */
+        cg_cmp_imm(c, tag, CG_TAG(JANET_NUMBER));
+        size_t is_valid = cg_jump_start(c, CC_G);
+        cg_find_return(c, MATCH_BITS, 0);
+        cg_jump_here(c, is_valid);
+    }
+    cg_cmp_imm(c, tag, CG_TAG(JANET_BOOLEAN));
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), hash_bits); /* addresses */
+    cg_op_rr(c, CG_MOV_STORE, key, tag);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, tag);
+    cg_emit4(c, 1);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), find_bits);
+
+    cg_jump_here(c, is_string);
+    cg_op_rm(c, CG_MOV_LOAD, RDI, pointer, CG_STRING_FIELD(hash));
+    cg_find_key(c, kind, MATCH_STRING);
+
+    cg_slow_here(c, &use_c);
+    cg_find_return(c, MATCH_BITS, 1);
+}
+
 static int cg_ensure_stubs(void) {
     if (janet_vm.codegen_stubs) return 1;
+    janet_assert(CG_STRING_FIELD(length) == -8 && CG_STRING_FIELD(hash) == -4, "unexpected layout of strings");
     Codegen c;
     memset(&c, 0, sizeof(c));
 
@@ -1563,6 +1921,12 @@ static int cg_ensure_stubs(void) {
     cg_stub_call(&c, 1);
     size_t collect_offset = c.count;
     cg_stub_transfer(&c, janet_vm_op_collect);
+    size_t find_value_offset = c.count;
+    cg_stub_find(&c, FIND_VALUE);
+    size_t find_put_offset = c.count;
+    cg_stub_find(&c, FIND_PUT);
+    size_t find_next_offset = c.count;
+    cg_stub_find(&c, FIND_NEXT);
 
     size_t mapped_size;
     uint8_t *code = cg_map_code(&c, &mapped_size);
@@ -1575,6 +1939,9 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_return = code + return_offset;
     janet_vm.codegen_tailcall = code + tailcall_offset;
     janet_vm.codegen_collect = code + collect_offset;
+    janet_vm.codegen_find_value = code + find_value_offset;
+    janet_vm.codegen_find_put = code + find_put_offset;
+    janet_vm.codegen_find_next = code + find_next_offset;
     return 1;
 }
 

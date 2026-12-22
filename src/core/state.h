@@ -170,6 +170,9 @@ struct JanetVM {
     void *codegen_return;
     void *codegen_tailcall;
     void *codegen_collect;
+    void *codegen_find_value;
+    void *codegen_find_put;
+    void *codegen_find_next;
 
     /* Random number generator */
     JanetRNG rng;
