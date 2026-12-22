@@ -137,7 +137,8 @@ JANET_LOCAL_HEADERS=src/core/features.h \
 					src/core/regalloc.h \
 					src/core/compile.h \
 					src/core/emit.h \
-					src/core/symcache.h
+					src/core/symcache.h \
+					src/core/codegen.h
 
 JANET_CORE_SOURCES=src/core/abstract.c \
 				   src/core/array.c \
@@ -146,6 +147,7 @@ JANET_CORE_SOURCES=src/core/abstract.c \
 				   src/core/bytecode.c \
 				   src/core/capi.c \
 				   src/core/cfuns.c \
+				   src/core/codegen.c \
 				   src/core/compile.c \
 				   src/core/corelib.c \
 				   src/core/debug.c \

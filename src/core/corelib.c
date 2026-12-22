@@ -1122,6 +1122,7 @@ static void janet_load_libs(JanetTable *env) {
     janet_lib_os(env);
     janet_lib_parse(env);
     janet_lib_compile(env);
+    janet_lib_codegen(env);
     janet_lib_debug(env);
     janet_lib_string(env);
     janet_lib_marsh(env);

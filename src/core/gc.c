@@ -26,6 +26,7 @@
 #include "state.h"
 #include "symcache.h"
 #include "gc.h"
+#include "codegen.h"
 #include "util.h"
 #include "fiber.h"
 #include "vector.h"
@@ -401,6 +402,7 @@ static void janet_deinit_block(JanetGCObject *mem) {
             janet_free(def->sourcemap);
             janet_free(def->closure_bitset);
             janet_free(def->symbolmap);
+            janet_codegen_free(def);
         }
         break;
     }

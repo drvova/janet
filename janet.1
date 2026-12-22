@@ -185,6 +185,11 @@ Open a REPL (Read Eval Print Loop) after executing all sources. By default, if J
 arguments, a REPL is opened.
 
 .TP
+.BR \-g
+Compile functions to machine code instead of bytecode as they are defined. Only supported
+on x86-64, except for Windows. Functions from the core library are not affected.
+
+.TP
 .BR \-R
 If using the REPL, disable loading the user profile from the JANET_PROFILE environment variable.
 

@@ -310,6 +310,7 @@ void janet_lib_parse(JanetTable *env);
 void janet_lib_asm(JanetTable *env);
 #endif
 void janet_lib_compile(JanetTable *env);
+void janet_lib_codegen(JanetTable *env);
 void janet_lib_debug(JanetTable *env);
 #ifdef JANET_PEG
 void janet_lib_peg(JanetTable *env);

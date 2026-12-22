@@ -28,6 +28,7 @@
 #include "gc.h"
 #include "symcache.h"
 #include "util.h"
+#include "codegen.h"
 #endif
 
 #include <math.h>
@@ -92,9 +93,20 @@
 /* Next instruction variations */
 #define maybe_collect() do {\
     if (janet_vm.next_collection >= janet_vm.gc_threshold) janet_collect(); } while (0)
-#define vm_checkgc_next() maybe_collect(); vm_next()
 #define vm_pcnext() pc++; vm_next()
 #define vm_checkgc_pcnext() maybe_collect(); vm_pcnext()
+
+/* Continue in machine code if the current function has some */
+#ifdef JANET_CODEGEN
+#define vm_enter_compiled() do { \
+    if (func->def->machine_code && func->def->machine_code->active) { \
+        janet_codegen_run(fiber, pc); \
+        vm_restore(); \
+    } \
+} while (0)
+#else
+#define vm_enter_compiled()
+#endif
 
 /* Handle certain errors in main vm loop */
 #define vm_throw(e) do { vm_commit(); janet_panic(e); } while (0)
@@ -183,6 +195,24 @@
         }\
     }
 #define vm_binop(op) _vm_binop(op, janet_wrap_number)
+/* expr is in terms of x1 and x2 */
+#define vm_mathop(lmethod, rmethod, expr)\
+    {\
+        Janet op1 = stack[B];\
+        Janet op2 = stack[C];\
+        if (janet_checktype(op1, JANET_NUMBER) && janet_checktype(op2, JANET_NUMBER)) {\
+            double x1 = janet_unwrap_number(op1);\
+            double x2 = janet_unwrap_number(op2);\
+            stack[A] = janet_wrap_number(expr);\
+            vm_pcnext();\
+        } else {\
+            vm_commit();\
+            Janet a = janet_binop_call(lmethod, rmethod, op1, op2);\
+            stack = fiber->data + fiber->frame;\
+            stack[A] = a;\
+            vm_checkgc_pcnext();\
+        }\
+    }
 #define _vm_bitop(op, type1, rangecheck, msg)\
     {\
         Janet op1 = stack[B];\
@@ -415,6 +445,99 @@ static Janet janet_binop_call(const char *lmethod, const char *rmethod, Janet lh
 /* Forward declaration */
 static JanetSignal janet_check_can_resume(JanetFiber *fiber, Janet *out, int is_cancel);
 static JanetSignal janet_continue_no_check(JanetFiber *fiber, Janet in, Janet *out);
+
+/* JOP_CLOSURE */
+static void vm_op_closure(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    JanetFunction *func = janet_stack_frame(stack)->func;
+    int32_t defindex = (int32_t)E;
+    vm_assert(defindex < func->def->defs_length, "invalid funcdef");
+    JanetFuncDef *fd = func->def->defs[defindex];
+    int32_t elen = fd->environments_length;
+    JanetFunction *fn = janet_gcalloc(JANET_MEMORY_FUNCTION, sizeof(JanetFunction) + ((size_t) elen * sizeof(JanetFuncEnv *)));
+    fn->def = fd;
+    for (int32_t i = 0; i < elen; ++i) {
+        int32_t inherit = fd->environments[i];
+        if (inherit < 0 || inherit >= func->def->environments_length) {
+            JanetStackFrame *frame = janet_stack_frame(stack);
+            if (!frame->env) {
+                /* Lazy capture of current stack frame */
+                JanetFuncEnv *env = janet_gcalloc(JANET_MEMORY_FUNCENV, sizeof(JanetFuncEnv));
+                env->offset = fiber->frame;
+                env->as.fiber = fiber;
+                env->length = func->def->slotcount;
+                frame->env = env;
+            }
+            fn->envs[i] = frame->env;
+        } else {
+            fn->envs[i] = func->envs[inherit];
+        }
+    }
+    stack[A] = janet_wrap_function(fn);
+}
+
+/* All JOP_MAKE_* instructions, which build a value from the pushed arguments */
+static void vm_op_make(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    int32_t count = fiber->stacktop - fiber->stackstart;
+    Janet *mem = fiber->data + fiber->stackstart;
+    Janet value;
+    switch (*pc & 0x7F) {
+        default:
+        case JOP_MAKE_ARRAY:
+            value = janet_wrap_array(janet_array_n(mem, count));
+            break;
+        case JOP_MAKE_TUPLE:
+            value = janet_wrap_tuple(janet_tuple_n(mem, count));
+            break;
+        case JOP_MAKE_BRACKET_TUPLE: {
+            const Janet *tup = janet_tuple_n(mem, count);
+            janet_tuple_flag(tup) |= JANET_TUPLE_FLAG_BRACKETCTOR;
+            value = janet_wrap_tuple(tup);
+            break;
+        }
+        case JOP_MAKE_TABLE: {
+            if (count & 1) {
+                vm_commit();
+                janet_panicf("expected even number of arguments to table constructor, got %d", count);
+            }
+            JanetTable *table = janet_table(count / 2);
+            for (int32_t i = 0; i < count; i += 2)
+                janet_table_put(table, mem[i], mem[i + 1]);
+            value = janet_wrap_table(table);
+            break;
+        }
+        case JOP_MAKE_STRUCT: {
+            if (count & 1) {
+                vm_commit();
+                janet_panicf("expected even number of arguments to struct constructor, got %d", count);
+            }
+            JanetKV *st = janet_struct_begin(count / 2);
+            for (int32_t i = 0; i < count; i += 2)
+                janet_struct_put(st, mem[i], mem[i + 1]);
+            value = janet_wrap_struct(janet_struct_end(st));
+            break;
+        }
+        case JOP_MAKE_STRING: {
+            JanetBuffer buffer;
+            janet_buffer_init(&buffer, 10 * count);
+            for (int32_t i = 0; i < count; i++)
+                janet_to_string_b(&buffer, mem[i]);
+            value = janet_stringv(buffer.data, buffer.count);
+            janet_buffer_deinit(&buffer);
+            break;
+        }
+        case JOP_MAKE_BUFFER: {
+            JanetBuffer *buffer = janet_buffer(10 * count);
+            for (int32_t i = 0; i < count; i++)
+                janet_to_string_b(buffer, mem[i]);
+            value = janet_wrap_buffer(buffer);
+            break;
+        }
+    }
+    stack[D] = value;
+    fiber->stacktop = fiber->stackstart;
+}
 
 /* Interpreter main loop */
 static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
@@ -720,6 +843,15 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
     if (!(fiber->flags & JANET_FIBER_RESUME_NO_USEVAL)) stack[A] = in;
     if (!(fiber->flags & JANET_FIBER_RESUME_NO_SKIP)) pc++;
 
+#ifdef JANET_CODEGEN
+    /* A function with a breakpoint has no active machine code, so
+     * JANET_FIBER_BREAKPOINT needs no special care here. */
+    if (func->def->machine_code && func->def->machine_code->active) {
+        fiber->flags &= ~JANET_FIBER_FLAG_MASK;
+        vm_enter_compiled();
+    }
+#endif
+
     uint8_t first_opcode = *pc & ((fiber->flags & JANET_FIBER_BREAKPOINT) ? 0x7F : 0xFF);
 
     fiber->flags &= ~JANET_FIBER_FLAG_MASK;
@@ -749,7 +881,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         if (entrance_frame) vm_return_no_restore(JANET_SIGNAL_OK, retval);
         vm_restore();
         stack[A] = retval;
-        vm_checkgc_pcnext();
+        maybe_collect();
+        pc++;
+        vm_enter_compiled();
+        vm_next();
     }
 
     VM_OP(JOP_RETURN_NIL) {
@@ -759,7 +894,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         if (entrance_frame) vm_return_no_restore(JANET_SIGNAL_OK, retval);
         vm_restore();
         stack[A] = retval;
-        vm_checkgc_pcnext();
+        maybe_collect();
+        pc++;
+        vm_enter_compiled();
+        vm_next();
     }
 
     VM_OP(JOP_ADD_IMMEDIATE)
@@ -786,61 +924,14 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
     VM_OP(JOP_DIVIDE)
     vm_binop( /);
 
-    VM_OP(JOP_DIVIDE_FLOOR) {
-        Janet op1 = stack[B];
-        Janet op2 = stack[C];
-        if (janet_checktype(op1, JANET_NUMBER) && janet_checktype(op2, JANET_NUMBER)) {
-            double x1 = janet_unwrap_number(op1);
-            double x2 = janet_unwrap_number(op2);
-            stack[A] = janet_wrap_number(floor(x1 / x2));
-            vm_pcnext();
-        } else {
-            vm_commit();
-            Janet a = janet_binop_call("div", "rdiv", op1, op2);
-            stack = fiber->data + fiber->frame;
-            stack[A] = a;
-            vm_checkgc_pcnext();
-        }
-    }
+    VM_OP(JOP_DIVIDE_FLOOR)
+    vm_mathop("div", "rdiv", floor(x1 / x2));
 
-    VM_OP(JOP_MODULO) {
-        Janet op1 = stack[B];
-        Janet op2 = stack[C];
-        if (janet_checktype(op1, JANET_NUMBER) && janet_checktype(op2, JANET_NUMBER)) {
-            double x1 = janet_unwrap_number(op1);
-            double x2 = janet_unwrap_number(op2);
-            if (x2 == 0) {
-                stack[A] = janet_wrap_number(x1);
-            } else {
-                double intres = x2 * floor(x1 / x2);
-                stack[A] = janet_wrap_number(x1 - intres);
-            }
-            vm_pcnext();
-        } else {
-            vm_commit();
-            Janet a = janet_binop_call("mod", "rmod", op1, op2);
-            stack = fiber->data + fiber->frame;
-            stack[A] = a;
-            vm_checkgc_pcnext();
-        }
-    }
+    VM_OP(JOP_MODULO)
+    vm_mathop("mod", "rmod", x2 == 0 ? x1 : x1 - x2 * floor(x1 / x2));
 
-    VM_OP(JOP_REMAINDER) {
-        Janet op1 = stack[B];
-        Janet op2 = stack[C];
-        if (janet_checktype(op1, JANET_NUMBER) && janet_checktype(op2, JANET_NUMBER)) {
-            double x1 = janet_unwrap_number(op1);
-            double x2 = janet_unwrap_number(op2);
-            stack[A] = janet_wrap_number(fmod(x1, x2));
-            vm_pcnext();
-        } else {
-            vm_commit();
-            Janet a = janet_binop_call("%", "r%", op1, op2);
-            stack = fiber->data + fiber->frame;
-            stack[A] = a;
-            vm_checkgc_pcnext();
-        }
-    }
+    VM_OP(JOP_REMAINDER)
+    vm_mathop("%", "r%", fmod(x1, x2));
 
     VM_OP(JOP_BAND)
     vm_bitop(&);
@@ -1058,39 +1149,9 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         vm_pcnext();
     }
 
-    VM_OP(JOP_CLOSURE) {
-        JanetFuncDef *fd;
-        JanetFunction *fn;
-        int32_t elen;
-        int32_t defindex = (int32_t)E;
-        vm_assert(defindex < func->def->defs_length, "invalid funcdef");
-        fd = func->def->defs[defindex];
-        elen = fd->environments_length;
-        fn = janet_gcalloc(JANET_MEMORY_FUNCTION, sizeof(JanetFunction) + ((size_t) elen * sizeof(JanetFuncEnv *)));
-        fn->def = fd;
-        {
-            int32_t i;
-            for (i = 0; i < elen; ++i) {
-                int32_t inherit = fd->environments[i];
-                if (inherit < 0 || inherit >= func->def->environments_length) {
-                    JanetStackFrame *frame = janet_stack_frame(stack);
-                    if (!frame->env) {
-                        /* Lazy capture of current stack frame */
-                        JanetFuncEnv *env = janet_gcalloc(JANET_MEMORY_FUNCENV, sizeof(JanetFuncEnv));
-                        env->offset = fiber->frame;
-                        env->as.fiber = fiber;
-                        env->length = func->def->slotcount;
-                        frame->env = env;
-                    }
-                    fn->envs[i] = frame->env;
-                } else {
-                    fn->envs[i] = func->envs[inherit];
-                }
-            }
-        }
-        stack[A] = janet_wrap_function(fn);
-        vm_checkgc_pcnext();
-    }
+    VM_OP(JOP_CLOSURE)
+    vm_op_closure(fiber, pc);
+    vm_checkgc_pcnext();
 
     VM_OP(JOP_PUSH)
     janet_fiber_push(fiber, stack[D]);
@@ -1142,7 +1203,9 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             }
             stack = fiber->data + fiber->frame;
             pc = func->def->bytecode;
-            vm_checkgc_next();
+            maybe_collect();
+            vm_enter_compiled();
+            vm_next();
         } else if (janet_checktype(callee, JANET_CFUNCTION)) {
             vm_commit();
             int32_t argc = fiber->stacktop - fiber->stackstart;
@@ -1182,7 +1245,9 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             }
             stack = fiber->data + fiber->frame;
             pc = func->def->bytecode;
-            vm_checkgc_next();
+            maybe_collect();
+            vm_enter_compiled();
+            vm_next();
         } else {
             Janet retreg;
             int entrance_frame = janet_stack_frame(stack)->flags & JANET_STACKFRAME_ENTRANCE;
@@ -1201,7 +1266,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             }
             vm_restore();
             stack[A] = retreg;
-            vm_checkgc_pcnext();
+            maybe_collect();
+            pc++;
+            vm_enter_compiled();
+            vm_next();
         }
     }
 
@@ -1222,7 +1290,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         }
         fiber->child = NULL;
         stack[A] = retreg;
-        vm_checkgc_pcnext();
+        maybe_collect();
+        pc++;
+        vm_enter_compiled();
+        vm_next();
     }
 
     VM_OP(JOP_SIGNAL) {
@@ -1262,7 +1333,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         fiber->child = NULL;
         stack = fiber->data + fiber->frame;
         stack[A] = retreg;
-        vm_checkgc_pcnext();
+        maybe_collect();
+        pc++;
+        vm_enter_compiled();
+        vm_next();
     }
 
     VM_OP(JOP_PUT)
@@ -1322,83 +1396,283 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
     }
     vm_pcnext();
 
-    VM_OP(JOP_MAKE_ARRAY) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        stack[D] = janet_wrap_array(janet_array_n(mem, count));
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
-
+    VM_OP(JOP_MAKE_ARRAY)
+    /* fallthrough */
     VM_OP(JOP_MAKE_TUPLE)
     /* fallthrough */
-    VM_OP(JOP_MAKE_BRACKET_TUPLE) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        const Janet *tup = janet_tuple_n(mem, count);
-        if (opcode == JOP_MAKE_BRACKET_TUPLE)
-            janet_tuple_flag(tup) |= JANET_TUPLE_FLAG_BRACKETCTOR;
-        stack[D] = janet_wrap_tuple(tup);
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
-
-    VM_OP(JOP_MAKE_TABLE) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        if (count & 1) {
-            vm_commit();
-            janet_panicf("expected even number of arguments to table constructor, got %d", count);
-        }
-        JanetTable *table = janet_table(count / 2);
-        for (int32_t i = 0; i < count; i += 2)
-            janet_table_put(table, mem[i], mem[i + 1]);
-        stack[D] = janet_wrap_table(table);
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
-
-    VM_OP(JOP_MAKE_STRUCT) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        if (count & 1) {
-            vm_commit();
-            janet_panicf("expected even number of arguments to struct constructor, got %d", count);
-        }
-        JanetKV *st = janet_struct_begin(count / 2);
-        for (int32_t i = 0; i < count; i += 2)
-            janet_struct_put(st, mem[i], mem[i + 1]);
-        stack[D] = janet_wrap_struct(janet_struct_end(st));
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
-
-    VM_OP(JOP_MAKE_STRING) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        JanetBuffer buffer;
-        janet_buffer_init(&buffer, 10 * count);
-        for (int32_t i = 0; i < count; i++)
-            janet_to_string_b(&buffer, mem[i]);
-        stack[D] = janet_stringv(buffer.data, buffer.count);
-        janet_buffer_deinit(&buffer);
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
-
-    VM_OP(JOP_MAKE_BUFFER) {
-        int32_t count = fiber->stacktop - fiber->stackstart;
-        Janet *mem = fiber->data + fiber->stackstart;
-        JanetBuffer *buffer = janet_buffer(10 * count);
-        for (int32_t i = 0; i < count; i++)
-            janet_to_string_b(buffer, mem[i]);
-        stack[D] = janet_wrap_buffer(buffer);
-        fiber->stacktop = fiber->stackstart;
-        vm_checkgc_pcnext();
-    }
+    VM_OP(JOP_MAKE_BRACKET_TUPLE)
+    /* fallthrough */
+    VM_OP(JOP_MAKE_TABLE)
+    /* fallthrough */
+    VM_OP(JOP_MAKE_STRUCT)
+    /* fallthrough */
+    VM_OP(JOP_MAKE_STRING)
+    /* fallthrough */
+    VM_OP(JOP_MAKE_BUFFER)
+    vm_op_make(fiber, pc);
+    vm_checkgc_pcnext();
 
     VM_END()
 }
+
+#ifdef JANET_CODEGEN
+
+/* Instructions for compiled code. These reuse the interpreter templates, but
+ * return to compiled code instead of dispatching the next instruction. */
+#undef vm_next
+#define vm_next() return
+
+#define VM_OP_FN(name, body) \
+static void name(JanetFiber *fiber, uint32_t *pc) { \
+    Janet *stack = fiber->data + fiber->frame; \
+    body; \
+}
+
+VM_OP_FN(op_typecheck, vm_assert_types(stack[A], E))
+VM_OP_FN(op_add_imm, vm_binop_immediate(+))
+VM_OP_FN(op_add, vm_binop(+))
+VM_OP_FN(op_subtract_imm, vm_binop_immediate(-))
+VM_OP_FN(op_subtract, vm_binop(-))
+VM_OP_FN(op_multiply_imm, vm_binop_immediate(*))
+VM_OP_FN(op_multiply, vm_binop(*))
+VM_OP_FN(op_divide_imm, vm_binop_immediate( /))
+VM_OP_FN(op_divide, vm_binop( /))
+VM_OP_FN(op_divide_floor, vm_mathop("div", "rdiv", floor(x1 / x2)))
+VM_OP_FN(op_modulo, vm_mathop("mod", "rmod", x2 == 0 ? x1 : x1 - x2 * floor(x1 / x2)))
+VM_OP_FN(op_remainder, vm_mathop("%", "r%", fmod(x1, x2)))
+VM_OP_FN(op_band, vm_bitop(&))
+VM_OP_FN(op_bor, vm_bitop( |))
+VM_OP_FN(op_bxor, vm_bitop(^))
+VM_OP_FN(op_shift_left, vm_bitop( <<))
+VM_OP_FN(op_shift_left_imm, vm_bitop_immediate( <<))
+VM_OP_FN(op_shift_right, vm_bitop( >>))
+VM_OP_FN(op_shift_right_imm, vm_bitop_immediate( >>))
+VM_OP_FN(op_shift_right_unsigned, vm_bitopu( >>))
+VM_OP_FN(op_shift_right_unsigned_imm, vm_bitopu_immediate( >>))
+VM_OP_FN(op_greater_than, vm_compop( >))
+VM_OP_FN(op_greater_than_imm, vm_compop_imm( >))
+VM_OP_FN(op_greater_than_equal, vm_compop( >=))
+VM_OP_FN(op_less_than, vm_compop( <))
+VM_OP_FN(op_less_than_imm, vm_compop_imm( <))
+VM_OP_FN(op_less_than_equal, vm_compop( <=))
+VM_OP_FN(op_in, vm_getop(janet_in))
+VM_OP_FN(op_get, vm_getop(janet_get))
+VM_OP_FN(op_equals, stack[A] = janet_wrap_boolean(janet_equals(stack[B], stack[C])))
+VM_OP_FN(op_not_equals, stack[A] = janet_wrap_boolean(!janet_equals(stack[B], stack[C])))
+
+/* Instructions whose value comes from a single function that may run arbitrary
+ * code, and so may move the stack. */
+#define VM_OP_VALUE_FN(name, value) \
+static void name(JanetFiber *fiber, uint32_t *pc) { \
+    Janet *stack = fiber->data + fiber->frame; \
+    vm_commit(); \
+    Janet a = (value); \
+    stack = fiber->data + fiber->frame; \
+    stack[A] = a; \
+    maybe_collect(); \
+}
+
+VM_OP_VALUE_FN(op_bnot, janet_checktype(stack[E], JANET_NUMBER)
+               ? janet_wrap_integer(~janet_unwrap_integer(stack[E]))
+               : janet_unary_call("~", stack[E]))
+VM_OP_VALUE_FN(op_compare, janet_wrap_integer(janet_compare(stack[B], stack[C])))
+VM_OP_VALUE_FN(op_next, janet_next_impl(stack[B], stack[C], 1))
+VM_OP_VALUE_FN(op_length, janet_lengthv(stack[E]))
+VM_OP_VALUE_FN(op_get_index, janet_getindex(stack[B], C))
+
+#define VM_OP_PUSH_FN(name, push) \
+static void name(JanetFiber *fiber, uint32_t *pc) { \
+    Janet *stack = fiber->data + fiber->frame; \
+    vm_commit(); \
+    push; \
+    maybe_collect(); \
+}
+
+VM_OP_PUSH_FN(op_push, janet_fiber_push(fiber, stack[D]))
+VM_OP_PUSH_FN(op_push_2, janet_fiber_push2(fiber, stack[A], stack[E]))
+VM_OP_PUSH_FN(op_push_3, janet_fiber_push3(fiber, stack[A], stack[B], stack[C]))
+
+static void op_push_array(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    const Janet *vals;
+    int32_t len;
+    vm_commit();
+    if (!janet_indexed_view(stack[D], &vals, &len))
+        janet_panicf("expected %T, got %v", JANET_TFLAG_INDEXED, stack[D]);
+    janet_fiber_pushn(fiber, vals, len);
+    maybe_collect();
+}
+
+/* These have no value to receive if the fiber is suspended inside of them */
+#define VM_OP_PUT_FN(name, put) \
+static void name(JanetFiber *fiber, uint32_t *pc) { \
+    Janet *stack = fiber->data + fiber->frame; \
+    vm_commit(); \
+    fiber->flags |= JANET_FIBER_RESUME_NO_USEVAL; \
+    put; \
+    fiber->flags &= ~JANET_FIBER_RESUME_NO_USEVAL; \
+    maybe_collect(); \
+}
+
+VM_OP_PUT_FN(op_put, janet_put(stack[A], stack[B], stack[C]))
+VM_OP_PUT_FN(op_put_index, janet_putindex(stack[A], C, stack[B]))
+
+static void op_closure(JanetFiber *fiber, uint32_t *pc) {
+    vm_op_closure(fiber, pc);
+    maybe_collect();
+}
+
+static void op_make(JanetFiber *fiber, uint32_t *pc) {
+    vm_op_make(fiber, pc);
+    maybe_collect();
+}
+
+const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT] = {
+    [JOP_TYPECHECK] = op_typecheck,
+    [JOP_ADD_IMMEDIATE] = op_add_imm,
+    [JOP_ADD] = op_add,
+    [JOP_SUBTRACT_IMMEDIATE] = op_subtract_imm,
+    [JOP_SUBTRACT] = op_subtract,
+    [JOP_MULTIPLY_IMMEDIATE] = op_multiply_imm,
+    [JOP_MULTIPLY] = op_multiply,
+    [JOP_DIVIDE_IMMEDIATE] = op_divide_imm,
+    [JOP_DIVIDE] = op_divide,
+    [JOP_DIVIDE_FLOOR] = op_divide_floor,
+    [JOP_MODULO] = op_modulo,
+    [JOP_REMAINDER] = op_remainder,
+    [JOP_BAND] = op_band,
+    [JOP_BOR] = op_bor,
+    [JOP_BXOR] = op_bxor,
+    [JOP_BNOT] = op_bnot,
+    [JOP_SHIFT_LEFT] = op_shift_left,
+    [JOP_SHIFT_LEFT_IMMEDIATE] = op_shift_left_imm,
+    [JOP_SHIFT_RIGHT] = op_shift_right,
+    [JOP_SHIFT_RIGHT_IMMEDIATE] = op_shift_right_imm,
+    [JOP_SHIFT_RIGHT_UNSIGNED] = op_shift_right_unsigned,
+    [JOP_SHIFT_RIGHT_UNSIGNED_IMMEDIATE] = op_shift_right_unsigned_imm,
+    [JOP_GREATER_THAN] = op_greater_than,
+    [JOP_GREATER_THAN_IMMEDIATE] = op_greater_than_imm,
+    [JOP_GREATER_THAN_EQUAL] = op_greater_than_equal,
+    [JOP_LESS_THAN] = op_less_than,
+    [JOP_LESS_THAN_IMMEDIATE] = op_less_than_imm,
+    [JOP_LESS_THAN_EQUAL] = op_less_than_equal,
+    [JOP_EQUALS] = op_equals,
+    [JOP_NOT_EQUALS] = op_not_equals,
+    [JOP_COMPARE] = op_compare,
+    [JOP_NEXT] = op_next,
+    [JOP_CLOSURE] = op_closure,
+    [JOP_PUSH] = op_push,
+    [JOP_PUSH_2] = op_push_2,
+    [JOP_PUSH_3] = op_push_3,
+    [JOP_PUSH_ARRAY] = op_push_array,
+    [JOP_IN] = op_in,
+    [JOP_GET] = op_get,
+    [JOP_PUT] = op_put,
+    [JOP_GET_INDEX] = op_get_index,
+    [JOP_PUT_INDEX] = op_put_index,
+    [JOP_LENGTH] = op_length,
+    [JOP_MAKE_ARRAY] = op_make,
+    [JOP_MAKE_BUFFER] = op_make,
+    [JOP_MAKE_STRING] = op_make,
+    [JOP_MAKE_STRUCT] = op_make,
+    [JOP_MAKE_TABLE] = op_make,
+    [JOP_MAKE_TUPLE] = op_make,
+    [JOP_MAKE_BRACKET_TUPLE] = op_make
+};
+
+/* Leave the instruction at pc to the interpreter */
+static void *vm_op_interpret(JanetFiber *fiber, uint32_t *pc) {
+    janet_fiber_frame(fiber)->pc = pc;
+    return janet_vm.codegen_exit;
+}
+
+/* Finish a call instruction in the current frame, with its value */
+static void *vm_op_finish_call(JanetFiber *fiber, Janet value) {
+    Janet *stack = fiber->data + fiber->frame;
+    uint32_t *pc = janet_stack_frame(stack)->pc;
+    stack[A] = value;
+    janet_stack_frame(stack)->pc = pc + 1;
+    maybe_collect();
+    return janet_codegen_continue(fiber);
+}
+
+static int vm_op_must_suspend(void) {
+#ifdef JANET_NO_INTERPRETER_INTERRUPT
+    return 0;
+#else
+    return vm_load_relaxed(&janet_vm.auto_suspend) != 0;
+#endif
+}
+
+/* Shared by calls and tail calls once the callee is known to be a function */
+static void *vm_op_enter_function(JanetFiber *fiber, uint32_t *pc, Janet callee, int tail) {
+    JanetFunction *func = janet_unwrap_function(callee);
+    if (func->gc.flags & JANET_FUNCFLAG_TRACE) {
+        vm_do_trace(func, fiber->stacktop - fiber->stackstart, fiber->data + fiber->stackstart);
+    }
+    janet_fiber_frame(fiber)->pc = pc;
+    if (tail ? janet_fiber_funcframe_tail(fiber, func) : janet_fiber_funcframe(fiber, func)) {
+        int32_t n = fiber->stacktop - fiber->stackstart;
+        janet_panicf("%v called with %d argument%s, expected %d",
+                     callee, n, n == 1 ? "" : "s", func->def->arity);
+    }
+    maybe_collect();
+    return janet_codegen_continue(fiber);
+}
+
+/* Call something that is not a Janet function */
+static Janet vm_op_call_native(JanetFiber *fiber, Janet callee) {
+    if (!janet_checktype(callee, JANET_CFUNCTION)) return call_nonfn(fiber, callee);
+    int32_t argc = fiber->stacktop - fiber->stackstart;
+    janet_fiber_cframe(fiber, janet_unwrap_cfunction(callee));
+    Janet ret = janet_unwrap_cfunction(callee)(argc, fiber->data + fiber->frame);
+    janet_fiber_popframe(fiber);
+    return ret;
+}
+
+void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc) {
+    if (vm_op_must_suspend()) return vm_op_interpret(fiber, pc);
+    Janet *stack = fiber->data + fiber->frame;
+    Janet callee = stack[E];
+    vm_commit();
+    if (fiber->stacktop > fiber->maxstack) janet_panic("stack overflow");
+    if (janet_checktype(callee, JANET_KEYWORD)) callee = resolve_method(callee, fiber);
+    if (janet_checktype(callee, JANET_FUNCTION)) return vm_op_enter_function(fiber, pc, callee, 0);
+    return vm_op_finish_call(fiber, vm_op_call_native(fiber, callee));
+}
+
+void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    Janet callee = stack[D];
+    /* Only the interpreter can return from an entrance frame */
+    if (vm_op_must_suspend() ||
+            (!janet_checktype(callee, JANET_FUNCTION) &&
+             (janet_stack_frame(stack)->flags & JANET_STACKFRAME_ENTRANCE)))
+        return vm_op_interpret(fiber, pc);
+    vm_commit();
+    if (fiber->stacktop > fiber->maxstack) janet_panic("stack overflow");
+    if (janet_checktype(callee, JANET_KEYWORD)) callee = resolve_method(callee, fiber);
+    if (janet_checktype(callee, JANET_FUNCTION)) return vm_op_enter_function(fiber, pc, callee, 1);
+    Janet ret = vm_op_call_native(fiber, callee);
+    janet_fiber_popframe(fiber);
+    return vm_op_finish_call(fiber, ret);
+}
+
+/* JOP_RETURN and JOP_RETURN_NIL, unless in an entrance frame */
+void *janet_vm_op_return(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    Janet value = (*pc & 0x7F) == JOP_RETURN ? stack[D] : janet_wrap_nil();
+    janet_fiber_popframe(fiber);
+    return vm_op_finish_call(fiber, value);
+}
+
+void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc) {
+    (void) pc;
+    janet_collect();
+    return janet_codegen_continue(fiber);
+}
+
+#endif
 
 /*
  * Execute a single instruction in the fiber. Does this by inspecting
@@ -1452,12 +1726,18 @@ JanetSignal janet_step(JanetFiber *fiber, Janet in, Janet *out) {
         *nextb |= 0x80;
     }
 
+    /* Breakpoints only work in the interpreter */
+    JanetMachineCode *code = janet_fiber_frame(fiber)->func ? janet_fiber_frame(fiber)->func->def->machine_code : NULL;
+    int code_active = code && code->active;
+    if (code_active) code->active = 0;
+
     /* Go */
     JanetSignal signal = janet_continue(fiber, in, out);
 
     /* Restore */
     if (nexta) *nexta = olda;
     if (nextb) *nextb = oldb;
+    if (code_active) code->active = 1;
 
     return signal;
 }
@@ -1787,6 +2067,10 @@ int janet_init(void) {
     /* Sandbox flags */
     janet_vm.sandbox_flags = 0;
 
+    /* Machine code */
+    janet_vm.codegen_auto = 0;
+    janet_vm.codegen_stubs = NULL;
+
     /* Initialize registry */
     janet_vm.registry = NULL;
     janet_vm.registry_cap = 0;
@@ -1843,6 +2127,7 @@ void janet_sandbox_assert(uint32_t forbidden_flags) {
 /* Clear all memory associated with the VM */
 void janet_deinit(void) {
     janet_clear_memory();
+    janet_codegen_deinit();
     janet_symcache_deinit();
     janet_free(janet_vm.roots);
     janet_vm.roots = NULL;

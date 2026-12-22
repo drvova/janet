@@ -38,6 +38,7 @@
 /* #define JANET_NO_THREADS */
 /* #define JANET_NO_FFI */
 /* #define JANET_NO_FFI_JIT */
+/* #define JANET_NO_CODEGEN */
 
 /* Other settings */
 /* #define JANET_DEBUG */

@@ -1,0 +1,274 @@
+# Copyright (c) 2026 Calvin Rose
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to
+# deal in the Software without restriction, including without limitation the
+# rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+# sell copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+# IN THE SOFTWARE.
+
+
+(import ./helper :prefix "" :exit true)
+(start-suite)
+
+(unless (codegen/supported?)
+  (assert-error "unsupported" (codegen/compile (fn [])))
+  (assert-error "unsupported auto" (codegen/auto true))
+  (end-suite)
+  (quit))
+
+# The suite itself might run with automatic compilation
+(def old-auto (codegen/auto))
+(codegen/auto false)
+
+(defn pair
+  "Evaluate the source of a function twice, once to bytecode and once to machine code"
+  [form]
+  (def bytecode (eval form))
+  (def compiled (codegen/compile (eval form)))
+  (assert (nil? (codegen/code bytecode)) "bytecode")
+  (assert (string? (codegen/code compiled)) "machine code")
+  [bytecode compiled])
+
+(defn outcome
+  "Everything observable about a call that has no side effects"
+  [f args]
+  (def fib (fiber/new (fn [] (f ;args)) :a))
+  (def value (resume fib))
+  (string/format "%v %q" (fiber/status fib) value))
+
+(defn check-same
+  [form & arglists]
+  (def [bytecode compiled] (pair form))
+  (var bad nil)
+  (each args arglists
+    (def expected (outcome bytecode args))
+    (def got (outcome compiled args))
+    (unless (= expected got)
+      (set bad (string/format "%q with %q: expected %s, got %s" form args expected got))))
+  (assert (nil? bad) (or bad (string/format "%q" form))))
+
+# All operators with all kinds of operands, including those that use the slow paths
+(def method-table
+  (table/setproto @{}
+                  @{:+ (fn [& _] :add) :r+ (fn [& _] :radd) :- (fn [& _] :sub)
+                    :* (fn [& _] :mul) :r/ (fn [& _] :rdiv) :mod (fn [& _] :mod)
+                    :& (fn [& _] :band) :r<< (fn [& _] :rshift) :~ (fn [& _] :bnot)}))
+(def operands
+  [0 -0 1 -1 2 3.5 -7.25 31 32 33 255 2147483647 -2147483648 2147483648 4294967295 4294967296
+   1e300 math/inf (- math/inf) math/nan (- math/nan) nil true false "abc" :abc 'abc
+   [1 2 3] [] [1 2 3 4] {:a 1} @{:a 1} @[] @"" type (int/s64 "12") (int/u64 "7") method-table])
+(def all-pairs (seq [a :in operands b :in operands] [a b]))
+(def all-singles (map tuple operands))
+
+(each op '[+ - * / div mod % band bor bxor blshift brshift brushift
+           < <= > >= = not= compare in get]
+  (check-same ~(fn [a b] (,op a b)) ;all-pairs)
+  # Comparisons as conditions become part of the jump
+  (check-same ~(fn [a b] (if (,op a b) :yes :no)) ;all-pairs)
+  (check-same ~(fn [a b] (if (not (,op a b)) :yes :no)) ;all-pairs)
+  (check-same ~(fn [a b] (def c (,op a b)) (if c [c :yes] [c :no])) ;all-pairs)
+  (each constant [0 1 -1 3 31 -128 127 200]
+    (check-same ~(fn [a] (,op a ,constant)) ;all-singles)
+    (check-same ~(fn [a] (if (,op a ,constant) :yes :no)) ;all-singles)))
+
+(each form '[(bnot a) (length a) (next a) (next a 0) (not a) (nil? a) (if a 1 2) (if (nil? a) 1 2)
+             (if (not= nil a) 1 2) (tuple ;a) [a a] @[a] {a 1} @{:k a} (string a) (buffer a) (type a)
+             (a) (a 0) (a :a) (:+ a 1) (get a 0) (get a 200) (in a 1) (in a -1) (error a) (- a)]
+  (check-same ~(fn [a] ,form) ;all-singles))
+
+(check-same '(fn [a i x] (put a i x) a)
+            [@[] 0 1] [@[1 2] 1 :x] [@[1 2] 5 :x] [@[1] -1 :x] [@[1] 0.5 :x] [@[1] math/nan :x]
+            [@{} :k 1] [@"abc" 1 65] [@"abc" 1 :x] [[1] 0 1] [nil 0 1] [{} 0 1])
+(check-same '(fn [a x] (put a 0 x) (put a 1 x) (put a 7 x) a)
+            [@[] 1] [@[1 2] :x] [@"a" 1] [@{} 1] [nil 1] [[1 2] 3])
+(check-same '(fn [[a b & rest] {:k k}] [a b rest k])
+            [[1 2 3 4] {:k 1}] [@[] @{}] [[1] {}] [nil nil] ["abc" "abc"] [1 2])
+
+# Arity
+(each form '[(fn f [a b] [a b]) (fn f [a &opt b] [a b]) (fn f [a & b] [a b]) (fn f [&named a b] [a b])
+             (fn f [a &keys b] [a b])]
+  (check-same form [] [1] [1 2] [1 2 3] [:a 1] [:a 1 :b 2] (range 300)))
+(check-same '(fn [& args] (defn takes-one [x] x) (takes-one ;args)) [1] [1 2] [])
+
+# Recursion, tail calls and loops
+(check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
+(check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])
+(each f (pair '(fn nested [n] (+ 1 (nested n))))
+  (def fib (fiber/new f :e))
+  (fiber/setmaxstack fib 10000)
+  (assert (= "stack overflow" (resume fib 1)) "stack overflow"))
+(check-same '(fn [n] (var s 0) (loop [i :range [0 n] :when (odd? i) x :in [1 2 3]] (+= s (* x i))) s) [1000])
+(check-same '(fn [xs] (def out @[]) (eachp [k v] xs (array/push out [k v])) (sort out))
+            [[1 2 3]] [@{:a 1 :b 2}] ["abc"])
+(check-same '(fn [] (seq [x :in (coro (yield 1) (yield 2))] x)) [])
+
+# Closures, on and off the stack
+(check-same '(fn [n]
+               (var x 0)
+               (def inc (fn [by] (+= x by)))
+               (for i 0 n (inc i))
+               (def fs (seq [i :range [0 3]] (fn [] (++ x) (+ x i))))
+               [x ;(map (fn [f] (f)) fs) x])
+            [10] [0])
+(def [make-counter-b make-counter] (pair '(fn [] (var n 0) {:next (fn [] (++ n)) :get (fn [] n)})))
+(def c1 (make-counter))
+(def c2 (make-counter))
+((c1 :next)) ((c1 :next)) ((c2 :next))
+(assert (= 2 ((c1 :get))) "closure 1")
+(assert (= 1 ((c2 :get))) "closure 2")
+
+# Fibers can suspend and resume at any point inside of machine code
+(def [_ generator]
+  (pair '(fn [n]
+           (defn nested [x] (def got (yield x)) (+ x got))
+           (var total 0)
+           (for i 0 n (+= total (nested i)))
+           total)))
+(def fib1 (fiber/new (fn [] (generator 5))))
+(def fib2 (fiber/new (fn [] (generator 5))))
+(resume fib1)
+(resume fib2)
+(for i 0 4
+  (assert (= (+ i 1) (resume fib1 100)) "yield 1")
+  (assert (= (+ i 1) (resume fib2 1)) "yield 2"))
+(assert (= 510 (resume fib1 100)) "result 1")
+(assert (= 15 (resume fib2 1)) "result 2")
+
+(def yielding (table/setproto @{} @{:+ (fn [&] (yield :in-method) 42)}))
+(def [adder-b adder] (pair '(fn [a b] (def c (+ a b)) [c (type c)])))
+(each f [adder-b adder]
+  (def fib (fiber/new (fn [] (f yielding 1)) :ye))
+  (assert (= "coerced from yield to error" (string/slice (string (resume fib)) -28)) "yield from method")
+  (assert (= :error (fiber/status fib)) "yield from method status"))
+
+(assert (= [:caught 3]
+           ((codegen/compile (eval '(fn [] (try (do (def x 3) (error x)) ([e] [:caught e]))))))) "try")
+(check-same '(fn []
+               (def log @[])
+               (protect
+                 (defer (array/push log :cleanup)
+                   (for i 0 9 (if (= i 3) (error 1)) (array/push log i))))
+               log)
+            [])
+
+# Event loop
+(def [_ sleeper] (pair '(fn [ch n] (for i 0 n (ev/sleep 0) (ev/give ch i)) :done)))
+(def ch (ev/chan 1))
+(def task (ev/go (fn [] (sleeper ch 10))))
+(assert (deep= (range 10) (seq [_ :range [0 10]] (ev/take ch))) "event loop")
+
+# Interrupting a loop that never calls anything
+(def [_ spin] (pair '(fn [] (var i 0) (while true (++ i)))))
+(def spinner (coro (spin)))
+(ev/deadline 0.01 nil spinner true)
+(assert-error "deadline interrupts machine code" (resume spinner))
+
+# Stack traces point to the same source as with the interpreter
+(defn trace-of [f]
+  (def fib (fiber/new f :e))
+  (resume fib)
+  (map (fn [frame] [(frame :name) (frame :source-line) (frame :source-column) (frame :pc) (frame :tail)])
+       (debug/stack fib)))
+(def [trace-b trace-n]
+  (pair '(fn outer []
+           (def x 1)
+           (defn inner [y] (def z (+ y 1)) (+ z (error "oops")))
+           (+ 1 (inner x)))))
+(assert (deep= (trace-of trace-b) (trace-of trace-n)) "stack trace")
+(def [slow-b slow-n] (pair '(fn bad-add [a] (def b 1) (+ a b))))
+(assert (deep= (first (trace-of (fn [] (slow-b :a) 1)))
+               (first (trace-of (fn [] (slow-n :a) 1)))) "slow path stack trace")
+
+# Breakpoints
+(def [_ breakable] (pair '(fn [x] (def y (+ x 1)) (def z (* y 2)) z)))
+(assert (= 8 (breakable 3)) "before breakpoint")
+(debug/fbreak breakable 1)
+(assert (nil? (codegen/code breakable)) "breakpoint needs bytecode")
+(assert-error "cannot compile with breakpoint" (codegen/compile breakable))
+(def fib (fiber/new (fn [] (breakable 3)) :d))
+(resume fib)
+(assert (= :debug (fiber/status fib)) "hit breakpoint")
+(assert (= 8 (resume fib)) "continue after breakpoint")
+(debug/unfbreak breakable 1)
+(codegen/compile breakable)
+(assert (string? (codegen/code breakable)) "compiled again")
+(assert (= 8 (breakable 3)) "after breakpoint")
+
+# Stepping
+(def stepped (codegen/compile (eval '(fn [] (var a 1) (set a (+ a 1)) (set a (* a 5)) a))))
+(def stepper (fiber/new stepped :d))
+(var steps 0)
+(var result nil)
+(while (not= :dead (fiber/status stepper)) (set result (debug/step stepper)) (++ steps))
+(assert (= 10 result) "step result")
+(assert (> steps 3) "step count")
+(assert (string? (codegen/code stepped)) "step keeps machine code")
+
+# Garbage collection of values, and of functions while they are running
+(def old-interval (gcinterval))
+(gcsetinterval 1000)
+(def [_ churn] (pair '(fn [n] (var acc nil) (for i 0 n (set acc [i (string i) @{:prev (get acc 0)}])) acc)))
+(assert (deep= [1999 "1999" @{:prev 1998}] (churn 2000)) "collect values")
+(var total 0)
+(for i 0 300
+  (def f (codegen/compile (eval ~(fn [] (def g (fn [x] [x (string x ,i)])) (gccollect) (g ,i)))))
+  (+= total (get (f) 0)))
+(assert (= total 44850) "collect functions")
+(def hopper
+  (codegen/compile
+    (eval '(fn []
+             (defn hop [n] (if (= n 0) :landed ((codegen/compile (eval ~(fn [k] (gccollect) (,(fn [f m] (f m)) k ,(- n 1))))) hop)))
+             (hop 30)))))
+(assert (= :landed (hopper)) "tail call away from collected code")
+(gcsetinterval old-interval)
+
+# Functions that are too big for short displacements
+(def big (eval ~(fn [x] (var s x) ,;(seq [i :range [0 5000]] ~(+= s ,i)) (if (< s 0) :neg s))))
+(assert (= (big 1) ((codegen/compile big) 1)) "big function")
+(def many-slots (eval ~(fn [x] ,;(seq [i :range [0 400]] ~(def ,(symbol "s" i) (+ x ,i))) (+ ,;(seq [i :range [0 400]] (symbol "s" i))))))
+(def expected (many-slots 1))
+(assert (= expected ((codegen/compile many-slots) 1)) "many slots")
+
+# Tracing, marshalling and disassembly
+(def [_ copied] (pair '(fn [x] (+ x 1))))
+(def copy (unmarshal (marshal copied make-image-dict) load-image-dict))
+(assert (nil? (codegen/code copy)) "marshalling drops machine code")
+(assert (= 2 (copy 1)) "marshalled function")
+(assert (deep= (disasm copied :bytecode) (disasm copy :bytecode)) "bytecode is kept")
+(def [_ traced] (pair '(fn [f x] (f x))))
+(def err @"")
+(with-dyns [:err err] (trace copied) (assert (= 2 (traced copied 1)) "traced")  (untrace copied))
+(assert (string/find "trace" err) "trace output")
+
+# Automatic compilation
+(codegen/auto true)
+(assert (= true (codegen/auto)) "auto is on")
+(assert (codegen/code (eval '(fn [x] x))) "auto compiles")
+(codegen/auto false)
+(assert (nil? (codegen/code (eval '(fn [x] x)))) "auto is off")
+
+# Compiling in another thread, and in a sandbox
+(def thread-chan (ev/thread-chan 1))
+(ev/thread
+  (fn []
+    (def f (codegen/compile (fn [x] (var s 0) (for i 0 x (+= s i)) s)))
+    (def result (f 10))
+    (sandbox :ffi-jit)
+    (def [ok err] (protect (codegen/compile (fn [] 1))))
+    (ev/give thread-chan [result ok err (f 10)])))
+(assert (= [45 false "operation forbidden by sandbox" 45] (ev/take thread-chan)) "thread and sandbox")
+
+(codegen/auto old-auto)
+(end-suite)

@@ -1909,6 +1909,7 @@ JanetFuncDef *janet_funcdef_alloc(void) {
     def->environments_length = 0;
     def->symbolmap_length = 0;
     def->named_args_count = 0;
+    def->machine_code = NULL;
     return def;
 }
 

@@ -1,0 +1,98 @@
+/*
+* Copyright (c) 2026 Calvin Rose
+*
+* Permission is hereby granted, free of charge, to any person obtaining a copy
+* of this software and associated documentation files (the "Software"), to
+* deal in the Software without restriction, including without limitation the
+* rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+* sell copies of the Software, and to permit persons to whom the Software is
+* furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+* AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+* IN THE SOFTWARE.
+*/
+
+#ifndef JANET_CODEGEN_H_defined
+#define JANET_CODEGEN_H_defined
+
+#ifndef JANET_AMALG
+#include "features.h"
+#include <janet.h>
+#endif
+
+/* The backend emits x86-64 code for the System V calling convention and knows
+ * the 64 bit nanbox layout. Every other configuration only interprets. */
+#if !defined(JANET_NO_CODEGEN) \
+    && defined(__x86_64__) && defined(__LP64__) && defined(__GNUC__) \
+    && defined(JANET_NANBOX_64) && JANET_NANBOX_64_POINTER_SHIFT == 0 \
+    && !defined(JANET_WINDOWS) && !defined(JANET_PLAN9) && !defined(__COSMOPOLITAN__)
+#define JANET_CODEGEN
+#endif
+
+/* Machine code for one JanetFuncDef.
+ *
+ * Compiled code keeps all Janet values in the same fiber stack frames that the
+ * interpreter uses, so control can move between the two at any instruction:
+ * offsets[i] is the address, relative to code, that continues at bytecode[i].
+ * Values only live in machine registers within a single instruction. */
+struct JanetMachineCode {
+    uint8_t *code;
+    size_t size;
+    size_t mapped_size;
+    int active; /* 0 while breakpoints or stepping require interpretation */
+    uint32_t offsets[];
+};
+
+/* Bring a funcdef and all of its nested funcdefs to machine code. Returns 0 if
+ * any of them stays interpreted, which is always safe. */
+int janet_codegen_compile(JanetFuncDef *def);
+
+/* Hook for the bytecode compiler, for when automatic compilation is on. */
+void janet_codegen_toplevel(JanetFuncDef *thunk);
+
+/* Make the interpreter run def until the next janet_codegen_compile. The code
+ * is kept because it may be running at the moment. */
+void janet_codegen_deactivate(JanetFuncDef *def);
+
+/* Free machine code along with its funcdef */
+void janet_codegen_free(JanetFuncDef *def);
+
+/* Release per VM state */
+void janet_codegen_deinit(void);
+
+#ifdef JANET_CODEGEN
+
+/* Run compiled code for the current frame of the fiber, starting at pc. Upon
+ * return, the interpreter must continue at the pc stored in the current frame,
+ * which might be a different frame. */
+void janet_codegen_run(JanetFiber *fiber, const uint32_t *pc);
+
+/* Address that continues the current frame at its stored pc, be it in compiled
+ * code or by leaving to the interpreter. */
+void *janet_codegen_continue(JanetFiber *fiber);
+
+/* Out of line instructions, implemented in vm.c next to the interpreter.
+ *
+ * janet_vm_ops is indexed by opcode, and is NULL for instructions that only the
+ * interpreter implements. The functions run one instruction to completion.
+ *
+ * The other functions change the current frame, and return the address at which
+ * to continue. */
+typedef void (*JanetVMOp)(JanetFiber *fiber, uint32_t *pc);
+extern const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT];
+void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc);
+void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
+void *janet_vm_op_return(JanetFiber *fiber, uint32_t *pc);
+void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */
+
+#endif
+
+#endif

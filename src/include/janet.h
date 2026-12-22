@@ -499,6 +499,7 @@ typedef struct JanetAbstractHead JanetAbstractHead;
 
 /* Other structs */
 typedef struct JanetFuncDef JanetFuncDef;
+typedef struct JanetMachineCode JanetMachineCode;
 typedef struct JanetFuncEnv JanetFuncEnv;
 typedef struct JanetKV JanetKV;
 typedef struct JanetStackFrame JanetStackFrame;
@@ -1184,6 +1185,8 @@ struct JanetFuncDef {
     int32_t defs_length;
     int32_t symbolmap_length;
     int32_t named_args_count;
+
+    JanetMachineCode *machine_code; /* NULL if only interpreted */
 };
 
 /* A function environment */

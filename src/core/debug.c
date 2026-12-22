@@ -25,6 +25,7 @@
 #include <janet.h>
 #include "fiber.h"
 #include "gc.h"
+#include "codegen.h"
 #include "state.h"
 #include "util.h"
 #include "vector.h"
@@ -38,6 +39,7 @@
 void janet_debug_break(JanetFuncDef *def, int32_t pc) {
     if (pc >= def->bytecode_length || pc < 0)
         janet_panic("invalid bytecode offset");
+    janet_codegen_deactivate(def);
     def->bytecode[pc] |= 0x80;
 }
 

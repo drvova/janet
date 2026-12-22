@@ -4978,6 +4978,7 @@
    "-debug" "d"
    "-repl" "r"
    "-noprofile" "R"
+   "-codegen" "g"
    "-persistent" "p"
    "-quiet" "q"
    "-flycheck" "k"
@@ -5057,6 +5058,7 @@
                --expression (-E) code arguments... : Evaluate an expression as a short-fn with arguments
                --debug (-d)            : Set the debug flag in the REPL
                --repl (-r)             : Enter the REPL after running all scripts
+               --codegen (-g)          : Compile functions to machine code instead of bytecode
                --noprofile (-R)        : Disables loading profile.janet when JANET_PROFILE is present
                --persistent (-p)       : Keep on executing if there is a top-level error (persistent)
                --quiet (-q)            : Hide logo (quiet)
@@ -5165,6 +5167,7 @@
      "d" (fn [&] (setdyn *debug* true) (setdyn *redef* true) 1)
      "w" (fn [i &] (setdyn *lint-warn* (get-lint-level i)) 2)
      "x" (fn [i &] (setdyn *lint-error* (get-lint-level i)) 2)
+     "g" (fn [&] (codegen/auto true) 1)
      "R" (fn [&] (setdyn *profilepath* nil) 1)})
 
   (defn- dohandler [n i &]
@@ -5281,7 +5284,8 @@
      "src/core/regalloc.h"
      "src/core/compile.h"
      "src/core/emit.h"
-     "src/core/symcache.h"])
+     "src/core/symcache.h"
+     "src/core/codegen.h"])
 
   (def core-sources
     ["src/core/abstract.c"
@@ -5291,6 +5295,7 @@
      "src/core/bytecode.c"
      "src/core/capi.c"
      "src/core/cfuns.c"
+     "src/core/codegen.c"
      "src/core/compile.c"
      "src/core/corelib.c"
      "src/core/debug.c"
