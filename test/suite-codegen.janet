@@ -301,6 +301,33 @@
 (debug/unfbreak self-break 0)
 (assert (= 4 (resume recursing)) "continue recursion")
 
+# Operators as values take a shortcut for two numbers, once they are compiled
+(def operators [+ - * / div mod % band bor bxor blshift brshift brushift < <= > >= = not=])
+(each op operators
+  (codegen/compile op)
+  (check-same ~(fn [f a b] (def x (f a b)) [x]) ;(map (fn [[a b]] [op a b]) all-pairs))
+  (check-same ~(fn [f & args] (def x (f ;args)) [x]) [op] [op 7] [op 7 2 3] [op 1 2 3 4] [op 3 3 nil])
+  (check-same ~(fn [f a b] (f a b)) [op 7 2] [op nil 2])
+  (check-same ~(fn [f x] (var s x) (for i 1 5 (set s (f s i)) (if (boolean? s) (set s 1.5))) s) [op 100] [op 0.5] [op nil]))
+(check-same '(fn [f xs] (reduce f 0 xs)) [+ [1 2 3]] [+ [1 (int/s64 2) 3]] [* []] [- [1 "a"]])
+(check-same '(fn [xs f] (sorted xs f)) [[3 1 2 2] >] [[3 1 2 2] <] [[3 "a" 2 :b] >])
+(def use-operator (codegen/compile (eval '(fn [f a b] (def x (f a b)) x))))
+(let [err @""]
+  (with-dyns [:err err] (trace +) (assert (= 3 (use-operator + 1 2))) (untrace +))
+  (assert (string/find "+ 1 2" err) "trace operator"))
+(debug/fbreak + 0)
+(def in-operator (fiber/new (fn [] (use-operator + 1 2)) :d))
+(resume in-operator)
+(assert (= :debug (fiber/status in-operator)) "breakpoint in operator")
+(debug/unfbreak + 0)
+(assert (= 3 (resume in-operator)) "continue operator")
+(def failing-operator (fiber/new (fn [] (use-operator < 1 {})) :e))
+(assert (= true (resume failing-operator)) "compare different types")
+(def failing-operator (fiber/new (fn [] (use-operator + 1 nil)) :e))
+(resume failing-operator)
+(assert (= "+" (get (first (debug/stack failing-operator)) :name)) "operator in stack trace")
+(codegen/compile +)
+
 # Closures, on and off the stack
 (check-same '(fn [n]
                (var x 0)

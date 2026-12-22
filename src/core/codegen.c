@@ -24,6 +24,7 @@
 #include "features.h"
 #include <janet.h>
 #include "codegen.h"
+#include "compile.h"
 #include "fiber.h"
 #include "gc.h"
 #include "state.h"
@@ -213,6 +214,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_TEST (0x85)
 #define CG_TEST_IMM (0xF7)
 #define CG_MOVZX_LOAD8 (0x0FB6)
+#define CG_MOVZX_LOAD16 (0x0FB7)
 #define CG_ALU_IMM8 (0x83)
 #define CG_ALU_IMM (0x81)
 #define CG_ALU_IMM_CMP 7
@@ -236,6 +238,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_XORPS (0x0F57)
 #define CG_MOVAPS (0x0F28)
 #define CG_MOVQ_XMM_REG (CG_W | 0x660F6E)
+#define CG_MOVQ_REG_XMM (CG_W | 0x660F7E)
 
 static void cg_mov_imm64(Codegen *c, Reg reg, uint64_t value) {
     if (value <= UINT32_MAX) {
@@ -555,17 +558,21 @@ static int cg_is_fused_jump(Codegen *c, int32_t pc) {
     }
 }
 
-/* Finish a comparison whose result is cc. If the next instruction is a jump on
- * the result, include it. */
-static void cg_finish_comparison(Codegen *c, int32_t pc, Cond cc) {
-    uint32_t slot = CG_IA(c->def->bytecode[pc]);
-    /* Nothing from here to the jump changes the flags */
+/* Load a condition to rax as a boolean. Keeps the flags, and clobbers rcx. */
+static void cg_load_condition(Codegen *c, Cond cc) {
     cg_emit1(c, 0x0F); /* setcc al */
     cg_emit1(c, 0x90 | cc);
     cg_emit1(c, 0xC0);
     cg_op_rr(c, CG_MOVZX_LOAD8, RAX, RAX); /* movzx eax, al */
     cg_mov_imm64(c, RCX, janet_wrap_false().u64);
     cg_op_rx(c, CG_W | CG_LEA, RAX, RCX, RAX, 0);
+}
+
+/* Finish a comparison whose result is cc. If the next instruction is a jump on
+ * the result, include it. */
+static void cg_finish_comparison(Codegen *c, int32_t pc, Cond cc) {
+    uint32_t slot = CG_IA(c->def->bytecode[pc]);
+    cg_load_condition(c, cc);
     cg_store_slot(c, slot, RAX);
     if (cg_is_fused_jump(c, pc + 1)) {
         uint32_t jump = c->def->bytecode[pc + 1];
@@ -884,9 +891,12 @@ typedef enum {
  * as in janet_fiber_funcframe and janet_fiber_funcframe_tail. Expects the callee
  * as a value in rax, and pc in rsi.
  *
- * A callee that is known also needs a fixed arity. Jumps to slow happen before
+ * A callee that is known also needs a fixed arity. Any other callee with variable
+ * arguments jumps to variadic, with its funcdef in rdx, the stack top in rcx and
+ * the start of the arguments in r9. Jumps to slow and variadic happen before
  * anything has changed, but clobber rax. */
-static void cg_call_function(Codegen *c, SlowJumps *slow, int tail, CalleeKind kind, const JanetFunction *constant) {
+static void cg_call_function(Codegen *c, SlowJumps *slow, SlowJumps *variadic, int tail,
+                             CalleeKind kind, const JanetFunction *constant) {
     const Reg func = RAX, top = RCX, def = RDX, argc = RDI, mc = R8, args = R9, next_top = R10, data = R11;
     const JanetFuncDef *known = kind == CALLEE_SELF ? c->def : kind == CALLEE_CONSTANT ? constant->def : NULL;
 #ifndef JANET_NO_INTERPRETER_INTERRUPT
@@ -937,7 +947,7 @@ static void cg_call_function(Codegen *c, SlowJumps *slow, int tail, CalleeKind k
     } else {
         cg_op_rm(c, CG_TEST_IMM, 0, def, CG_FIELD(JanetFuncDef, flags));
         cg_emit4(c, JANET_FUNCDEF_FLAG_VARARG);
-        cg_slow_if(c, slow, CC_NE);
+        cg_slow_if(c, variadic, CC_NE);
         cg_op_rr(c, CG_MOV_STORE, top, argc);
         cg_op_rr(c, 0x29, args, argc); /* sub argc, args */
         cg_op_rm(c, CG_CMP_LOAD, argc, def, CG_FIELD(JanetFuncDef, min_arity));
@@ -1076,7 +1086,7 @@ static void cg_call(Codegen *c, int32_t pc, int tail) {
     cg_load_pc(c, RSI, pc);
     if (kind != CALLEE_ANY) {
         SlowJumps slow = { {0}, 0 };
-        cg_call_function(c, &slow, tail, kind, constant);
+        cg_call_function(c, &slow, &slow, tail, kind, constant);
         cg_slow_here(c, &slow);
         cg_load_slot(c, RAX, slot);
     }
@@ -1396,10 +1406,97 @@ static void cg_stub_transfer(Codegen *c, void *(*fn)(JanetFiber *, uint32_t *)) 
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
 }
 
+/* Store the value in rax for the calling instruction in rcx, and go to the next
+ * one. Jumps to interpret if there is no active machine code for it. */
+static void cg_finish_call(Codegen *c, SlowJumps *interpret) {
+    cg_op_rm(c, CG_MOVZX_LOAD8, RDX, RCX, 1); /* A */
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, RDX, 3);
+    cg_op_rm(c, CG_W | CG_LEA, RCX, RCX, sizeof(uint32_t));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(pc));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_STACK, CG_FRAME(func));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RDX, CG_FIELD(JanetFunction, def));
+    cg_load_machine_code(c, interpret, R8, RDX);
+
+    /* Bytecode and the offset table both have 4 bytes per instruction */
+    cg_op_rm(c, CG_W | CG_SUB_LOAD, RCX, RDX, CG_FIELD(JanetFuncDef, bytecode));
+    cg_op_rx(c, CG_W | CG_LEA, RCX, R8, RCX, 0);
+    cg_op_rm(c, CG_MOV_LOAD, RAX, RCX, CG_FIELD(JanetMachineCode, offsets));
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, R8, CG_FIELD(JanetMachineCode, code));
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
+}
+
+/* Run an operator from the core library on two numbers without a call, which
+ * avoids a tuple for the arguments. As in the bytecode compiler, a tag in the
+ * funcdef identifies operators. Takes over from cg_call_function. */
+static void cg_call_operator(Codegen *c, SlowJumps *slow, SlowJumps *interpret) {
+    static const struct {
+        int tag;
+        int op;  /* Arithmetic, or 0 */
+        Cond cc; /* Comparison */
+        int swap;
+    } operators[] = {
+        {JANET_FUN_ADD, CG_ADDSD, 0, 0},
+        {JANET_FUN_MULTIPLY, CG_MULSD, 0, 0},
+        {JANET_FUN_SUBTRACT, CG_SUBSD, 0, 0},
+        {JANET_FUN_DIVIDE, CG_DIVSD, 0, 0},
+        {JANET_FUN_LT, 0, CC_A, 1},
+        {JANET_FUN_GT, 0, CC_A, 0},
+        {JANET_FUN_LTE, 0, CC_AE, 1},
+        {JANET_FUN_GTE, 0, CC_AE, 0},
+        {JANET_FUN_EQ, 0, CC_E, 0},
+        {JANET_FUN_NEQ, 0, CC_NE, 0}
+    };
+    const int count = sizeof(operators) / sizeof(operators[0]);
+    SlowJumps done = { {0}, 0 };
+    const Reg top = RCX, tag = RDX, args = R9, data = R11;
+
+    cg_op_rr(c, 0x29, args, top); /* sub top, args */
+    cg_cmp_imm(c, top, 2);
+    cg_slow_if(c, slow, CC_NE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, data));
+    cg_op_rx(c, CG_W | CG_LEA, data, data, args, 3);
+    cg_op_rm(c, CG_MOVSD_LOAD, 0, data, CG_SLOT(0));
+    cg_op_rm(c, CG_MOVSD_LOAD, 1, data, CG_SLOT(1));
+    cg_op_rr(c, CG_UCOMISD, 0, 1);
+    cg_slow_if(c, slow, CC_P);
+
+    cg_op_rm(c, CG_MOV_LOAD, tag, RDX, CG_FIELD(JanetFuncDef, flags));
+    cg_op_rr(c, CG_MOVZX_LOAD16, tag, tag);
+    for (int i = 0; i < count; i++) {
+        cg_cmp_imm(c, tag, operators[i].tag);
+        size_t next = cg_jump_start(c, CC_NE);
+        if (operators[i].op) {
+            cg_op_rr(c, operators[i].op, 0, 1);
+            cg_op_rr(c, CG_MOVQ_REG_XMM, 0, RAX);
+        } else {
+            cg_op_rr(c, CG_UCOMISD, operators[i].swap, !operators[i].swap);
+            cg_load_condition(c, operators[i].cc);
+        }
+        cg_slow_if(c, &done, CC_ALWAYS);
+        cg_jump_here(c, next);
+    }
+    cg_slow_if(c, slow, CC_ALWAYS);
+
+    cg_slow_here(c, &done);
+    cg_op_rm(c, CG_MOV_STORE, args, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RSI, RCX);
+    cg_finish_call(c, interpret);
+}
+
 /* Calls with any callee in rax, and pc in rsi */
 static void cg_stub_call(Codegen *c, int tail) {
     SlowJumps slow = { {0}, 0 };
-    cg_call_function(c, &slow, tail, CALLEE_ANY, NULL);
+    SlowJumps variadic = { {0}, 0 };
+    SlowJumps not_operator = { {0}, 0 };
+    SlowJumps interpret = { {0}, 0 };
+    cg_call_function(c, &slow, &variadic, tail, CALLEE_ANY, NULL);
+    cg_slow_here(c, &variadic);
+    if (!tail) {
+        cg_call_operator(c, &not_operator, &interpret);
+        cg_slow_here(c, &interpret);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_exit));
+    }
+    cg_slow_here(c, &not_operator);
     cg_slow_here(c, &slow);
     cg_stub_transfer(c, tail ? janet_vm_op_tailcall : janet_vm_op_call);
 }
@@ -1420,22 +1517,8 @@ static void cg_stub_return(Codegen *c) {
     cg_op_rm(c, CG_MOV_STORE, RDX, CG_FIBER, CG_FIELD(JanetFiber, frame));
     cg_reload_stack(c);
 
-    /* Store the value for the calling instruction, and go to the next one */
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_STACK, CG_FRAME(pc));
-    cg_op_rm(c, CG_MOVZX_LOAD8, RDX, RCX, 1); /* A */
-    cg_op_rx(c, CG_W | CG_MOV_STORE, RAX, CG_STACK, RDX, 3);
-    cg_op_rm(c, CG_W | CG_LEA, RCX, RCX, sizeof(uint32_t));
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_STACK, CG_FRAME(pc));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_STACK, CG_FRAME(func));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RDX, CG_FIELD(JanetFunction, def));
-    cg_load_machine_code(c, &interpret, R8, RDX);
-
-    /* Bytecode and the offset table both have 4 bytes per instruction */
-    cg_op_rm(c, CG_W | CG_SUB_LOAD, RCX, RDX, CG_FIELD(JanetFuncDef, bytecode));
-    cg_op_rx(c, CG_W | CG_LEA, RCX, R8, RCX, 0);
-    cg_op_rm(c, CG_MOV_LOAD, RAX, RCX, CG_FIELD(JanetMachineCode, offsets));
-    cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, R8, CG_FIELD(JanetMachineCode, code));
-    cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
+    cg_finish_call(c, &interpret);
 
     cg_slow_here(c, &slow);
     cg_stub_transfer(c, janet_vm_op_return);
