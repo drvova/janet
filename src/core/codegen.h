@@ -42,7 +42,7 @@
  * Compiled code keeps all Janet values in the same fiber stack frames that the
  * interpreter uses, so control can move between the two at any instruction:
  * offsets[i] is the address, relative to code, that continues at bytecode[i].
- * Values only live in machine registers within a single instruction. */
+ * Frames are always up to date when control leaves compiled code. */
 struct JanetMachineCode {
     uint8_t *code;
     size_t size;

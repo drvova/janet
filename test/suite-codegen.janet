@@ -41,12 +41,17 @@
   (assert (string? (codegen/code compiled)) "machine code")
   [bytecode compiled])
 
+(defn mask-addresses [text]
+  (string (peg/replace-all '(* "0x" :h+) "0x" text)))
+
 (defn outcome
   "Everything observable about a call that has no side effects"
   [f args]
   (def fib (fiber/new (fn [] (f ;args)) :a))
   (def value (resume fib))
-  (string/format "%v %n" (fiber/status fib) value))
+  (def result (string/format "%v %n" (fiber/status fib) value))
+  # Messages can contain addresses of copied arguments
+  (if (= :error (fiber/status fib)) (mask-addresses result) result))
 
 (defn check-with
   [prepare form & arglists]
@@ -267,6 +272,80 @@
   (resume failing)
   (assert (= :error (fiber/status failing)) "error after tail call")
   (assert (get (first (debug/stack failing)) :tail) "tail call flag"))
+
+# Inlined functions
+(def small-functions
+  (map eval '[(fn [x] x) (fn [x] nil) (fn [x] (+ x 1)) (fn [x] (* 2 (- x 1.5))) (fn [x] (= x nil)) (fn [x] (= x :a)) (fn [x] (not= x "a"))
+              (fn [x] (if x 1 :no)) (fn [x] (if (< x 2) (error [:small x]) x)) (fn [x] (def y (+ x 1)) (def z (* y 2)) (in [1 2 3] z))
+              (fn [x] (var y nil) (if (= x 1) (set y 5)) (+ y x)) (fn [x] (get x 0)) (fn [x] (length x)) (fn [x] (put x :new 1))
+              (fn [x] (def [a b] x) (+ a b)) (fn [x] (if (= x 1) (do (def a 7) (+ a x)) (do (def b x) (in b :k)))) (fn [x] (% x 3))
+              (fn [x] (error x)) (fn [x] (band x 3)) (fn [x] (next x)) (fn [x] "constant") (fn [x] (if-let [a (get x 0)] (if (> a 1) a 0) -1))]))
+(def small-arguments (seq [x :in [0 1 2 -1 1.5 math/nan nil true false :a 'a "a" "text" [1 2] [2] [] {:k 5} [:a] (int/s64 3) print]] [x]))
+(each f small-functions
+  (check-same ~(fn [x] (def y (,f x)) y) ;small-arguments)
+  (check-same ~(fn [x] [(,f x) x (,f x)]) ;small-arguments)
+  (check-same ~(fn [x] (var s 0) (for i 0 20 (def r (,f i)) (if (number? r) (+= s r) (++ s))) (def r (,f x)) [s r]) ;small-arguments)
+  (check-changing ~(fn [x] (def y (,f x)) (def z (,f x)) [y z]) [@{}] [@[]] [@[1 2]] [@"ab"]))
+(each f (map eval '[(fn [x y] (- x y)) (fn [x y] (if (< x y) x y)) (fn [x y] (in x y)) (fn [x y] (= x y)) (fn [x y] (put x y 1))])
+  (check-same ~(fn [x y] (def z (,f x y)) [x z (,f y x)]) ;(seq [[x] :in small-arguments [y] :in small-arguments] [x y])))
+(check-same ~(fn [n] (def f ,(fn [] 5)) (def g ,(fn [a b c d e] (- a b c d e))) (var s 0) (for i 0 n (+= s (f) (g 1 i 2 s 3))) s) [0] [50])
+
+# Slots, position and source of all frames are the same after an error, and so are values that were changed before
+(def root-trace trace)
+(defn failure [f & args]
+  (def fib (fiber/new (fn [] (def r (f ;args)) r) :e))
+  [(resume fib) (fiber/status fib)
+   (map (fn [{:name name :pc pc :slots slots :tail tail :source-line line}] [name pc tail line (freeze slots)]) (debug/stack fib))])
+(def failing-functions
+  (map eval '[(fn small-a [x y] (def a (+ x 1)) (def b (if (> a 5) (do (def c a) (* c y)) a)) (+ b y))
+              (fn small-b [x y] (var a nil) (if (= x 1) (set a [x])) (def b (in y 0)) (if a (error b) (+ a b)))
+              (fn small-c [x y] (put y :x x) (def z (in y :x)) (+ z :a))]))
+(each f failing-functions
+  (each caller [~(fn caller [x y] (def a [x]) (def b (,f x y)) [a b]) ~(fn caller [x y] (var r nil) (for i 0 9 (set r (,f (+ x i) y))) r)]
+    (def [bytecode compiled] (pair caller))
+    (each args [[1 2] [1 :a] [9 :a] [nil 1] [1 [1]] [2 [1]] [1 @{0 1}] [1 @{}] [2 @[4]] [1 (int/s64 2)]]
+      (def copy |(map (fn [x] (if (table? x) (table/clone x) (if (array? x) (array/slice x) x))) args))
+      (def [want got] (map |(string/format "%n" (failure $ ;(copy))) [bytecode compiled]))
+      (assert (= ;(map mask-addresses [want got])) (string/format "%n with %n:\n%s\n%s" caller args want got)))))
+
+# What a call checks can change at any time
+(let [f (fn small [x] (+ x 1))
+      caller (codegen/compile (eval ~(fn [x] (def y (,f x)) y)))
+      out @""]
+  (assert (= 3 (caller 2)) "inlined")
+  (assert (codegen/code f) "inlined functions are compiled")
+  (with-dyns [:err out :out out] (root-trace f) (caller 2) (untrace f))
+  (assert (string/find "small" out) "traced calls are not inlined")
+  (def fib (fiber/new (fn [] (caller 2)) :d))
+  (debug/fbreak f 0)
+  (resume fib)
+  (assert (= :debug (fiber/status fib)) "breakpoint in inlined function")
+  (debug/unfbreak f 0)
+  (assert (= 3 (resume fib)) "continue after breakpoint"))
+(let [f (eval '(fn [x y] (+ x y)))]
+  (def [bytecode compiled] (pair ~(fn [x] (def y (,f x 1)) y)))
+  (assert (deep= ;(map (fn [g] (seq [limit :range [0 60]]
+                                 (def fib (fiber/new (fn [] (def r (g 1)) r) :e))
+                                 (fiber/setmaxstack fib limit)
+                                 [(resume fib) (fiber/status fib)])) [bytecode compiled])) "stack limit"))
+(check-same ~(fn [f] (def g (fiber/new (fn [] (def x (,(fn [a b] (+ a b)) 1 2)) (yield x) (def y (,(fn [a b] (+ a b)) x 2)) y))) [(resume g) (resume g)]) [1])
+
+# Values that were pushed before are arguments as well
+(let [f (fn [a] (+ a 1))
+      source {:arity 1 :min-arity 1 :max-arity 1 :slotcount 4 :constants [f]
+              :bytecode '@[(push 0) (noop) (push 0) (ldc 1 0) (call 2 1) (ret 2)]}
+      results (map |(outcome $ [1]) [(asm source) (codegen/compile (asm source))])]
+  (assert (= ;(map |(string (peg/replace-all '(* "<function" (to ">")) "" $)) results)) (string/format "%n" results))
+  (assert (string/has-prefix? ":error" (first results)) "too many arguments"))
+# The stack grows at different points of the caller
+(def add-small (fn [a b] (def c (+ a b)) (def d (* c 2)) (- d c)))
+(each n [0 1 2 3 4 5 6]
+  (def extra (seq [i :range [0 n]] ~(def ,(symbol "x" i) (+ n ,i))))
+  (check-same ~(fn deep [n] ,;extra (def a (,add-small n 1)) (def b (if (> n 0) (deep (- n 1)) 0)) (def c (,add-small a b)) c)
+              [10] [300] [3000]))
+# Both signs of NaN, which have different tags
+(check-same '(fn [x y] [(= x x) (not= x x) (= x y) (not= x y)])
+            ;(seq [x :in [(/ 0 0) (- (/ 0 0)) math/nan 1 nil "a"] y :in [(/ 0 0) (- (/ 0 0)) 1 nil "a"]] [x y]))
 
 # Slots start as nil, even if the stack has old values
 (def unset-slot (codegen/compile (asm '{:arity 1 :min-arity 1 :max-arity 1 :slotcount 6 :bytecode @[(ret 5)]})))
