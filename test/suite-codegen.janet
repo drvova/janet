@@ -394,6 +394,29 @@
       (resume limited)))
   (assert (deep= (limits bytecode) (limits compiled)) "stack limit in data call"))
 
+# Length and items of all types
+(def all-types
+  [[] [1 2 3] @[] @[1 2 3] "" "a\0\xFF" "text" :a :key 'a 'symbol @"" @"a\0\xFF" @{} @{:a 1 0 2} {} {:a 1 1 2}
+   (table/setproto @{0 5} @{1 6 :a 7}) (struct/with-proto {0 5} 1 6)
+   nil true false 0 1.5 -1 math/nan math/inf type (fn []) (int/s64 5) (coro (yield 1)) (parser/new)])
+(def item-keys [0 1 2 3 4 -1 0.5 -0 1e10 2147483647 -2147483648 math/nan math/inf nil true :a 'a "a" [1] @[]])
+(check-same '(fn [d] (length d)) ;(map tuple all-types))
+(check-same '(fn [d] [(length d) (length d)]) ;(map tuple all-types))
+(check-same '(fn [d] (def [a b c d e] d) [a b c d e]) ;(map tuple all-types))
+(check-same '(fn [d] (def {0 a :a b} d) [a b]) ;(map tuple all-types))
+(each form ['(fn [d k] (get d k)) '(fn [d k] (get d k 7)) '(fn [d k] (in d k)) '(fn [d k] (def x (d k)) x)
+            '(fn [d k] (def x (get d k)) (def y (get d k)) [k x y d])]
+  (check-same form ;(seq [d :in all-types k :in item-keys] [d k])))
+(check-same '(fn [k] (def f (coro (yield 5) (yield 6))) (resume f) [(get f k) (in f k) (do (def [a b] f) [a b])]) [0] [1] [:a])
+(check-same '(fn [] (seq [x :in (coro (yield 5) (yield 6))] x)) [])
+# The key 2147483647 overflows in the interpreter
+(check-same '(fn [d k] (next d k))
+            ;(seq [d :in all-types :unless (fiber? d) k :in item-keys :unless (= k 2147483647)] [d k]))
+(check-same '(fn [d] (var s 0) (var n 0) (for i -2 300 (if-let [x (get d i)] (+= s x)) (+= n (length d))) [s n])
+            [(string/repeat "ab\xFF" 90)] [(buffer/new-filled 256 200)] [(range 250)] [(tuple ;(range 250))] [@{1 2}] [{1 2}] [nil] [5])
+(check-same '(fn [d] (def r @[]) (eachp [k v] d (array/push r k v)) (each v d (array/push r v)) r) ;(map tuple (take 17 all-types)))
+(check-changing '(fn [b] (def r @[]) (for i 0 100 (array/push r (length b) (get b i)) (buffer/push b i)) r) [@""] [@"abc"])
+
 # Different strings with the same hash, with equal and different lengths
 (each [a b] [["key-149702" "key-162580"] ["key-102862" "key-259024"] ["key-46752" "k64531"] ["k9663" "key-79626"]]
   (check-same '(fn [a b] (def d @{a 1}) [(get d b) (do (put d b 2) (get d a)) (get d b) (length d)]) [a b] [b a]))
