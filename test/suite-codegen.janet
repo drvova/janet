@@ -377,6 +377,135 @@
   (debug/unfbreak inner 0)
   (assert (= 6 (resume fib)) "continue after nested breakpoint"))
 
+# Functions that are not known when compiling a call are inlined after some time
+(def callers
+  (let [env (make-env)]
+    (def functions
+      (map |(eval $ env)
+           '[(var changing (fn [x y] (+ x y)))
+             (defn loop1 [f n y] (var s 0) (for i 0 n (def r (f i y)) (if (number? r) (+= s r))) [s y])
+             (defn loop2 [f n y] (var s 0) (for i 0 n (set s (f (f s i) y))) s)
+             (defn loop-captured [f n y] (def g (fn [x] (f x y))) (var s 0) (for i 0 n (def r (g i)) (if (number? r) (+= s r))) s)
+             (defn loop-swapped [f n y] (def g (fn [a b] (f b a))) (var s 0) (for i 0 n (def r (g i y)) (if (number? r) (+= s r))) s)
+             (defn loop-argument [f n y] (def g (fn [h a] (def r (h a y)) r)) (var s 0) (for i 0 n (def r (g f i)) (if (number? r) (+= s r))) s)
+             (defn loop-global [f n y] (set changing f) (var s 0) (for i 0 n (def r (changing i y)) (if (number? r) (+= s r))) s)]))
+    (drop 1 functions)))
+(defn callees []
+  (var total 0)
+  (def limit 700)
+  (map eval
+       [~(fn add [a b] (+ a b))
+        ~(fn choose [a b] (if (> a b) a (do (def c (* a 2)) (- c b))))
+        ~(fn fails [a b] (def c (+ a 1)) (if (= a 2990) (error [:fails a c])) (- c b))
+        ~(fn no-number [a b] (if (= (% a 100) 7) nil b))
+        ~(fn too-many [a] a)
+        ~(let [limit ,limit] (fn captured [a b] (if (< a limit) a b)))
+        ~(let [f (fn inner [a] (* a 3))] (fn calls [a b] (def c (f a)) (- c b)))
+        ~(do (var last 0) (fn changes [a b] (def old last) (set last a) (- old b)))
+        max "text" {1 2} :key nil]))
+(defn run-callees [caller functions]
+  (def results @[])
+  (each arguments [[3000 1] [2000 1.5] [3000 nil] [3000 "a"]]
+    (each f functions
+      (array/push results (mask-addresses (string/format "%n" (failure caller f ;arguments))))))
+  results)
+(each caller callers
+  (def interpreted (run-callees caller (callees)))
+  (def before (length (codegen/code (codegen/compile caller))))
+  (def results (run-callees caller (callees)))
+  (assert (deep= interpreted results)
+          (string/format "%v: %n" caller (find |(not= ;$) (map tuple interpreted results))))
+  (assert (or (find |(not (empty? $)) ((disasm caller) :defs)) (> (length (codegen/code caller)) before)) "inlined functions"))
+
+# Whatever a call checks can change after inlining as well
+(let [caller (codegen/compile (eval '(fn [f n y] (var s 0) (for i 0 n (+= s (f i y))) [s y])))
+      callee (eval '(fn callee [a b] (+ a b)))
+      out @""]
+  (def want (caller callee 3000 1))
+  (def [_ code] [(caller callee 3000 1) (codegen/code caller)])
+  (with-dyns [:err out :out out] (root-trace callee) (caller callee 2 1) (untrace callee))
+  (assert (= 2 (length (string/find-all "trace" out))) "traced argument")
+  (def fib (fiber/new (fn [] (caller callee 3 1)) :d))
+  (debug/fbreak callee 0)
+  (resume fib)
+  (assert (= "callee" ((first (debug/stack fib)) :name)) "breakpoint in argument")
+  (debug/unfbreak callee 0)
+  (assert (deep= (caller callee 3 1) (resume fib)) "continue after breakpoint in argument")
+  (codegen/compile callee)
+  (assert (deep= want (caller callee 3000 1)) "argument after breakpoint"))
+
+# Older machine code that is a part of other functions has to stop at breakpoints too
+(let [env (make-env)
+      [apply-it loop-it] (map |(eval $ env) '[(defn apply-it [f x] (def r (f x)) r)
+                                              (defn loop-it [f n] (var s 0) (for i 0 n (+= s (apply-it f i))) s)])
+      functions (map eval '[(fn [x] (+ x 1)) (fn [x] (* x 2)) (fn [x] (- x 3))])]
+  (codegen/compile apply-it)
+  (each f functions
+    (for i 0 2000 (apply-it f i))
+    (codegen/compile loop-it)
+    (loop-it f 3000))
+  (def fib (fiber/new (fn [] (loop-it (first functions) 3)) :d))
+  (debug/fbreak apply-it 0)
+  (resume fib)
+  (assert (= "apply-it" ((first (debug/stack fib)) :name)) "breakpoint in older machine code")
+  (debug/unfbreak apply-it 0)
+  (assert (= 6 (resume fib)) "continue after breakpoint in older machine code"))
+
+# There has to be enough stack for all of the functions that a call was found to call
+(let [functions [(eval '(fn few [x] (+ x 1)))
+                 (asm {:name "lots" :arity 1 :min-arity 1 :max-arity 1 :slotcount 200
+                       :bytecode [;(seq [i :range [20 200 10]] ~(addim ,i 0 1)) '(ret 190)]})]
+      caller '(fn caller [f n] (var s 0) (for i 0 n (set s (f i))) s)
+      run (fn [caller]
+            (each f functions (caller f 3000))
+            (seq [f :in functions limit :range [10 160 3]]
+              (def fib (fiber/new (fn [] (caller f 3)) :e))
+              (fiber/setmaxstack fib limit)
+              (def result (resume fib))
+              [(fiber/status fib) (mask-addresses (string result)) (map |($ :pc) (debug/stack fib))]))]
+  (assert (deep= ;(map run (pair caller))) "stack for all functions"))
+
+# Loading the function to call from a table, or from a fiber which takes the slow path
+(let [callee (eval '(fn callee [x] (+ x 1)))]
+  (defn caller [cell]
+    (asm {:arity 1 :min-arity 1 :max-arity 1 :slotcount 5 :constants [cell]
+          :bytecode '@[(ldi 1 0) (ldi 4 0) (push 1) (ldc 2 0) (geti 2 2 0) (call 3 2) (add 4 4 3)
+                       (addim 1 1 1) (lt 2 1 0) (jmpif 2 -7) (ret 4)]}))
+  (def cell @{0 callee})
+  (def compiled (codegen/compile (caller cell)))
+  (assert (= 4501500 (compiled 3000)) "function in a table")
+  (put cell 0 (fn [x] x))
+  (assert (= 4498500 (compiled 3000)) "other function in a table")
+  (put cell 0 nil)
+  (assert (deep= ;(map |(outcome $ [3]) [(caller cell) compiled])) "no function in a table")
+  (def fib (coro (yield callee)))
+  (resume fib)
+  (assert (= 4501500 ((codegen/compile (caller fib)) 3000)) "function in a fiber"))
+
+# Machine code that is running while its function gets compiled again
+(def nested-caller
+  '(do
+     (var depth 0)
+     (defn outer [f n] (var s 0) (for i 0 n (+= s (f i))) s)
+     (defn small [x] (+ x 1))
+     (fn [levels]
+       (defn deeper [x]
+         (if (and (= x 700) (< depth levels))
+           (do (++ depth) (def r (string (outer small 3000) (outer deeper 1400))) (length r))
+           x))
+       (set depth 0)
+       (def r [(outer deeper 1400) (outer small 10)])
+       r)))
+(check-same nested-caller [0] [1] [5])
+
+# Functions that machine code expects do not get replaced by others at the same address
+(let [caller (eval '(fn [f n] (var s 0) (for i 0 n (set s (f i))) s))]
+  (codegen/compile caller)
+  (for i 0 200
+    (def f (eval ~(fn [x] (+ x ,i))))
+    (unless (= (+ 999 i) (caller f 1000)) (error "wrong function"))
+    (if (= 0 (% i 10)) (gccollect))))
+
 # What a call checks can change at any time
 (let [f (fn small [x] (+ x 1))
       caller (codegen/compile (eval ~(fn [x] (def y (,f x)) y)))

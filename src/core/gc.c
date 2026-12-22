@@ -269,7 +269,11 @@ static void janet_mark_funcdef(JanetFuncDef *def) {
             janet_mark_string(def->symbolmap[i].symbol);
         }
     }
-
+#ifdef JANET_CODEGEN
+    JanetFuncDef *target;
+    i = 0;
+    while ((target = janet_codegen_next_target(def, &i))) janet_mark_funcdef(target);
+#endif
 }
 
 static void janet_mark_function(JanetFunction *func) {

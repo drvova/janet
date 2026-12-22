@@ -43,11 +43,16 @@
  * interpreter uses, so control can move between the two at any instruction:
  * offsets[i] is the address, relative to code, that continues at bytecode[i].
  * Frames are always up to date when control leaves compiled code. */
+typedef struct JanetCallProfile JanetCallProfile;
 struct JanetMachineCode {
     uint8_t *code;
     size_t size;
     size_t mapped_size;
     int active; /* 0 while breakpoints or stepping require interpretation */
+    int32_t version;
+    JanetMachineCode *previous; /* That was replaced by this code, with the same calls */
+    JanetCallProfile *calls;
+    int32_t call_count;
     uint32_t offsets[];
 };
 
@@ -66,6 +71,12 @@ void janet_codegen_deactivate(JanetFuncDef *def);
 
 /* Free machine code along with its funcdef */
 void janet_codegen_free(JanetFuncDef *def);
+
+#ifdef JANET_CODEGEN
+/* Iterate over the funcdefs that machine code expects to call, which have to stay
+ * alive. Starts at position 0, and returns NULL at the end. */
+JanetFuncDef *janet_codegen_next_target(const JanetFuncDef *def, int32_t *position);
+#endif
 
 /* Release per VM state */
 void janet_codegen_deinit(void);
