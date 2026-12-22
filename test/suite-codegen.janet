@@ -357,6 +357,43 @@
   (for i 0 204 (table/setproto (chain i) (chain (+ i 1))))
   (check-same '(fn [d k] (get d k)) ;(seq [k :in [1 198 199 200 201]] [(chain 0) k])))
 
+# Data structures and keywords as functions, with and without a tail call
+(def method-calls
+  # Only calls between compiled functions stay in machine code
+  (let [class @{:get-x (fn get-x [self] (self :x)) :add (fn [self & xs] (+ (self :x) ;xs)) :fail (fn fail [self] (error "failed"))
+                :native string :number 5 :keyword :x :x 0 5 :five :indirect :get-x}]
+    (each f class (if (function? f) (codegen/compile f)))
+    [[(table/setproto @{:x 1} class)] [(struct/with-proto (table/to-struct class) :x 2)] [class] [@{}] [{}] [[1 2]] [nil] [(int/s64 1)] ["text"]]))
+(each form ['(d k) '(def x (d k)) '(do (put @[] 0 (fn [] k)) (d k)) '(do (def f (fn [] k)) (def x (d k)) [x (f)])
+            # Return from a tail call to compiled code, also with captured variables
+            '(do (defn g [d k] (d k)) (def x (g d k)) [x])
+            '(do (def box @[]) (defn g [d k] (put box 0 (fn [] k)) (d k)) (def x (g d k)) [x ((box 0))])]
+  (check-same ~(fn [d k] ,form) ;dict-pairs)
+  (check-same ~(fn [d k] ,form) ;(seq [d :in [[1 2 3] @[1 2 3] [] @[] "abc" @"abc" 1 :a 'a true nil] k :in [0 1 2 3 -1 0.5 -0 nil :a 'a "a" 1e10 [1 2 3] @{1 :b :a :c 'a :d true :e}]] [d k])))
+(each method [:get-x :add :fail :native :number :keyword :indirect :missing]
+  (each args [[] [3] [3 4]]
+    (check-same ~(fn [o] (,method o ,;args)) ;method-calls)
+    (check-same ~(fn [o] (def x (,method o ,;args)) [x]) ;method-calls)))
+(check-same '(fn [f & args] (def x (f ;args)) [x]) [@{}] [{}] [[1]] [@{:a 1} :a :b] [:a] [[1 2] 0 1])
+(check-same '(fn [t] (var s 0) (for i 0 50 (+= s (t :x) (t i) ([1 2] (% i 2)))) s) [(tabseq [k :in [:x ;(range 50)]] k 1.5)])
+(check-same '(fn [o] (var s 0) (for i 0 50 (+= s (:add o i 1))) s) ;(take 3 method-calls))
+(check-same '(do (defn walk [t n] (if (= n 0) (t :x) (walk t (- n 1)))) (fn [t] [(walk t 5) (walk t 0)])) [@{:x 1}] [{:x 1}])
+(each form ['(fn data-call [d] (def x (d 5)) x) '(fn data-call [d] (d 5)) '(fn data-call [d] (:missing d))]
+  (def f (codegen/compile (eval form)))
+  (def failing (fiber/new (fn [] (def x (f @[1])) x) :e))
+  (resume failing)
+  (assert (= :error (fiber/status failing)) "invalid data call")
+  (assert (find |(= "data-call" ($ :name)) (debug/stack failing)) "data call in stack trace"))
+
+(each form ['(fn [d] (def x (d :a)) x) '(fn [d] (d :a)) '(fn [d] (def x (:m d)) x)]
+  (def [bytecode compiled] (pair form))
+  (defn limits [f]
+    (seq [limit :range [0 60]]
+      (def limited (fiber/new (fn [] (def x (f {:a 1 :m (fn [self] 2)})) x) :e))
+      (fiber/setmaxstack limited limit)
+      (resume limited)))
+  (assert (deep= (limits bytecode) (limits compiled)) "stack limit in data call"))
+
 # Different strings with the same hash, with equal and different lengths
 (each [a b] [["key-149702" "key-162580"] ["key-102862" "key-259024"] ["key-46752" "k64531"] ["k9663" "key-79626"]]
   (check-same '(fn [a b] (def d @{a 1}) [(get d b) (do (put d b 2) (get d a)) (get d b) (length d)]) [a b] [b a]))
