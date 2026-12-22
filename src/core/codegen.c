@@ -56,9 +56,10 @@
  * callee has the same funcdef. This is what makes functions such as map fast. The
  * same happens when copies turn out to be incomplete, as they can only contain what
  * was known about the calls in them at that time.
- * Operators and data structures that are called with a key become single instructions.
+ * Operators and data structures that are called with a key become single instructions,
+ * and so do C functions such as math/floor.
  *
- * C functions can look at frames, or never return. Inlined code creates all frames
+ * Other C functions can look at frames, or never return. Inlined code creates all frames
  * that would exist before it calls one, and removes them again afterwards.
  *
  * The garbage collector does not know about values in inlined code. It never runs
@@ -318,6 +319,8 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_UCOMISD (0x660F2E)
 #define CG_CVTTSD2SI (0xF20F2C)
 #define CG_CVTSI2SD (0xF20F2A)
+#define CG_SQRTSD (0xF20F51)
+#define CG_ANDPS (0x0F54)
 #define CG_XORPS (0x0F57)
 #define CG_MOVAPS (0x0F28)
 #define CG_MOVQ_XMM_REG (CG_W | 0x660F6E)
@@ -437,6 +440,8 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 /* Call the C function of the original call, whose arguments are pushed, and store
  * its value in slot A */
 #define CG_NATIVE (JOP_INSTRUCTION_COUNT + 8)
+/* Store the result of the JanetMathOperation C for the number in slot B in slot A */
+#define CG_MATH (JOP_INSTRUCTION_COUNT + 9)
 /* Collect garbage when it is time to */
 #define CG_COLLECT (JOP_INSTRUCTION_COUNT + 7)
 
@@ -823,21 +828,36 @@ static void cg_arithmetic(Codegen *c, int32_t pc, int op, int is_immediate) {
     cg_store_number(c, CG_IA(instr), dest);
 }
 
+static int cg_can_round(void) {
+    return __builtin_cpu_supports("sse4.1") != 0;
+}
+
+/* The operand of roundsd, along with not raising an inexact exception */
+#define CG_ROUND_DOWN 0x9
+#define CG_ROUND_UP 0xA
+#define CG_ROUND_TO_ZERO 0xB
+
+/* Round xmm15 to an integer. Only if cg_can_round. */
+static void cg_round_temp(Codegen *c, int mode) {
+    static const uint8_t round_temp[] = {
+        0x66, 0x45, 0x0F, 0x3A, 0x0B, 0xFF /* roundsd xmm15, xmm15, mode */
+    };
+    cg_emit_bytes(c, round_temp, sizeof(round_temp));
+    cg_emit1(c, mode);
+}
+
 /* Floored division, and the matching modulo. A NaN result takes the slow path,
  * which includes a modulo by zero. */
 static void cg_floor_divide(Codegen *c, int32_t pc, int is_modulo) {
-    static const uint8_t floor_temp[] = {
-        0x66, 0x45, 0x0F, 0x3A, 0x0B, 0xFF, 0x09 /* roundsd xmm15, xmm15, 9 */
-    };
     uint32_t instr = c->def->bytecode[pc];
-    if (!__builtin_cpu_supports("sse4.1")) {
+    if (!cg_can_round()) {
         cg_jump_slow(c, CC_ALWAYS, pc);
         return;
     }
     Operands ops = cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr), 0);
     cg_op_rr(c, CG_MOVAPS, CG_XMM_TEMP, ops.lhs);
     cg_op_rr(c, CG_DIVSD, CG_XMM_TEMP, ops.rhs);
-    cg_emit_bytes(c, floor_temp, sizeof(floor_temp));
+    cg_round_temp(c, CG_ROUND_DOWN);
     if (!is_modulo) {
         cg_store_number(c, CG_IA(instr), CG_XMM_TEMP);
         return;
@@ -848,6 +868,60 @@ static void cg_floor_divide(Codegen *c, int32_t pc, int is_modulo) {
     cg_op_rr(c, CG_UCOMISD, 0, 0);
     cg_jump_slow(c, CC_P, pc);
     cg_store_number(c, CG_IA(instr), 0);
+}
+
+static void cg_math(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    if (cg_is_replacement(c, pc)) {
+        /* As for other calls, there has to be space for the argument, which must be the
+         * only one. Inlined functions have checked that already. */
+        cg_op_rm(c, CG_MOV_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+        cg_op_rm(c, CG_LEA, RAX, RAX, c->source->slotcount + JANET_FRAME_SIZE);
+        cg_op_rm(c, CG_CMP_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+        cg_jump_slow(c, CC_NE, pc);
+        cg_op_rm(c, CG_CMP_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
+        cg_jump_slow(c, CC_GE, pc);
+    }
+    int xmm = cg_operand(c, pc, CG_IB(instr), 0);
+    if (!cg_is_number(c, pc, CG_IB(instr))) {
+        cg_op_rr(c, CG_UCOMISD, xmm, xmm);
+        cg_jump_slow(c, CC_P, pc);
+    }
+    cg_op_rr(c, CG_MOVAPS, CG_XMM_TEMP, xmm);
+    switch ((JanetMathOperation) CG_IC(instr)) {
+        case JANET_MATH_NONE:
+            break;
+        case JANET_MATH_ABS:
+            cg_mov_imm64(c, RAX, INT64_MAX);
+            cg_op_rr(c, CG_MOVQ_XMM_REG, 1, RAX);
+            cg_op_rr(c, CG_ANDPS, CG_XMM_TEMP, 1);
+            break;
+        case JANET_MATH_SQRT:
+            cg_op_rr(c, CG_SQRTSD, CG_XMM_TEMP, CG_XMM_TEMP);
+            break;
+        case JANET_MATH_FLOOR:
+            cg_round_temp(c, CG_ROUND_DOWN);
+            break;
+        case JANET_MATH_CEIL:
+            cg_round_temp(c, CG_ROUND_UP);
+            break;
+        case JANET_MATH_TRUNC:
+            cg_round_temp(c, CG_ROUND_TO_ZERO);
+            break;
+        case JANET_MATH_ROUND:
+            /* Add the largest number below 0.5 with the same sign. With 0.5 itself, the
+             * sum could be rounded up to the next integer. */
+            cg_op_rr(c, CG_MOVQ_REG_XMM, CG_XMM_TEMP, RAX);
+            cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RAX, 63);
+            cg_shift_imm(c, CG_W, CG_SHIFT_SHL, RAX, 63);
+            cg_mov_imm64(c, RCX, janet_wrap_number(0.49999999999999994).u64);
+            cg_op_rr(c, CG_W | CG_OR, RCX, RAX);
+            cg_op_rr(c, CG_MOVQ_XMM_REG, 1, RAX);
+            cg_op_rr(c, CG_ADDSD, CG_XMM_TEMP, 1);
+            cg_round_temp(c, CG_ROUND_TO_ZERO);
+            break;
+    }
+    cg_store_number(c, CG_IA(instr), CG_XMM_TEMP);
 }
 
 /* Only for positive integers, which rules out traps and a result of -0. */
@@ -992,6 +1066,7 @@ static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
         case JOP_DIVIDE_IMMEDIATE:
         case JOP_SHIFT_LEFT_IMMEDIATE:
         case JOP_SHIFT_RIGHT_IMMEDIATE:
+        case CG_MATH:
             e.is_number = 1;
         /* fallthrough */
         case JOP_GREATER_THAN_IMMEDIATE:
@@ -1866,6 +1941,9 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case CG_MAKE:
         case CG_NATIVE:
             cg_jump_slow(c, CC_ALWAYS, pc);
+            break;
+        case CG_MATH:
+            cg_math(c, pc);
             break;
         case CG_COLLECT:
             cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_VM, CG_FIELD(JanetVM, next_collection));
@@ -3224,6 +3302,7 @@ static int cg_inline_slots(uint32_t instr) {
         case JOP_NOT_EQUALS_IMMEDIATE:
         case JOP_GET_INDEX:
         case JOP_PUT_INDEX:
+        case CG_MATH:
             return SLOT_A | SLOT_B;
         case JOP_ADD:
         case JOP_SUBTRACT:
@@ -3719,6 +3798,31 @@ static int cg_calls_native(const JanetFuncDef *def, int32_t pc) {
            janet_checktype(def->constants[CG_IE(load)], JANET_CFUNCTION);
 }
 
+/* Match a call of a C function that is a JanetMathOperation, from the push at pc to
+ * the call itself, which is the third instruction */
+static JanetMathOperation cg_match_math(const JanetFuncDef *def, int32_t pc) {
+    uint32_t push = def->bytecode[pc];
+    if (CG_OPCODE(push) != JOP_PUSH || !cg_calls_native(def, pc + 2)) return JANET_MATH_NONE;
+    uint32_t load = def->bytecode[pc + 1];
+    /* It has to be possible to start over with the push */
+    if (CG_ID(push) == CG_IA(load) || CG_ID(push) >= CG_TRACKED_SLOTS) return JANET_MATH_NONE;
+    JanetMathOperation op = janet_math_operation(janet_unwrap_cfunction(def->constants[CG_IE(load)]));
+    if (op != JANET_MATH_ABS && op != JANET_MATH_SQRT && !cg_can_round()) return JANET_MATH_NONE;
+    return op;
+}
+
+/* Add instructions that replace such a call */
+static void cg_add_math(Codegen *c, JanetMathOperation op, int32_t origin, int32_t parent, uint32_t result) {
+    const JanetFuncDef *caller = parent < 0 ? c->source : c->inlined[parent].def;
+    uint32_t base = parent < 0 ? 0 : (uint32_t) c->inlined[parent].base;
+    uint32_t constants = parent < 0 ? 0 : (uint32_t) c->inlined[parent].constants;
+    uint32_t load = cg_move_slots(caller->bytecode[origin + 1], base);
+    /* The frame of the caller contains the function, unless the result replaces it */
+    if (CG_IA(load) != result) cg_add_instruction(c, load + (constants << 16), origin, parent);
+    uint32_t operand = CG_ID(caller->bytecode[origin]) + base;
+    cg_add_instruction(c, CG_MATH | result << 8 | operand << 16 | (uint32_t) op << 24, origin, parent);
+}
+
 /* What an inlined function pushes for a new data structure or a C function, and other
  * instructions in between. Nothing jumps into or out of that. */
 typedef struct {
@@ -3809,6 +3913,19 @@ static void cg_inline_callee(Codegen *c, const JanetFunction *func, const JanetF
                 pc = inner.call;
                 continue;
             }
+        }
+        JanetMathOperation op = cg_match_math(callee, pc);
+        if (op != JANET_MATH_NONE && !is_target[pc + 1] && !is_target[pc + 2]) {
+            uint32_t call_instr = callee->bytecode[pc + 2];
+            if (CG_OPCODE(call_instr) == JOP_TAILCALL) {
+                cg_add_math(c, op, pc, index, ret->result);
+                cg_add_return(c, ret, pc, index);
+            } else {
+                cg_add_math(c, op, pc, index, CG_IA(call_instr) + (uint32_t) base);
+                is_reached[pc + 3] = 1;
+            }
+            pc += 2;
+            continue;
         }
         InlinePushes pushed;
         int32_t values = base + callee->slotcount + JANET_FRAME_SIZE;
@@ -4007,7 +4124,7 @@ static int32_t *cg_inline_calls(Codegen *c) {
     int32_t length = source->bytecode_length;
     int is_useful = 0;
     for (int32_t pc = 0; pc < length && !is_useful; pc++)
-        is_useful = cg_match_inline_call(source, pc, &call) && call.func;
+        is_useful = (cg_match_inline_call(source, pc, &call) && call.func) || cg_match_math(source, pc);
     for (int32_t i = 0; i < c->call_count; i++) is_useful |= c->calls[i].target_count > 0 || c->calls[i].calls_data;
     /* All offsets of jumps and constants have to fit 16 bits */
     if (!is_useful || length > INT16_MAX - 2 * CG_INLINE_TOTAL) return NULL;
@@ -4023,6 +4140,8 @@ static int32_t *cg_inline_calls(Codegen *c) {
         memcpy(def->constants, source->constants, (size_t) source->constants_length * sizeof(Janet));
     c->def = def;
 
+    int has_math = 0;
+
     /* Jumps to a call go to its replacement, which goes on after the regular call */
     for (int32_t pc = 0; pc < length; pc++) {
         int32_t start = def->bytecode_length;
@@ -4036,9 +4155,16 @@ static int32_t *cg_inline_calls(Codegen *c) {
             pc = call.call;
             continue;
         }
+        JanetMathOperation op = start - pc < CG_INLINE_TOTAL ? cg_match_math(source, pc) : JANET_MATH_NONE;
+        if (op != JANET_MATH_NONE && CG_OPCODE(source->bytecode[pc + 2]) == JOP_CALL) {
+            cg_add_math(c, op, pc, -1, CG_IA(source->bytecode[pc + 2]));
+            cg_add_instruction(c, cg_set_jump(JOP_JUMP, 4), pc, -1);
+            for (int32_t i = start; i < def->bytecode_length; i++) c->sites[i] = CG_REPLACEMENT;
+            has_math = 1;
+        }
         cg_add_instruction(c, source->bytecode[pc], pc, -1);
     }
-    if (!c->inlined_count) {
+    if (!c->inlined_count && !has_math) {
         cg_free_inlined(c);
         janet_free(starts);
         c->def = source;

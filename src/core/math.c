@@ -23,6 +23,7 @@
 #ifndef JANET_AMALG
 #include "features.h"
 #include <janet.h>
+#include "codegen.h"
 #include "state.h"
 #include "util.h"
 #endif
@@ -296,6 +297,18 @@ JANET_DEFINE_MATHOP(floor, "Returns the largest integer value number that is not
 JANET_DEFINE_MATHOP(trunc, "Returns the integer between x and 0 nearest to x.")
 JANET_DEFINE_MATHOP(round, "Returns the integer nearest to x.")
 JANET_DEFINE_NAMED_MATHOP("abs", fabs, "Return the absolute value of x.")
+
+#ifdef JANET_CODEGEN
+JanetMathOperation janet_math_operation(JanetCFunction fun) {
+    if (fun == janet_fabs) return JANET_MATH_ABS;
+    if (fun == janet_sqrt) return JANET_MATH_SQRT;
+    if (fun == janet_floor) return JANET_MATH_FLOOR;
+    if (fun == janet_ceil) return JANET_MATH_CEIL;
+    if (fun == janet_trunc) return JANET_MATH_TRUNC;
+    if (fun == janet_round) return JANET_MATH_ROUND;
+    return JANET_MATH_NONE;
+}
+#endif
 
 #define JANET_DEFINE_MATH2OP(name, fop, signature, doc)\
 JANET_CORE_FN(janet_##name, signature, doc) {\

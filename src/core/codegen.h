@@ -114,6 +114,20 @@ void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects gar
  * return its value */
 uint64_t janet_vm_op_native(JanetFiber *fiber, uint32_t slot);
 
+/* Functions of one number that take only a few machine instructions */
+typedef enum {
+    JANET_MATH_NONE,
+    JANET_MATH_ABS,
+    JANET_MATH_SQRT,
+    JANET_MATH_FLOOR,
+    JANET_MATH_CEIL,
+    JANET_MATH_TRUNC,
+    JANET_MATH_ROUND
+} JanetMathOperation;
+
+/* Get what a C function computes, implemented in math.c */
+JanetMathOperation janet_math_operation(JanetCFunction fun);
+
 #endif
 
 /* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the

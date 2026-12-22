@@ -585,6 +585,87 @@
                          (fn [env] (eval '(fn callee [i g] (if g (if (= i 2) (fiber/setmaxstack (fiber/current) g))) (def x [i]) [x]) env)))))
   (assert (deep= ;results) (string/format "limits: %n" results)))
 
+# C functions that become instructions have to give the same bits
+(defn double-bits [x] (if (number? x) (string (buffer/push-float64 @"" :le x)) x))
+(def math-numbers
+  (let [numbers @[0 (/ -1 math/inf) 0.49999999999999994 0.5 0.5000000000000001 1 1.5 2.5 3.5 0.1 0.9 1e-320 5e-324
+                  2147483647.5 2147483648.5 4294967295.5 math/inf math/nan
+                  2251799813685247.5 2251799813685248.5 4503599627370495.5 4503599627370496 4503599627370497
+                  9007199254740991 9007199254740992 9007199254740994 9223372036854775807 1e300]
+        rng (math/rng 17)]
+    (repeat 200
+      (def bits (buffer/slice (math/rng-buffer rng 8)))
+      (array/push numbers ((unmarshal (buffer "\xd1\x01\xc8" bits)) 0)))
+    (repeat 200 (array/push numbers (/ (math/rng-int rng 100000) 8)))
+    (repeat 100 (array/push numbers (+ 0.5 (math/rng-int rng))))
+    (array/concat numbers (map |(* -1 $) numbers))))
+(defn math-forms [name]
+  [~(fn caller [xs] (def out @[]) (for i 0 (length xs) (array/push out (,name (in xs i)))) out)
+   ~(fn caller [xs] (def f (fn [x] (,name x))) (def out @[]) (for i 0 (length xs) (array/push out (f (in xs i)))) out)
+   ~(fn caller [xs] (def f (fn [x] (def y (,name x)) [y x])) (def out @[]) (each x xs (array/push out ;(f x))) out)
+   ~(fn caller [xs] (def f (fn [x] (,name (+ x 0.25)))) (def g (fn [x] (+ (f x) (,name (f x)))))
+      (def out @[]) (for i 0 (length xs) (array/push out (g (in xs i)))) out)
+   # Numbers stay in registers
+   ~(fn caller [xs] (def out @[]) (var s 0.75) (var t 0)
+      (for i 0 100 (set s (* -1.5 s)) (set t (,name s)) (set s (+ s (,name (* i 0.5)) (- t (,name t)))) (if (> (* s s) 1e200) (set s 0.1)))
+      (array/push out s t) out)
+   ~(fn caller [xs] (var s (in xs 0)) (for i 0 10 (set s (,name s))) @[s])])
+(each name '[math/abs math/sqrt math/floor math/ceil math/trunc math/round]
+  (each form (math-forms name)
+    (def f (eval form))
+    (def g (codegen/compile (eval form)))
+    (repeat 3 (g math-numbers))
+    (assert (deep= (map double-bits (f math-numbers)) (map double-bits (g math-numbers))) (string/format "%n" form))
+    (check-warm form
+                (seq [x :in [nil "a" :a [1] @[] (int/s64 3) math/nan 7 -7.5]] [[1 2.5 x 3]])
+                [math-numbers]))
+  # Other numbers of arguments, or arguments that the call replaces
+  (check-warm ~(fn caller [x y] (var s 0) (for i 0 5 (set s (,name))) s) [[1 2]] [1 2])
+  (check-warm ~(fn caller [x y] (var s 0) (for i 0 5 (set s (,name x y))) s) [[1 2]] [1 2])
+  (check-warm ~(fn caller [x y] (var s x) (for i 0 5 (if (> i 2) (set s y)) (def z (,name s)) (set s [z])
+                                                (set s (,name (in s 0)))) s) [[1.5 2.5] [1 nil] [nil 1]] [1 2]))
+# The stack limit applies to them like to any other call
+(each caller-form '[(fn caller [x] (var s 0) (for i 0 3 (set s (math/floor x))) s)
+                    (fn caller [x] (def f (fn [y] (math/floor (+ y 1)))) (var s 0) (for i 0 3 (set s (f x))) s)
+                    (fn caller [x] (def f (fn [y] (def z (math/round y)) [y z])) (var s 0) (for i 0 3 (set s (f x))) s)]
+  (def f (eval caller-form))
+  (def g (codegen/compile (eval caller-form)))
+  (repeat 1000 (g 1.5))
+  (loop [limit :range [5 60]]
+    (defn run [f]
+      (def fib (fiber/new f :e))
+      (fiber/setmaxstack fib limit)
+      (def value (resume fib 2.5))
+      (mask-addresses (string/format "%n %n" value (map |[($ :pc) ($ :slots)] (debug/stack fib)))))
+    (assert (= (run f) (run g)) (string/format "%n with a stack limit of %d" caller-form limit))))
+(def math-floor-calls
+  '[@[(push 0) (ldc 0 0) (call 0 0) (ret 0)]       # The function overwrites its argument
+    @[(push 0) (ldc 0 0) (call 1 0) (ret 1)]
+    @[(push 0) (ldc 1 0) (call 0 1) (ret 0)]
+    @[(push 0) (ldc 1 0) (call 1 1) (ret 1)]
+    @[(push 0) (ldc 1 0) (call 2 1) (ret 1)]       # The function stays in its slot
+    @[(jmpni 0 2) (retn) (push 0) (ldc 1 0) (call 2 1) (ret 2)]
+    @[(ldc 1 0) (push 0) (jmpno 0 2) (ldc 1 0) (call 2 1) (ret 2)] # Jumps to the call
+    @[(jmpno 0 2) (push 0) (ldc 1 0) (call 2 1) (ret 2)] # Jumps over the argument
+    @[(push 0) (noop) (push 0) (ldc 1 0) (call 2 1) (ret 2)] # Two arguments
+    @[(push 0) (ldc 1 0) (tcall 1)]])
+(each bytecode math-floor-calls
+  (def make (fn [] (asm {:arity 1 :slotcount 3 :constants [math/floor] :bytecode bytecode})))
+  (def caller '(fn caller [f xs] (def out @[]) (for i 0 (length xs) (array/push out (f (in xs i)))) out))
+  (defn run [f x]
+    (def fib (fiber/new (fn [] (def r (f x)) r) :e))
+    (def value (resume fib))
+    [(fiber/status fib) (mask-addresses (string/format "%n" value)) (map |[($ :pc) (map type (in $ :slots []))] (debug/stack fib))])
+  (each x [1.5 nil "a"]
+    (def g (codegen/compile (make)))
+    (assert (deep= (run (make) x) (run g x)) (string/format "%n with %n" bytecode x)))
+  (each xs [[1.5 -2.5] [1 nil]]
+    (def call (codegen/compile (eval caller)))
+    (def g (make))
+    (protect (call g (range 2000)))
+    (defn wrap [call f] (fn [xs] (def r (call f xs)) r))
+    (assert (deep= (run (wrap (eval caller) (make)) xs) (run (wrap call g) xs)) (string/format "inlined %n with %n" bytecode xs))))
+
 # What inlined functions call can become known after they are inlined, or after they
 # could not be
 (defn code-size [f] (length (codegen/code f)))
