@@ -114,6 +114,99 @@
             [[1 2 3]] [@{:a 1 :b 2}] ["abc"])
 (check-same '(fn [] (seq [x :in (coro (yield 1) (yield 2))] x)) [])
 
+(assert (= [false "rhs must be valid 32-bit signed integer, got 2147483648.000000"]
+           (protect ((fn [a b] (band a b)) 1 2147483648))) "bitwise operand in error message")
+
+# Loops are specialized for numbers, and must notice when something is not one
+(def sum-until '(fn [n x] (var s 0) (for i 0 n (when (= i 5) (set s x)) (+= s i)) s))
+(check-same sum-until ;(map (fn [x] [10 x]) operands))
+(check-same '(fn [n x] (var last nil) (for i 0 n (set last (if last (+ last x) i))) last)
+            ;(map (fn [x] [4 x]) operands))
+(check-same '(fn [xs] (var s 0) (each x xs (+= s x)) s)
+            [[1 2 3]] [[1 (int/s64 2) 3]] [[1 math/nan 3]] [[1 "a"]] [[]] [@{:a 1}])
+(check-same '(fn [n] (var a 0) (for i 0 n (def c (fn [] (set a (string a)))) (if (= i 3) (c)) (set a (if (string? a) 7 (+ a 1)))) a)
+            [3] [4] [10])
+(check-same ~(fn [n] ,;(seq [i :range [0 30]] ~(var ,(symbol "v" i) ,i))
+               (for i 0 n ,;(seq [i :range [0 30]] ~(+= ,(symbol "v" i) (* i ,(symbol "v" (% (+ i 7) 30))))))
+               [,;(seq [i :range [0 30]] (symbol "v" i))])
+            [0] [1] [5])
+
+# Compare random loops that mix types, control flow, closures and calls
+(defn random-loop
+  [rng]
+  (defn pick [xs] (in xs (math/rng-int rng (length xs))))
+  (def vars '[a b c d])
+  (var depth 0)
+  (defn expr [n]
+    (def leaf (or (= n 0) (< (math/rng-uniform rng) 0.25)))
+    (if leaf
+      (if (< (math/rng-uniform rng) 0.03)
+        (pick [nil "s" :k])
+        (pick [;vars ;vars 'i 'i 0 1 -1 3 0.5 100 200]))
+      (case (pick [:num :num :num :num :bit :cmp :if :call :get :len :yield])
+        :num [(pick '[+ - * / + - * mod % div]) (expr (- n 1)) (expr (- n 1))]
+        :bit [(pick '[band bor bxor blshift brshift brushift]) (pick '[i i 5 c]) (pick [0 1 3 'i])]
+        :cmp [(pick '[< > <= >= = not=]) (expr (- n 1)) (expr (- n 1))]
+        :if ['if (expr (- n 1)) (expr (- n 1)) (expr (- n 1))]
+        :call ['h (expr (- n 1))]
+        :get [(pick '[get get in]) 'xs (pick '[i i 0 1 (% i 2) a])]
+        :len ['length (pick '[xs a])]
+        :yield ['yield (expr (- n 1))])))
+  (defn statement []
+    (case (pick [:set :set :set :set :when :put :loop :closure :break])
+      :set ['set (pick vars) (expr 2)]
+      :when ['if (expr 1) (statement) (statement)]
+      :put ['put 'xs (pick '[i i 0]) (expr 1)]
+      :closure ['g (expr 1)]
+      :break ['if ['= 'i 7] ['break]]
+      :loop (if (>= depth 2)
+              ['set (pick vars) (expr 1)]
+              (do
+                (++ depth)
+                (def body (seq [_ :range [0 2]] (statement)))
+                (-- depth)
+                ~(for i 0 ,(pick [3 9]) ,;body)))))
+  # d is captured by a closure in half of all functions
+  ~(fn [a b h xs]
+     (var a a) (var b b) (var c 0) (var d 1)
+     (defn g [x] ,(pick '[(set d x) x]))
+     (for i 0 9 ,;(seq [_ :range [0 (+ 1 (math/rng-int rng 5))]] (statement)))
+     [a b c d xs]))
+
+(defn trace-outcome
+  "Like outcome, but with yielded values, and answers for some of them"
+  [f a b]
+  (def log @"")
+  (def fib (fiber/new (fn [] (f a b (fn [x] (if (number? x) (+ x 1) x)) @[1 2.5 3 -4 5 6 7 8 9 10])) :yei))
+  (var answer nil)
+  (var steps 0)
+  (while (and (fiber/can-resume? fib) (< (++ steps) 100))
+    (def value (resume fib answer))
+    (set answer (if (= 0 (% steps 5)) :other steps))
+    (buffer/format log "%v %q\n" (fiber/status fib) value))
+  (string log))
+
+(defn fuzz-loops [seed n]
+  (def rng (math/rng seed))
+  (def inputs [[1 2] [0.5 -3] [nil 1] ["s" 2] [math/nan 1] [(int/s64 5) 3] [1e10 -0] [2147483647 [1 2]]])
+  (var failure nil)
+  (for i 0 n
+    (def form (random-loop rng))
+    (def bytecode (eval form))
+    (def compiled (codegen/compile (eval form)))
+    (each [a b] inputs
+      (def expected (trace-outcome bytecode a b))
+      (def got (trace-outcome compiled a b))
+      (unless (= expected got)
+        (set failure (string/format "%q with %q %q\nexpected:\n%sgot:\n%s" form a b expected got))
+        (break)))
+    (if failure (break)))
+  failure)
+(if-let [failure (fuzz-loops (scan-number (os/getenv "JANET_FUZZ_SEED" "1"))
+                             (scan-number (os/getenv "JANET_FUZZ_COUNT" "300")))]
+  (assert false failure)
+  (assert true "random loops"))
+
 # Closures, on and off the stack
 (check-same '(fn [n]
                (var x 0)

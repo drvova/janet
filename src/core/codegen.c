@@ -35,7 +35,14 @@
  * Every instruction is translated on its own, in order. Common cases are
  * emitted inline, while the rest is moved out of line after the main code, and
  * either calls the matching function in janet_vm_ops or leaves to the
- * interpreter. */
+ * interpreter.
+ *
+ * Loops are emitted a second time, specialized for slots that hold numbers.
+ * Specialized code omits type checks, and keeps such slots in xmm registers.
+ * It is entered through guards that check and load those slots, and that fall
+ * back to the general code. Every change to a register is also written to its
+ * slot, so the stack is always up to date and leaving specialized code needs no
+ * further work. */
 
 #ifdef JANET_CODEGEN
 
@@ -84,6 +91,9 @@ typedef enum {
     TO_INSTRUCTION, /* Run the instruction */
     TO_SLOW,        /* Run the instruction with janet_vm_ops */
     TO_INTERPRETER, /* Leave, and let the interpreter run the instruction */
+    TO_LOOP,        /* Run the instruction in specialized code */
+    TO_LOOP_SLOW,   /* Like TO_SLOW, but continue in specialized code */
+    TO_LOOP_GUARD,  /* Enter specialized code if possible */
     TARGET_COUNT
 } Target;
 
@@ -95,6 +105,13 @@ typedef struct {
 
 #define CG_NO_OFFSET UINT32_MAX
 
+/* Slots that can be kept in registers. Higher slots are only for far moves. */
+#define CG_TRACKED_SLOTS 256
+
+typedef struct {
+    uint64_t bits[CG_TRACKED_SLOTS / 64];
+} SlotSet;
+
 typedef struct {
     JanetFuncDef *def;
     uint8_t *code;
@@ -105,6 +122,12 @@ typedef struct {
     size_t fixup_capacity;
     uint32_t *offsets[TARGET_COUNT]; /* CG_NO_OFFSET if not emitted */
     uint8_t *needed;                 /* Bit set of Targets to emit out of line, per pc */
+
+    /* Specialization of loops */
+    int specialize;                  /* Set while emitting specialized code */
+    uint8_t *loop_depth;             /* Per pc, or NULL without any loop to specialize */
+    SlotSet *numbers;                /* Per pc, what guards ensure before the instruction */
+    uint8_t registers[CG_TRACKED_SLOTS]; /* xmm register for each slot, or 0 */
 } Codegen;
 
 static void *cg_grow(void *mem, size_t *capacity, size_t needed, size_t itemsize) {
@@ -209,6 +232,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_CVTTSD2SI (0xF20F2C)
 #define CG_CVTSI2SD (0xF20F2A)
 #define CG_XORPS (0x0F57)
+#define CG_MOVAPS (0x0F28)
 #define CG_MOVQ_XMM_REG (CG_W | 0x660F6E)
 
 static void cg_mov_imm64(Codegen *c, Reg reg, uint64_t value) {
@@ -328,40 +352,96 @@ static void cg_load_pc(Codegen *c, Reg reg, int32_t pc) {
     cg_mov_imm64(c, reg, (uint64_t)(uintptr_t)(c->def->bytecode + pc));
 }
 
-/* Load two slots as doubles into xmm0 and xmm1. Every other type is a NaN when
- * seen as a double, so one unordered comparison checks both operands. An actual
- * NaN number takes the slow path as well, which gives the same result.
- *
- * Leaves the flags of comparing xmm0 with xmm1. */
-static void cg_load_numbers(Codegen *c, int32_t pc, uint32_t lhs, uint32_t rhs) {
-    cg_op_rm(c, CG_MOVSD_LOAD, 0, CG_STACK, CG_SLOT(lhs));
-    cg_op_rm(c, CG_MOVSD_LOAD, 1, CG_STACK, CG_SLOT(rhs));
-    cg_op_rr(c, CG_UCOMISD, 0, 1);
-    cg_jump_to(c, CC_P, TO_SLOW, pc);
+/* xmm0 and xmm1 are free for use within an instruction. */
+#define CG_XMM_FIRST 2
+#define CG_XMM_LAST 14
+#define CG_XMM_TEMP 15
+
+static int cg_in_loop(const Codegen *c, int32_t pc) {
+    return c->loop_depth && c->loop_depth[pc];
 }
 
-/* The same, but with a constant for xmm1 */
-static void cg_load_number_and_constant(Codegen *c, int32_t pc, uint32_t lhs, int32_t rhs) {
-    cg_op_rm(c, CG_MOVSD_LOAD, 0, CG_STACK, CG_SLOT(lhs));
+/* The register that mirrors a slot in the code being emitted, or 0 */
+static int cg_slot_register(const Codegen *c, uint32_t slot) {
+    return c->specialize && slot < CG_TRACKED_SLOTS ? c->registers[slot] : 0;
+}
+
+static int cg_is_number(const Codegen *c, int32_t pc, uint32_t slot) {
+    return c->specialize && slot < CG_TRACKED_SLOTS &&
+           ((c->numbers[pc].bits[slot >> 6] >> (slot & 63)) & 1);
+}
+
+static void cg_jump_slow(Codegen *c, Cond cc, int32_t pc) {
+    cg_jump_to(c, cc, c->specialize ? TO_LOOP_SLOW : TO_SLOW, pc);
+}
+
+/* Get a slot as a double in some register, which is scratch unless the slot has
+ * its own. The value is not checked. */
+static int cg_operand(Codegen *c, int32_t pc, uint32_t slot, int scratch) {
+    int xmm = cg_slot_register(c, slot);
+    if (xmm && cg_is_number(c, pc, slot)) return xmm;
+    if (!xmm) xmm = scratch;
+    cg_op_rm(c, CG_MOVSD_LOAD, xmm, CG_STACK, CG_SLOT(slot));
+    return xmm;
+}
+
+/* Write a number to a slot, and to its register */
+static void cg_store_number(Codegen *c, uint32_t slot, int xmm) {
+    int own = cg_slot_register(c, slot);
+    if (own && own != xmm) cg_op_rr(c, CG_MOVAPS, own, xmm);
+    cg_op_rm(c, CG_MOVSD_STORE, xmm, CG_STACK, CG_SLOT(slot));
+}
+
+typedef struct {
+    int lhs;
+    int rhs;
+} Operands;
+
+/* Get two slots as numbers, preferably in xmm0 and xmm1. Every other type is a
+ * NaN when seen as a double, so one unordered comparison checks both operands.
+ * An actual NaN number takes the slow path as well, which gives the same result.
+ *
+ * With compare, leaves the flags of comparing the numbers. Those may be NaNs in
+ * specialized code. */
+static Operands cg_load_numbers(Codegen *c, int32_t pc, uint32_t lhs, uint32_t rhs, int compare) {
+    Operands ops;
+    int check = !cg_is_number(c, pc, lhs) || !cg_is_number(c, pc, rhs);
+    ops.lhs = cg_operand(c, pc, lhs, 0);
+    ops.rhs = cg_operand(c, pc, rhs, 1);
+    if (check || compare) cg_op_rr(c, CG_UCOMISD, ops.lhs, ops.rhs);
+    if (check) cg_jump_slow(c, CC_P, pc);
+    return ops;
+}
+
+/* The same, but with a constant for the right hand side. swap only affects the
+ * comparison. */
+static Operands cg_load_number_and_constant(Codegen *c, int32_t pc, uint32_t lhs, int32_t rhs,
+        int compare, int swap) {
+    Operands ops;
+    int check = !cg_is_number(c, pc, lhs);
+    ops.lhs = cg_operand(c, pc, lhs, 0);
+    ops.rhs = 1;
     cg_load_number(c, 1, rhs);
-    cg_op_rr(c, CG_UCOMISD, 0, 1);
-    cg_jump_to(c, CC_P, TO_SLOW, pc);
+    if (check || compare) cg_op_rr(c, CG_UCOMISD, swap ? ops.rhs : ops.lhs, swap ? ops.lhs : ops.rhs);
+    if (check) cg_jump_slow(c, CC_P, pc);
+    return ops;
 }
 
 /* Load a slot that must be a number equal to a 32 bit signed integer. Clobbers
  * xmm0 and xmm1. */
 static void cg_load_int(Codegen *c, int32_t pc, Reg reg, uint32_t slot) {
-    cg_op_rm(c, CG_MOVSD_LOAD, 0, CG_STACK, CG_SLOT(slot));
-    cg_op_rr(c, CG_CVTTSD2SI, reg, 0);
+    int xmm = cg_operand(c, pc, slot, 0);
+    cg_op_rr(c, CG_CVTTSD2SI, reg, xmm);
     cg_int_to_xmm(c, 1, reg);
-    cg_op_rr(c, CG_UCOMISD, 0, 1);
-    cg_jump_to(c, CC_P, TO_SLOW, pc);
-    cg_jump_to(c, CC_NE, TO_SLOW, pc);
+    cg_op_rr(c, CG_UCOMISD, xmm, 1);
+    cg_jump_slow(c, CC_P, pc);
+    cg_jump_slow(c, CC_NE, pc);
 }
 
 static void cg_store_int(Codegen *c, uint32_t slot, Reg reg) {
-    cg_int_to_xmm(c, 0, reg);
-    cg_op_rm(c, CG_MOVSD_STORE, 0, CG_STACK, CG_SLOT(slot));
+    int xmm = cg_slot_register(c, slot);
+    cg_int_to_xmm(c, xmm, reg);
+    cg_store_number(c, slot, xmm);
 }
 
 /* Split reg into a pointer and its tag, which goes to tag. */
@@ -381,14 +461,14 @@ static void cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot, int allow_tu
     cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
     size_t not_array = 0;
     if (allow_tuple) not_array = cg_jump_start(c, CC_NE);
-    else cg_jump_to(c, CC_NE, TO_SLOW, pc);
+    else cg_jump_slow(c, CC_NE, pc);
     cg_op_rm(c, CG_MOV_LOAD, RDX, RAX, CG_FIELD(JanetArray, count));
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetArray, data));
     if (allow_tuple) {
         size_t done = cg_jump_start(c, CC_ALWAYS);
         cg_jump_here(c, not_array);
         cg_cmp_imm(c, RCX, CG_TAG(JANET_TUPLE));
-        cg_jump_to(c, CC_NE, TO_SLOW, pc);
+        cg_jump_slow(c, CC_NE, pc);
         cg_op_rm(c, CG_MOV_LOAD, RDX, RAX, CG_TUPLE_LENGTH);
         cg_jump_here(c, done);
     }
@@ -398,12 +478,12 @@ static void cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot, int allow_tu
 static void cg_load_index(Codegen *c, int32_t pc, uint32_t slot) {
     cg_load_int(c, pc, RCX, slot);
     cg_op_rr(c, 0x39, RDX, RCX);
-    cg_jump_to(c, CC_AE, TO_SLOW, pc); /* unsigned, so includes negative indices */
+    cg_jump_slow(c, CC_AE, pc); /* unsigned, so includes negative indices */
 }
 
 static void cg_check_constant_index(Codegen *c, int32_t pc, uint32_t index) {
     cg_cmp_imm(c, RDX, (int32_t) index);
-    cg_jump_to(c, CC_BE, TO_SLOW, pc);
+    cg_jump_slow(c, CC_BE, pc);
 }
 
 /* Load the address of the captured variables that contain an upvalue to rax */
@@ -422,6 +502,17 @@ static void cg_load_environment(Codegen *c, int32_t pc, uint32_t env, uint32_t i
     cg_jump_here(c, off_stack);
 }
 
+/* Jump to an instruction. Specialized code goes on until the loop ends, while
+ * general code tries to become specialized each time that it goes backwards. */
+static void cg_jump_to_instruction(Codegen *c, Cond cc, int32_t pc, int32_t target) {
+    Target kind = TO_INSTRUCTION;
+    if (cg_in_loop(c, target)) {
+        if (c->specialize) kind = TO_LOOP;
+        else if (target <= pc) kind = TO_LOOP_GUARD;
+    }
+    cg_jump_to(c, cc, kind, target);
+}
+
 /* Jump to bytecode at target if cc holds, on behalf of the jump at pc. */
 static void cg_branch(Codegen *c, Cond cc, int32_t pc, int32_t target) {
 #ifndef JANET_NO_INTERPRETER_INTERRUPT
@@ -430,12 +521,12 @@ static void cg_branch(Codegen *c, Cond cc, int32_t pc, int32_t target) {
         if (cc != CC_ALWAYS) not_taken = cg_jump_start(c, cc ^ 1);
         cg_cmp_mem_imm(c, CG_VM, CG_FIELD(JanetVM, auto_suspend), 0);
         cg_jump_to(c, CC_NE, TO_INTERPRETER, pc);
-        cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, target);
+        cg_jump_to_instruction(c, CC_ALWAYS, pc, target);
         if (cc != CC_ALWAYS) cg_jump_here(c, not_taken);
         return;
     }
 #endif
-    cg_jump_to(c, cc, TO_INSTRUCTION, target);
+    cg_jump_to_instruction(c, cc, pc, target);
 }
 
 /* Go to a stub that changes the current frame, with pc in rsi. This never comes
@@ -491,9 +582,9 @@ static void cg_finish_comparison(Codegen *c, int32_t pc, Cond cc) {
 /* Equality with a constant is false for everything unordered */
 static void cg_compare_equals_constant(Codegen *c, int32_t pc, int negate) {
     uint32_t instr = c->def->bytecode[pc];
-    cg_op_rm(c, CG_MOVSD_LOAD, 0, CG_STACK, CG_SLOT(CG_IB(instr)));
+    int xmm = cg_operand(c, pc, CG_IB(instr), 0);
     cg_load_number(c, 1, CG_ICS(instr));
-    cg_op_rr(c, CG_UCOMISD, 0, 1);
+    cg_op_rr(c, CG_UCOMISD, xmm, 1);
     static const uint8_t ordered_and_equal[] = {
         0x0F, 0x9B, 0xC1, /* setnp cl */
         0x0F, 0x94, 0xC0, /* sete al */
@@ -532,7 +623,7 @@ static void cg_push_slots(Codegen *c, int32_t pc, int n, const uint32_t *slots) 
     cg_op_rm(c, CG_MOVSXD_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
     cg_op_rm(c, CG_LEA, RDX, RCX, n);
     cg_op_rm(c, CG_CMP_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, capacity));
-    cg_jump_to(c, CC_A, TO_SLOW, pc);
+    cg_jump_slow(c, CC_A, pc);
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RSI, CG_FIBER, CG_FIELD(JanetFiber, data));
     cg_op_rx(c, CG_W | CG_LEA, RSI, RSI, RCX, 3);
     for (int i = 0; i < n; i++) {
@@ -548,10 +639,73 @@ static void cg_push_slots(Codegen *c, int32_t pc, int n, const uint32_t *slots) 
 
 static void cg_arithmetic(Codegen *c, int32_t pc, int op, int is_immediate) {
     uint32_t instr = c->def->bytecode[pc];
-    if (is_immediate) cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr));
-    else cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr));
-    cg_op_rr(c, op, 0, 1);
-    cg_op_rm(c, CG_MOVSD_STORE, 0, CG_STACK, CG_SLOT(CG_IA(instr)));
+    Operands ops = is_immediate
+                   ? cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr), 0, 0)
+                   : cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr), 0);
+    int dest = cg_slot_register(c, CG_IA(instr));
+    if (dest == ops.rhs && dest != ops.lhs) dest = 0; /* rhs is still needed */
+    if (dest != ops.lhs) cg_op_rr(c, CG_MOVAPS, dest, ops.lhs);
+    cg_op_rr(c, op, dest, ops.rhs);
+    cg_store_number(c, CG_IA(instr), dest);
+}
+
+/* Floored division, and the matching modulo. A NaN result takes the slow path,
+ * which includes a modulo by zero. */
+static void cg_floor_divide(Codegen *c, int32_t pc, int is_modulo) {
+    static const uint8_t floor_temp[] = {
+        0x66, 0x45, 0x0F, 0x3A, 0x0B, 0xFF, 0x09 /* roundsd xmm15, xmm15, 9 */
+    };
+    uint32_t instr = c->def->bytecode[pc];
+    if (!__builtin_cpu_supports("sse4.1")) {
+        cg_jump_slow(c, CC_ALWAYS, pc);
+        return;
+    }
+    Operands ops = cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr), 0);
+    cg_op_rr(c, CG_MOVAPS, CG_XMM_TEMP, ops.lhs);
+    cg_op_rr(c, CG_DIVSD, CG_XMM_TEMP, ops.rhs);
+    cg_emit_bytes(c, floor_temp, sizeof(floor_temp));
+    if (!is_modulo) {
+        cg_store_number(c, CG_IA(instr), CG_XMM_TEMP);
+        return;
+    }
+    cg_op_rr(c, CG_MULSD, CG_XMM_TEMP, ops.rhs);
+    if (ops.lhs != 0) cg_op_rr(c, CG_MOVAPS, 0, ops.lhs);
+    cg_op_rr(c, CG_SUBSD, 0, CG_XMM_TEMP);
+    cg_op_rr(c, CG_UCOMISD, 0, 0);
+    cg_jump_slow(c, CC_P, pc);
+    cg_store_number(c, CG_IA(instr), 0);
+}
+
+/* Only for positive integers, which rules out traps and a result of -0. */
+static void cg_remainder(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    cg_load_int(c, pc, RAX, CG_IB(instr));
+    cg_load_int(c, pc, RCX, CG_IC(instr));
+    cg_op_rr(c, CG_TEST, RAX, RAX);
+    cg_jump_slow(c, CC_LE, pc);
+    cg_op_rr(c, CG_TEST, RCX, RCX);
+    cg_jump_slow(c, CC_LE, pc);
+    cg_mov_imm64(c, RDX, 0);
+    cg_op_rr(c, 0xF7, 6, RCX); /* div ecx */
+    cg_store_int(c, CG_IA(instr), RDX);
+}
+
+/* Specialized code only has to move numbers through registers. The source of a
+ * move to a tracked number is a number as well. */
+static void cg_move(Codegen *c, int32_t pc, uint32_t dest, uint32_t source) {
+    if (cg_is_number(c, pc, source)) {
+        cg_store_number(c, dest, cg_operand(c, pc, source, 0));
+    } else {
+        cg_load_slot(c, RAX, source);
+        cg_store_slot(c, dest, RAX);
+    }
+}
+
+/* Store a constant that might be a number */
+static void cg_store_constant_number(Codegen *c, uint32_t slot, Janet value) {
+    cg_store_constant(c, slot, value);
+    int xmm = cg_slot_register(c, slot);
+    if (xmm) cg_op_rr(c, CG_MOVQ_XMM_REG, xmm, RAX);
 }
 
 static void cg_bitwise(Codegen *c, int32_t pc, int op) {
@@ -578,8 +732,19 @@ static void cg_shift(Codegen *c, int32_t pc, int kind, int is_immediate) {
  * would count as false. */
 static void cg_compare(Codegen *c, int32_t pc, Cond cc, int swap) {
     uint32_t instr = c->def->bytecode[pc];
-    if (swap) cg_load_numbers(c, pc, CG_IC(instr), CG_IB(instr));
-    else cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr));
+    if (swap) cg_load_numbers(c, pc, CG_IC(instr), CG_IB(instr), 1);
+    else cg_load_numbers(c, pc, CG_IB(instr), CG_IC(instr), 1);
+    cg_finish_comparison(c, pc, cc);
+}
+
+/* Unlike with other comparisons, unordered numbers would count as equal, and so
+ * always take the slow path. */
+static void cg_compare_equality(Codegen *c, int32_t pc, Cond cc) {
+    uint32_t instr = c->def->bytecode[pc];
+    int lhs = cg_operand(c, pc, CG_IB(instr), 0);
+    int rhs = cg_operand(c, pc, CG_IC(instr), 1);
+    cg_op_rr(c, CG_UCOMISD, lhs, rhs);
+    cg_jump_slow(c, CC_P, pc);
     cg_finish_comparison(c, pc, cc);
 }
 
@@ -589,7 +754,8 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
     switch (CG_OPCODE(instr)) {
         default:
             /* No fast path */
-            cg_jump_to(c, CC_ALWAYS, janet_vm_ops[CG_OPCODE(instr)] ? TO_SLOW : TO_INTERPRETER, pc);
+            if (janet_vm_ops[CG_OPCODE(instr)]) cg_jump_slow(c, CC_ALWAYS, pc);
+            else cg_jump_to(c, CC_ALWAYS, TO_INTERPRETER, pc);
             break;
         case JOP_NOOP:
             break;
@@ -633,6 +799,15 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case JOP_DIVIDE:
             cg_arithmetic(c, pc, CG_DIVSD, 0);
             break;
+        case JOP_DIVIDE_FLOOR:
+            cg_floor_divide(c, pc, 0);
+            break;
+        case JOP_MODULO:
+            cg_floor_divide(c, pc, 1);
+            break;
+        case JOP_REMAINDER:
+            cg_remainder(c, pc);
+            break;
         case JOP_BAND:
             cg_bitwise(c, pc, 0x21);
             break;
@@ -655,12 +830,10 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_shift(c, pc, CG_SHIFT_SAR, 1);
             break;
         case JOP_MOVE_FAR:
-            cg_load_slot(c, RAX, CG_IA(instr));
-            cg_store_slot(c, CG_IE(instr), RAX);
+            cg_move(c, pc, CG_IE(instr), CG_IA(instr));
             break;
         case JOP_MOVE_NEAR:
-            cg_load_slot(c, RAX, CG_IE(instr));
-            cg_store_slot(c, CG_IA(instr), RAX);
+            cg_move(c, pc, CG_IA(instr), CG_IE(instr));
             break;
         case JOP_JUMP:
             cg_branch(c, CC_ALWAYS, pc, pc + CG_IDS(instr));
@@ -690,18 +863,17 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_compare(c, pc, CC_AE, 1);
             break;
         case JOP_EQUALS:
-            cg_compare(c, pc, CC_E, 0);
+            cg_compare_equality(c, pc, CC_E);
             break;
         case JOP_NOT_EQUALS:
-            cg_compare(c, pc, CC_NE, 0);
+            cg_compare_equality(c, pc, CC_NE);
             break;
         case JOP_GREATER_THAN_IMMEDIATE:
-            cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr));
+            cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr), 1, 0);
             cg_finish_comparison(c, pc, CC_A);
             break;
         case JOP_LESS_THAN_IMMEDIATE:
-            cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr));
-            cg_op_rr(c, CG_UCOMISD, 1, 0);
+            cg_load_number_and_constant(c, pc, CG_IB(instr), CG_ICS(instr), 1, 1);
             cg_finish_comparison(c, pc, CC_A);
             break;
         case JOP_EQUALS_IMMEDIATE:
@@ -720,12 +892,12 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_store_constant(c, CG_ID(instr), janet_wrap_false());
             break;
         case JOP_LOAD_INTEGER:
-            cg_store_constant(c, CG_IA(instr), janet_wrap_integer(CG_IES(instr)));
+            cg_store_constant_number(c, CG_IA(instr), janet_wrap_integer(CG_IES(instr)));
             break;
         case JOP_LOAD_CONSTANT:
             /* The funcdef keeps the constant alive, and values never move */
             if ((int32_t) CG_IE(instr) < def->constants_length)
-                cg_store_constant(c, CG_IA(instr), def->constants[CG_IE(instr)]);
+                cg_store_constant_number(c, CG_IA(instr), def->constants[CG_IE(instr)]);
             else
                 cg_jump_to(c, CC_ALWAYS, TO_INTERPRETER, pc);
             break;
@@ -1046,33 +1218,378 @@ static int cg_has_breakpoint(const JanetFuncDef *def) {
     return 0;
 }
 
-static void cg_compile_body(Codegen *c) {
-    int32_t length = c->def->bytecode_length;
-    uint32_t **offsets = c->offsets;
+/*
+ * Analysis of loops
+ */
 
-    /* Main code. Jumps that are part of a comparison are skipped. */
+static void cg_set_add(SlotSet *set, int32_t slot) {
+    if (slot >= 0 && slot < CG_TRACKED_SLOTS) set->bits[slot >> 6] |= (uint64_t) 1 << (slot & 63);
+}
+
+static void cg_set_remove(SlotSet *set, int32_t slot) {
+    if (slot >= 0 && slot < CG_TRACKED_SLOTS) set->bits[slot >> 6] &= ~((uint64_t) 1 << (slot & 63));
+}
+
+static int cg_set_has(const SlotSet *set, int32_t slot) {
+    return slot >= 0 && slot < CG_TRACKED_SLOTS && ((set->bits[slot >> 6] >> (slot & 63)) & 1);
+}
+
+/* These return if the first set has changed */
+static int cg_set_union(SlotSet *set, const SlotSet *other) {
+    uint64_t change = 0;
+    for (int i = 0; i < CG_TRACKED_SLOTS / 64; i++) {
+        change |= other->bits[i] & ~set->bits[i];
+        set->bits[i] |= other->bits[i];
+    }
+    return change != 0;
+}
+
+static int cg_set_intersect(SlotSet *set, const SlotSet *other) {
+    uint64_t change = 0;
+    for (int i = 0; i < CG_TRACKED_SLOTS / 64; i++) {
+        change |= set->bits[i] & ~other->bits[i];
+        set->bits[i] &= other->bits[i];
+    }
+    return change != 0;
+}
+
+/* What an instruction does to its slots, as far as numbers are concerned. Slots
+ * are -1 if there are none. */
+typedef struct {
+    int32_t operands[2]; /* Need to be numbers for the fast path, which checks that */
+    int32_t written;
+    int32_t moved;       /* Slot that written is a copy of */
+    int is_number;       /* written is a number, at least after the fast path */
+} Effects;
+
+static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
+    Effects e = { { -1, -1 }, (int32_t) CG_IA(instr), -1, 0 };
+    switch (CG_OPCODE(instr)) {
+        default:
+            break;
+        case JOP_ADD:
+        case JOP_SUBTRACT:
+        case JOP_MULTIPLY:
+        case JOP_DIVIDE:
+        case JOP_DIVIDE_FLOOR:
+        case JOP_MODULO:
+        case JOP_REMAINDER:
+        case JOP_BAND:
+        case JOP_BOR:
+        case JOP_BXOR:
+        case JOP_SHIFT_LEFT:
+        case JOP_SHIFT_RIGHT:
+            e.is_number = 1;
+        /* fallthrough */
+        case JOP_GREATER_THAN:
+        case JOP_GREATER_THAN_EQUAL:
+        case JOP_LESS_THAN:
+        case JOP_LESS_THAN_EQUAL:
+            e.operands[0] = CG_IB(instr);
+            e.operands[1] = CG_IC(instr);
+            break;
+        case JOP_ADD_IMMEDIATE:
+        case JOP_SUBTRACT_IMMEDIATE:
+        case JOP_MULTIPLY_IMMEDIATE:
+        case JOP_DIVIDE_IMMEDIATE:
+        case JOP_SHIFT_LEFT_IMMEDIATE:
+        case JOP_SHIFT_RIGHT_IMMEDIATE:
+            e.is_number = 1;
+        /* fallthrough */
+        case JOP_GREATER_THAN_IMMEDIATE:
+        case JOP_LESS_THAN_IMMEDIATE:
+            e.operands[0] = CG_IB(instr);
+            break;
+        case JOP_BNOT:
+        case JOP_SHIFT_RIGHT_UNSIGNED:
+        case JOP_SHIFT_RIGHT_UNSIGNED_IMMEDIATE:
+        case JOP_COMPARE:
+        case JOP_LENGTH:
+            /* Always out of line, so a guard checks the result */
+            e.is_number = 1;
+            break;
+        case JOP_LOAD_INTEGER:
+            e.is_number = 1;
+            break;
+        case JOP_LOAD_CONSTANT:
+            e.is_number = (int32_t) CG_IE(instr) < def->constants_length &&
+                          janet_checktype(def->constants[CG_IE(instr)], JANET_NUMBER);
+            break;
+        case JOP_MOVE_NEAR:
+            e.moved = (int32_t) CG_IE(instr);
+            break;
+        case JOP_MOVE_FAR:
+            e.moved = (int32_t) CG_IA(instr);
+            e.written = (int32_t) CG_IE(instr);
+            break;
+        case JOP_LOAD_NIL:
+        case JOP_LOAD_TRUE:
+        case JOP_LOAD_FALSE:
+        case JOP_LOAD_SELF:
+        case JOP_MAKE_ARRAY:
+        case JOP_MAKE_BUFFER:
+        case JOP_MAKE_STRING:
+        case JOP_MAKE_STRUCT:
+        case JOP_MAKE_TABLE:
+        case JOP_MAKE_TUPLE:
+        case JOP_MAKE_BRACKET_TUPLE:
+            e.written = (int32_t) CG_ID(instr);
+            break;
+        case JOP_NOOP:
+        case JOP_ERROR:
+        case JOP_TYPECHECK:
+        case JOP_RETURN:
+        case JOP_RETURN_NIL:
+        case JOP_TAILCALL:
+        case JOP_JUMP:
+        case JOP_JUMP_IF:
+        case JOP_JUMP_IF_NOT:
+        case JOP_JUMP_IF_NIL:
+        case JOP_JUMP_IF_NOT_NIL:
+        case JOP_SET_UPVALUE:
+        case JOP_PUSH:
+        case JOP_PUSH_2:
+        case JOP_PUSH_3:
+        case JOP_PUSH_ARRAY:
+        case JOP_PUT:
+        case JOP_PUT_INDEX:
+            e.written = -1;
+            break;
+    }
+    return e;
+}
+
+/* Get the instructions that can follow an instruction */
+static int cg_successors(const JanetFuncDef *def, int32_t pc, int32_t *successors) {
+    uint32_t instr = def->bytecode[pc];
+    int count = 0;
+    switch (CG_OPCODE(instr)) {
+        case JOP_ERROR:
+        case JOP_RETURN:
+        case JOP_RETURN_NIL:
+        case JOP_TAILCALL:
+            return 0;
+        case JOP_JUMP:
+            successors[count++] = pc + CG_IDS(instr);
+            return count;
+        case JOP_JUMP_IF:
+        case JOP_JUMP_IF_NOT:
+        case JOP_JUMP_IF_NIL:
+        case JOP_JUMP_IF_NOT_NIL:
+            successors[count++] = pc + CG_IES(instr);
+            break;
+        default:
+            break;
+    }
+    if (pc + 1 < def->bytecode_length) successors[count++] = pc + 1;
+    return count;
+}
+
+/* Set loop_depth to the number of backward jumps around each instruction.
+ * Returns 0 without any loop. */
+static int cg_find_loops(const JanetFuncDef *def, uint8_t *loop_depth) {
+    int32_t length = def->bytecode_length;
+    int found = 0;
+    int32_t *starts = janet_calloc((size_t) length, sizeof(int32_t));
+    if (NULL == starts) {
+        JANET_OUT_OF_MEMORY;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        int32_t depth = 0;
+        for (int32_t pc = 0; pc < length; pc++) {
+            int32_t next[2];
+            int count = cg_successors(def, pc, next);
+            depth += starts[pc];
+            if (pass) loop_depth[pc] = depth > 255 ? 255 : (uint8_t) depth;
+            for (int i = 0; i < count; i++) {
+                if (next[i] > pc) continue;
+                if (pass) depth--;
+                else starts[next[i]]++;
+                found = 1;
+            }
+        }
+    }
+    janet_free(starts);
+    return found;
+}
+
+/* Find which slots to treat as numbers at each instruction of a loop.
+ *
+ * First go backwards to find slots that are going to be used as numbers. Assume
+ * that all of them are numbers, and then go forwards to remove those that some
+ * path in specialized code would set to something else. As guards check the
+ * assumption for everything that comes from outside, it cannot be wrong. The same
+ * goes for slots that closures change, as they only run outside of this code. */
+static void cg_infer_numbers(Codegen *c) {
+    const JanetFuncDef *def = c->def;
+    SlotSet *numbers = c->numbers;
+    int32_t next[2];
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int32_t pc = def->bytecode_length - 1; pc >= 0; pc--) {
+            if (!cg_in_loop(c, pc)) continue;
+            Effects e = cg_effects(def, def->bytecode[pc]);
+            SlotSet wanted = { {0} };
+            int count = cg_successors(def, pc, next);
+            for (int i = 0; i < count; i++)
+                if (cg_in_loop(c, next[i])) cg_set_union(&wanted, numbers + next[i]);
+            int is_move = e.moved >= 0 && cg_set_has(&wanted, e.written);
+            cg_set_remove(&wanted, e.written);
+            if (is_move) cg_set_add(&wanted, e.moved);
+            cg_set_add(&wanted, e.operands[0]);
+            cg_set_add(&wanted, e.operands[1]);
+            changed |= cg_set_union(numbers + pc, &wanted);
+        }
+    }
+    changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
+            if (!cg_in_loop(c, pc)) continue;
+            Effects e = cg_effects(def, def->bytecode[pc]);
+            SlotSet after = numbers[pc];
+            int is_number = e.is_number || (e.moved >= 0 && cg_set_has(&after, e.moved));
+            cg_set_add(&after, e.operands[0]);
+            cg_set_add(&after, e.operands[1]);
+            if (is_number) cg_set_add(&after, e.written);
+            else cg_set_remove(&after, e.written);
+            int count = cg_successors(def, pc, next);
+            for (int i = 0; i < count; i++)
+                if (cg_in_loop(c, next[i])) changed |= cg_set_intersect(numbers + next[i], &after);
+        }
+    }
+}
+
+/* Give registers to the most used numbers, with more weight on inner loops.
+ * Returns 0 if there are no numbers. */
+static int cg_allocate_registers(Codegen *c) {
+    const JanetFuncDef *def = c->def;
+    uint64_t weights[CG_TRACKED_SLOTS] = {0};
+    SlotSet numbers = { {0} };
+    for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
+        if (!cg_in_loop(c, pc)) continue;
+        Effects e = cg_effects(def, def->bytecode[pc]);
+        int32_t slots[4] = { e.operands[0], e.operands[1], e.written, e.moved };
+        int depth = c->loop_depth[pc] < 6 ? c->loop_depth[pc] : 6;
+        cg_set_union(&numbers, c->numbers + pc);
+        for (int i = 0; i < 4; i++)
+            if (slots[i] >= 0 && slots[i] < CG_TRACKED_SLOTS) weights[slots[i]] += (uint64_t) 1 << (3 * depth);
+    }
+    int xmm = CG_XMM_FIRST;
+    while (xmm <= CG_XMM_LAST) {
+        int32_t best = -1;
+        for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++)
+            if (cg_set_has(&numbers, slot) && !c->registers[slot] && (best < 0 || weights[slot] > weights[best]))
+                best = slot;
+        if (best < 0) break;
+        c->registers[best] = (uint8_t) xmm++;
+    }
+    return xmm > CG_XMM_FIRST;
+}
+
+static void cg_free_loops(Codegen *c) {
+    janet_free(c->loop_depth);
+    janet_free(c->numbers);
+    c->loop_depth = NULL;
+    c->numbers = NULL;
+}
+
+static void cg_analyze_loops(Codegen *c) {
+    size_t length = (size_t) c->def->bytecode_length;
+    c->loop_depth = janet_calloc(length, 1);
+    if (NULL == c->loop_depth) {
+        JANET_OUT_OF_MEMORY;
+    }
+    if (cg_find_loops(c->def, c->loop_depth)) {
+        c->numbers = janet_calloc(length, sizeof(SlotSet));
+        if (NULL == c->numbers) {
+            JANET_OUT_OF_MEMORY;
+        }
+        cg_infer_numbers(c);
+        if (cg_allocate_registers(c)) return;
+    }
+    cg_free_loops(c);
+}
+
+/* Continue after the instruction at pc, unless the next one is emitted there */
+static void cg_fall_through(Codegen *c, int32_t pc) {
+    int32_t next[2];
+    int count = cg_successors(c->def, pc, next);
+    if (count && next[count - 1] == pc + 1) cg_jump_to_instruction(c, CC_ALWAYS, pc, pc + 1);
+}
+
+/* Emit all instructions, or those within loops to specialize them */
+static void cg_compile_instructions(Codegen *c, int specialize) {
+    int32_t length = c->def->bytecode_length;
+    uint32_t *offsets = c->offsets[specialize ? TO_LOOP : TO_INSTRUCTION];
+    c->specialize = specialize;
+
+    /* In order. Jumps that are part of a comparison are skipped. */
     for (int32_t pc = 0; pc < length; pc++) {
-        if (cg_is_fused_jump(c, pc)) continue;
-        offsets[TO_INSTRUCTION][pc] = (uint32_t) c->count;
+        if (cg_is_fused_jump(c, pc) || (specialize && !cg_in_loop(c, pc))) continue;
+        offsets[pc] = (uint32_t) c->count;
         cg_compile_instruction(c, pc);
+        int32_t last = cg_is_fused_jump(c, pc + 1) ? pc + 1 : pc;
+        if (specialize && last + 1 < length && !cg_in_loop(c, last + 1)) cg_fall_through(c, last);
     }
 
     /* Those jumps can still be reached by other means */
     for (int32_t pc = 0; pc < length; pc++) {
-        if (offsets[TO_INSTRUCTION][pc] != CG_NO_OFFSET) continue;
-        offsets[TO_INSTRUCTION][pc] = (uint32_t) c->count;
+        if (offsets[pc] != CG_NO_OFFSET || (specialize && !cg_in_loop(c, pc))) continue;
+        offsets[pc] = (uint32_t) c->count;
         cg_compile_instruction(c, pc);
+        cg_fall_through(c, pc);
+    }
+    c->specialize = 0;
+}
+
+/* Call the out of line version of an instruction */
+static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
+    c->offsets[target][pc] = (uint32_t) c->count;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
+    cg_load_pc(c, RSI, pc);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(c->def->bytecode[pc])));
+    cg_reload_stack(c);
+    if (target == TO_LOOP_SLOW && cg_in_loop(c, pc + 1))
+        cg_jump_to(c, CC_ALWAYS, TO_LOOP_GUARD, pc + 1);
+    else
         cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, pc + 1);
+}
+
+/* Check and load everything that specialized code takes for granted */
+static void cg_compile_guard(Codegen *c, int32_t pc) {
+    c->offsets[TO_LOOP_GUARD][pc] = (uint32_t) c->count;
+    for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++) {
+        if (!cg_set_has(c->numbers + pc, slot)) continue;
+        int xmm = c->registers[slot];
+        cg_op_rm(c, CG_MOVSD_LOAD, xmm, CG_STACK, CG_SLOT(slot));
+        cg_op_rr(c, CG_UCOMISD, xmm, xmm);
+        cg_jump_to(c, CC_P, TO_INSTRUCTION, pc);
+    }
+    cg_jump_to(c, CC_ALWAYS, TO_LOOP, pc);
+}
+
+static void cg_compile_body(Codegen *c) {
+    int32_t length = c->def->bytecode_length;
+    uint32_t **offsets = c->offsets;
+
+    cg_analyze_loops(c);
+    cg_compile_instructions(c, 0);
+    if (c->loop_depth) cg_compile_instructions(c, 1);
+
+    /* Out of line code, in an order such that nothing needs earlier parts */
+    for (int32_t pc = 0; pc < length; pc++) {
+        if (c->needed[pc] & (1 << TO_SLOW)) cg_compile_slow(c, pc, TO_SLOW);
+        if (c->needed[pc] & (1 << TO_LOOP_SLOW)) cg_compile_slow(c, pc, TO_LOOP_SLOW);
     }
 
     for (int32_t pc = 0; pc < length; pc++) {
-        if (!(c->needed[pc] & (1 << TO_SLOW))) continue;
-        offsets[TO_SLOW][pc] = (uint32_t) c->count;
-        cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
-        cg_load_pc(c, RSI, pc);
-        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(c->def->bytecode[pc])));
-        cg_reload_stack(c);
-        cg_jump_to(c, CC_ALWAYS, TO_INSTRUCTION, pc + 1);
+        /* Also continue in specialized code after calls and the interpreter */
+        int from_outside = pc > 0 && cg_in_loop(c, pc) &&
+                           (CG_OPCODE(c->def->bytecode[pc - 1]) == JOP_CALL ||
+                            (c->needed[pc - 1] & (1 << TO_INTERPRETER)));
+        if (from_outside || (c->needed[pc] & (1 << TO_LOOP_GUARD))) cg_compile_guard(c, pc);
     }
 
     for (int32_t pc = 0; pc < length; pc++) {
@@ -1087,11 +1604,18 @@ static void cg_compile_body(Codegen *c) {
         Fixup *fixup = c->fixups + i;
         cg_jump_patch(c, fixup->position, offsets[fixup->target][fixup->pc]);
     }
+
+    /* The offsets of instructions are now for use by callers */
+    for (int32_t pc = 0; pc < length; pc++)
+        if (offsets[TO_LOOP_GUARD][pc] != CG_NO_OFFSET)
+            offsets[TO_INSTRUCTION][pc] = offsets[TO_LOOP_GUARD][pc];
+
+    cg_free_loops(c);
 }
 
-/* Every instruction needs well under 256 bytes, so this keeps all offsets and
- * displacements within 31 bits. */
-#define CODEGEN_MAX_INSTRUCTIONS 0x400000
+/* Guards need up to 5 KB, while everything else about an instruction is well
+ * under 1 KB. This keeps all offsets and displacements within 31 bits. */
+#define CODEGEN_MAX_INSTRUCTIONS 0x40000
 
 static int cg_compile_def(JanetFuncDef *def) {
     size_t length = (size_t) def->bytecode_length;
@@ -1116,8 +1640,8 @@ static int cg_compile_def(JanetFuncDef *def) {
     }
     memset(mc->offsets, 0xFF, length * sizeof(uint32_t));
     c.offsets[TO_INSTRUCTION] = mc->offsets;
-    c.offsets[TO_SLOW] = out_of_line;
-    c.offsets[TO_INTERPRETER] = out_of_line + length;
+    memset(out_of_line, 0xFF, (TARGET_COUNT - 1) * length * sizeof(uint32_t));
+    for (int i = 1; i < TARGET_COUNT; i++) c.offsets[i] = out_of_line + (size_t)(i - 1) * length;
 
     cg_compile_body(&c);
 
