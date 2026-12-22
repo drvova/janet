@@ -299,15 +299,15 @@ JANET_DEFINE_MATHOP(round, "Returns the integer nearest to x.")
 JANET_DEFINE_NAMED_MATHOP("abs", fabs, "Return the absolute value of x.")
 
 #ifdef JANET_CODEGEN
-JanetMathOperation janet_math_operation(JanetCFunction fun) {
-    if (fun == janet_fabs) return JANET_MATH_ABS;
-    if (fun == janet_sqrt) return JANET_MATH_SQRT;
-    if (fun == janet_floor) return JANET_MATH_FLOOR;
-    if (fun == janet_ceil) return JANET_MATH_CEIL;
-    if (fun == janet_trunc) return JANET_MATH_TRUNC;
-    if (fun == janet_round) return JANET_MATH_ROUND;
-    return JANET_MATH_NONE;
-}
+const JanetCFunction janet_math_functions[JANET_MATH_COUNT] = {
+    NULL,
+    janet_fabs,
+    janet_sqrt,
+    janet_floor,
+    janet_ceil,
+    janet_trunc,
+    janet_round
+};
 #endif
 
 #define JANET_DEFINE_MATH2OP(name, fop, signature, doc)\

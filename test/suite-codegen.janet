@@ -666,6 +666,78 @@
     (defn wrap [call f] (fn [xs] (def r (call f xs)) r))
     (assert (deep= (run (wrap (eval caller) (make)) xs) (run (wrap call g) xs)) (string/format "inlined %n with %n" bytecode xs))))
 
+# C functions as arguments
+(def native-argument-callers
+  '[(fn caller [f n & rest] (def out @[]) (for i 0 n (array/push out (f i ;rest))) out)
+    (fn caller [f n] (def out @[]) (for i 0 n (array/push out (f i))) out)
+    (fn caller [f n] (def g (fn [f y] (f y))) (def out @[]) (for i 0 n (array/push out (g f i))) out)
+    (fn caller [f n] (def g (fn [f y] (def z (f y)) [z y])) (def out @[]) (for i 0 n (array/push out (g f i))) out)
+    (fn caller [f n] (def g (fn [f y] (f (f y)))) (def h (fn [f y] (def t (- y 0.5)) (g f t))) (def out @[]) (for i 0 n (array/push out (h f i))) out)
+    (fn caller [f n] (def g (fn [y] (f y y))) (def out @[]) (for i 0 n (array/push out (g i) (f i i))) out)
+    (fn caller [f n] (def g (fn [] (f))) (def out @[]) (for i 0 n (array/push out (g) (f))) out)
+    (fn caller [f n] (map f (range n)))
+    (fn caller [f n] (def g (fn [f y] (f y))) (var s 1.5) (for i 0 n (set s (f s)) (set s (g f (+ s 0.75)))) s)])
+(def native-arguments
+  [math/abs math/sqrt math/floor math/ceil math/trunc math/round math/hypot string type array tuple length error
+   (fn [x] (+ x 1)) (fn [x] (string x)) {1 2 3 4} inc describe])
+(each caller native-argument-callers
+  (each f native-arguments
+    (check-warm caller [[f 5] [math/floor 5] [type 3] [inc 4]] [f 1300]))
+  # All of them, one after another
+  (check-warm caller (seq [f :in native-arguments] [f 3])
+              ;(seq [f :in [math/floor math/round tuple inc math/abs type]] [f 1300])))
+# Those that do more than to compute a value
+(def native-effect-callers
+  '[(fn caller [f xs ys] (var s nil) (for i 0 (length xs) (set s (f (in xs i) (in ys i)))) [s])
+    (fn caller [f xs ys] (def g (fn [f x y] (f x y))) (var s nil) (for i 0 (length xs) (set s (g f (in xs i) (in ys i)))) [s])
+    (fn caller [f xs ys] (def g (fn [f x y] (def z (f x y)) [z x])) (def h (fn [f x y] (def t [x]) (g f x y)))
+       (var s nil) (for i 0 (length xs) (set s (h f (in xs i) (in ys i)))) [s])])
+(defn run-native-effects [caller-form run]
+  (def results
+    (map (fn [is-compiled]
+           (def caller (eval caller-form))
+           (when is-compiled
+             (codegen/compile caller)
+             (repeat 3 (caller string (range 2000) (range 2000))))
+           (run caller))
+         [false true]))
+  (assert (deep= ;results) (string/format "%n: %n" caller-form results)))
+(each form native-effect-callers
+  (run-native-effects form
+    (fn [caller]
+      (def channel (ev/chan 10))
+      (for i 0 6 (ev/give channel i))
+      (def done (ev/chan 1))
+      (def fib (ev/go (fiber/new (fn [] (def r (caller ev/select [channel channel channel] [channel channel channel])) r) :tp) nil done))
+      (ev/take done)
+      [(fiber/status fib) (mask-addresses (string/format "%n" (fiber/last-value fib))) (ev/count channel)]))
+  (run-native-effects form
+    (fn [caller]
+      (seq [limit :range [10 80]]
+        (def fib (fiber/new (fn [] (def r (caller fiber/setmaxstack [(fiber/current) (fiber/current) (fiber/current)] [1000 limit 1000])) r) :e))
+        (def value (resume fib))
+        (mask-addresses (string/format "%n %n" value (describe-frames (debug/stack fib)))))))
+  # Breakpoints in the caller
+  (for pc 0 (length ((disasm (eval form)) :bytecode))
+    (run-native-effects form
+      (fn [caller]
+        (def fib (fiber/new (fn [] (def r (caller debug/fbreak [caller caller] [pc pc])) r) :ed))
+        (def log @[])
+        (repeat 6
+          (resume fib)
+          (array/push log (fiber/status fib) (describe-stack fib))
+          (if (= :dead (fiber/status fib)) (break)))
+        (debug/unfbreak caller pc)
+        log)))
+  # Janet code in between that moves the stack, and collects garbage
+  (run-native-effects form
+    (fn [caller]
+      (seq [depth :in [0 10 1000]]
+        (defn deep [n] (if (= n 0) (do (gccollect) 0) (+ 1 (deep (- n 1)))))
+        (def grammar (peg/compile ~(cmt (constant ,depth) ,(fn [n] (string (deep n))))))
+        (def fib (fiber/new (fn [] (def r (caller peg/match [grammar grammar] ["a" "b"])) r)))
+        (mask-addresses (string/format "%n" (resume fib)))))))
+
 # What inlined functions call can become known after they are inlined, or after they
 # could not be
 (defn code-size [f] (length (codegen/code f)))
@@ -767,7 +839,7 @@
   # Without any other calls, inlined code has to collect as well
   (let [caller (codegen/compile (eval '(fn caller [f n weak] (var s 0) (for i 0 n (set s (f i))) (length weak))))
         weak (table/weak 1)]
-    (each f [(fn [x] [x]) (fn [x] @{x x})]
+    (each f [(fn [x] [x]) (fn [x] @{x x}) (fn [x] (array x)) array tuple]
       (caller f 5000 weak)
       (put weak @[] 1)
       (assert (= 1 (length weak)) "weak reference")

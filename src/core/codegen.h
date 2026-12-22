@@ -122,11 +122,12 @@ typedef enum {
     JANET_MATH_FLOOR,
     JANET_MATH_CEIL,
     JANET_MATH_TRUNC,
-    JANET_MATH_ROUND
+    JANET_MATH_ROUND,
+    JANET_MATH_COUNT
 } JanetMathOperation;
 
-/* Get what a C function computes, implemented in math.c */
-JanetMathOperation janet_math_operation(JanetCFunction fun);
+/* The C functions that compute these, implemented in math.c. Starts with NULL. */
+extern const JanetCFunction janet_math_functions[JANET_MATH_COUNT];
 
 #endif
 

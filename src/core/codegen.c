@@ -57,7 +57,8 @@
  * same happens when copies turn out to be incomplete, as they can only contain what
  * was known about the calls in them at that time.
  * Operators and data structures that are called with a key become single instructions,
- * and so do C functions such as math/floor.
+ * and so do C functions such as math/floor. A call that has run any other C function
+ * checks only for the type, and is the same for all of them.
  *
  * Other C functions can look at frames, or never return. Inlined code creates all frames
  * that would exist before it calls one, and removes them again afterwards.
@@ -155,6 +156,9 @@ typedef struct {
 #define CG_CALL_TARGETS 4
 /* Takes the place of a target for data structures */
 #define CG_DATA_TARGET CG_CALL_TARGETS
+/* The same for any C function, and for each JanetMathOperation */
+#define CG_NATIVE_TARGET (CG_DATA_TARGET + 1)
+#define CG_MATH_TARGET (CG_NATIVE_TARGET + 1)
 
 /* What a call has called so far. Its code counts down, and has the callee looked at
  * when it gets to 0. So does inlined code when it has to leave because of a call that
@@ -165,7 +169,7 @@ struct JanetCallProfile {
     uint32_t origin;      /* Where the callee comes from, which other calls can share */
     int32_t remaining;
     int32_t interval;     /* What remaining starts at */
-    int calls_data;       /* If there were data structures, called with a key */
+    uint32_t others;      /* Bit set of what else was called, starting with CG_DATA_TARGET */
     int32_t target_count;
     uint32_t inlined;     /* Bit set of the targets that the newest code contains */
     int32_t replaced;     /* Number of calls that the newest code replaces for this one */
@@ -437,6 +441,9 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 /* Store a new data structure in slot A, from C values that start at slot B. The
  * original instruction has its type. */
 #define CG_MAKE (JOP_INSTRUCTION_COUNT + 6)
+/* Go on if slot A contains the C function for the CG_MATH that follows, or any C
+ * function if something else follows. Jump by E otherwise. */
+#define CG_EXPECT_NATIVE (JOP_INSTRUCTION_COUNT + 10)
 /* Call the C function of the original call, whose arguments are pushed, and store
  * its value in slot A */
 #define CG_NATIVE (JOP_INSTRUCTION_COUNT + 8)
@@ -832,6 +839,14 @@ static int cg_can_round(void) {
     return __builtin_cpu_supports("sse4.1") != 0;
 }
 
+/* Get the operation of a C function, if there are instructions for it */
+static JanetMathOperation cg_find_math(JanetCFunction fun) {
+    int op = JANET_MATH_COUNT - 1;
+    while (op != JANET_MATH_NONE && janet_math_functions[op] != fun) op--;
+    if (op != JANET_MATH_ABS && op != JANET_MATH_SQRT && !cg_can_round()) return JANET_MATH_NONE;
+    return (JanetMathOperation) op;
+}
+
 /* The operand of roundsd, along with not raising an inexact exception */
 #define CG_ROUND_DOWN 0x9
 #define CG_ROUND_UP 0xA
@@ -889,7 +904,7 @@ static void cg_math(Codegen *c, int32_t pc) {
     }
     cg_op_rr(c, CG_MOVAPS, CG_XMM_TEMP, xmm);
     switch ((JanetMathOperation) CG_IC(instr)) {
-        case JANET_MATH_NONE:
+        default:
             break;
         case JANET_MATH_ABS:
             cg_mov_imm64(c, RAX, INT64_MAX);
@@ -1113,6 +1128,7 @@ static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
         case CG_LEAVE:
         case CG_EXPECT:
         case CG_EXPECT_DATA:
+        case CG_EXPECT_NATIVE:
         case CG_PUSHED:
         case CG_COLLECT:
         case JOP_NOOP:
@@ -1929,6 +1945,18 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         }
         case CG_EXPECT:
             cg_expect_function(c, pc);
+            break;
+        case CG_EXPECT_NATIVE:
+            cg_load_slot(c, RAX, CG_IA(instr));
+            if (CG_OPCODE(def->bytecode[pc + 1]) == CG_MATH) {
+                JanetCFunction expected = janet_math_functions[CG_IC(def->bytecode[pc + 1])];
+                cg_mov_imm64(c, RCX, janet_wrap_cfunction(expected).u64);
+                cg_op_rr(c, CG_W | CG_CMP, RCX, RAX);
+            } else {
+                cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RAX, 47);
+                cg_cmp_imm(c, RAX, CG_TAG(JANET_CFUNCTION));
+            }
+            cg_jump_to_instruction(c, CC_NE, pc, pc + CG_IES(instr));
             break;
         case CG_EXPECT_DATA:
             /* The tags of array, tuple, table and struct follow each other */
@@ -2907,6 +2935,7 @@ static int cg_successors(const JanetFuncDef *def, int32_t pc, int32_t *successor
         case CG_INLINE:
         case CG_EXPECT:
         case CG_EXPECT_DATA:
+        case CG_EXPECT_NATIVE:
             successors[count++] = pc + CG_IES(instr);
             break;
         default:
@@ -3082,17 +3111,17 @@ static void cg_call_c(Codegen *c, uintptr_t address) {
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
 }
 
-/* Call a C function from inlined code. Such functions can also change everything that
- * was checked before entering that. Then the frames stay, and the innermost function
- * goes on after its call. */
+/* Call a C function from inlined code, or from what replaces a call. Such functions can
+ * also change everything that was checked before. Then the frames stay, and the
+ * innermost function goes on after its call. */
 static void cg_call_native(Codegen *c, int32_t pc, Target target) {
     InlineFrame frames[CG_INLINE_DEPTH];
-    int32_t root = c->sites[pc] - 1;
-    const JanetFuncDef *def = c->inlined[root].def;
+    int32_t root = cg_is_inlined(c, pc) ? c->sites[pc] - 1 : -1;
+    const JanetFuncDef *def = root < 0 ? c->source : c->inlined[root].def;
     int32_t origin = c->origins[pc];
     uint32_t instr = def->bytecode[origin];
     int is_tail = CG_OPCODE(instr) == JOP_TAILCALL;
-    while (c->inlined[root].parent >= 0) root = c->inlined[root].parent;
+    while (root >= 0 && c->inlined[root].parent >= 0) root = c->inlined[root].parent;
 
     /* With the value in rax */
     size_t go_on = c->count;
@@ -3106,7 +3135,14 @@ static void cg_call_native(Codegen *c, int32_t pc, Target target) {
     }
 
     c->offsets[target][pc] = (uint32_t) c->count;
-    int32_t count = cg_create_frames(c, pc, frames);
+    int32_t count = 0;
+    if (root < 0) {
+        cg_store_frame_pc(c, def, origin);
+        cg_op_rm(c, CG_ALU_IMM, 0, CG_FIBER, CG_FIELD(JanetFiber, stacktop)); /* add */
+        cg_emit4(c, c->pushed[pc]);
+    } else {
+        count = cg_create_frames(c, pc, frames);
+    }
     cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
     cg_mov_imm64(c, RSI, is_tail ? CG_ID(instr) : CG_IE(instr));
     cg_call_c(c, (uintptr_t) janet_vm_op_native);
@@ -3115,13 +3151,14 @@ static void cg_call_native(Codegen *c, int32_t pc, Target target) {
     cg_mov_imm64(c, RCX, (uint64_t)(uintptr_t) c->machine_code);
     cg_cmp_mem_imm(c, RCX, CG_FIELD(JanetMachineCode, active), 0);
     cg_fail_check(c, CC_E, pc, 0, go_on);
-    cg_check_functions(c, pc, root, 0, go_on);
-    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
-    cg_op_rm(c, CG_LEA, RCX, RCX, cg_find_top(c, root) - frames[count - 1].location);
-    cg_op_rm(c, CG_CMP_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
-    cg_fail_check(c, CC_G, pc, 0, go_on);
-
-    cg_remove_frames(c, frames, count);
+    if (root >= 0) {
+        cg_check_functions(c, pc, root, 0, go_on);
+        cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+        cg_op_rm(c, CG_LEA, RCX, RCX, cg_find_top(c, root) - frames[count - 1].location);
+        cg_op_rm(c, CG_CMP_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
+        cg_fail_check(c, CC_G, pc, 0, go_on);
+        cg_remove_frames(c, frames, count);
+    }
     cg_store_slot(c, CG_IA(c->def->bytecode[pc]), RAX);
 }
 
@@ -3280,6 +3317,7 @@ static int cg_inline_slots(uint32_t instr) {
         case JOP_JUMP_IF_NOT:
         case JOP_JUMP_IF_NIL:
         case JOP_JUMP_IF_NOT_NIL:
+        case CG_EXPECT_NATIVE:
             return SLOT_A;
         case JOP_RETURN:
         case JOP_LOAD_NIL:
@@ -3419,6 +3457,18 @@ typedef struct {
     int32_t call;
 } InlineCall;
 
+/* If an instruction calls a C function that the instruction before has loaded */
+static int cg_calls_native(const JanetFuncDef *def, int32_t pc) {
+    if (pc < 1 || pc >= def->bytecode_length) return 0;
+    uint32_t call = def->bytecode[pc];
+    uint32_t load = def->bytecode[pc - 1];
+    if (CG_OPCODE(call) != JOP_CALL && CG_OPCODE(call) != JOP_TAILCALL) return 0;
+    return CG_OPCODE(load) == JOP_LOAD_CONSTANT &&
+           CG_IA(load) == (CG_OPCODE(call) == JOP_CALL ? CG_IE(call) : CG_ID(call)) &&
+           (int32_t) CG_IE(load) < def->constants_length &&
+           janet_checktype(def->constants[CG_IE(load)], JANET_CFUNCTION);
+}
+
 static int cg_match_inline_call(const JanetFuncDef *def, int32_t pc, InlineCall *call) {
     int32_t argc = 0;
     int32_t start = pc;
@@ -3467,7 +3517,7 @@ static int cg_match_inline_call(const JanetFuncDef *def, int32_t pc, InlineCall 
     if (pc == start) {
         /* Without arguments, or there is something else between those and the call */
         Janet constant;
-        if (cg_find_callee(def, pc, call->callee, &constant) != CALLEE_ANY) return 0;
+        if (cg_find_callee(def, pc, call->callee, &constant) != CALLEE_ANY || cg_calls_native(def, pc)) return 0;
     }
     /* It has to be possible to start over with the pushes */
     for (int32_t i = 0; call->load < pc && i < argc; i++)
@@ -3697,7 +3747,7 @@ static void cg_inline_lookup(Codegen *c, const InlineCall *call, int32_t origin,
 /* If a call has only slots that instructions with three of them can use */
 static int cg_can_look_up(const Codegen *c, const JanetCallProfile *profile, const InlineCall *call, int32_t parent) {
     uint32_t caller_base = parent < 0 ? 0 : (uint32_t) c->inlined[parent].base;
-    return profile->calls_data && call->callee + caller_base <= 0xFF && call->arguments[0] + caller_base <= 0xFF;
+    return (profile->others >> CG_DATA_TARGET & 1) && call->callee + caller_base <= 0xFF && call->arguments[0] + caller_base <= 0xFF;
 }
 
 static int32_t cg_add_site(Codegen *c, const JanetFunction *func, const JanetFuncDef *callee, int32_t call,
@@ -3717,6 +3767,45 @@ static int32_t cg_add_site(Codegen *c, const JanetFunction *func, const JanetFun
     site->base = base;
     site->constants = c->def->constants_length;
     return index;
+}
+
+/* Add calls of the C functions in others, whose arguments cg_move_arguments has moved.
+ * Returns the set of what is possible. */
+static uint32_t cg_inline_natives(Codegen *c, const InlineCall *call, uint32_t others, int32_t origin,
+                                  int32_t parent, InlineReturn *ret) {
+    uint32_t caller_base = parent < 0 ? 0 : (uint32_t) c->inlined[parent].base;
+    uint32_t callee = call->callee + caller_base;
+    uint32_t added = 0;
+    if (callee > 0xFF) return 0;
+    for (uint32_t target = CG_MATH_TARGET + JANET_MATH_COUNT - 1; target >= CG_NATIVE_TARGET; target--) {
+        if (!(others >> target & 1)) continue;
+        int32_t expect = cg_add_instruction(c, CG_EXPECT_NATIVE | callee << 8, origin, parent);
+        if (target >= CG_MATH_TARGET) {
+            uint32_t operand = call->arguments[0] + caller_base;
+            if (operand > 0xFF) {
+                c->def->bytecode_length = expect;
+                continue;
+            }
+            uint32_t op = target - CG_MATH_TARGET;
+            cg_add_instruction(c, CG_MATH | ret->result << 8 | operand << 16 | op << 24, origin, parent);
+        } else {
+            c->pushed_count = call->argument_count;
+            cg_add_instruction(c, CG_NATIVE | ret->result << 8, call->call, parent);
+            c->pushed_count = 0;
+            if (parent < 0) {
+                cg_add_instruction(c, CG_COLLECT, origin, parent);
+            } else {
+                c->can_allocate = 1;
+                if (call->argument_count > c->inlined[parent].pushed)
+                    c->inlined[parent].pushed = call->argument_count;
+            }
+        }
+        cg_add_return(c, ret, origin, parent);
+        c->def->bytecode[expect] = cg_set_jump(c->def->bytecode[expect], c->def->bytecode_length - expect);
+        c->replaced++;
+        added |= (uint32_t) 1 << target;
+    }
+    return added;
 }
 
 /* Run the instruction for an operator. It belongs to the caller, so that anything
@@ -3769,6 +3858,15 @@ static int cg_inline_inner_call(Codegen *c, const InlineCall *call, int32_t orig
         else cg_inline_callee(c, NULL, target, call->call, parent, base, tree, ret);
         c->def->bytecode[expect] = cg_set_jump(CG_EXPECT, c->def->bytecode_length - expect);
     }
+    /* At most 3 instructions for each kind, besides those for the arguments */
+    int32_t length = c->def->bytecode_length - tree + 3 * (JANET_MATH_COUNT + 1) + call->argument_count + 7;
+    if ((profile->others >> CG_NATIVE_TARGET) && length <= CG_INLINE_TREE &&
+            base + call->argument_count <= CG_TRACKED_SLOTS) {
+        if (!is_inlined) cg_load_callee(c, call, origin, parent);
+        if (!has_arguments) cg_move_arguments(c, call, origin, parent, base);
+        is_inlined = 1;
+        cg_inline_natives(c, call, profile->others, origin, parent, ret);
+    }
     if (is_inlined) cg_add_instruction(c, CG_LEAVE, origin, parent);
     return is_inlined;
 }
@@ -3786,18 +3884,6 @@ static int cg_count_pushes(uint32_t instr) {
     }
 }
 
-/* If an instruction calls a C function that the instruction before has loaded */
-static int cg_calls_native(const JanetFuncDef *def, int32_t pc) {
-    if (pc < 1 || pc >= def->bytecode_length) return 0;
-    uint32_t call = def->bytecode[pc];
-    uint32_t load = def->bytecode[pc - 1];
-    if (CG_OPCODE(call) != JOP_CALL && CG_OPCODE(call) != JOP_TAILCALL) return 0;
-    return CG_OPCODE(load) == JOP_LOAD_CONSTANT &&
-           CG_IA(load) == (CG_OPCODE(call) == JOP_CALL ? CG_IE(call) : CG_ID(call)) &&
-           (int32_t) CG_IE(load) < def->constants_length &&
-           janet_checktype(def->constants[CG_IE(load)], JANET_CFUNCTION);
-}
-
 /* Match a call of a C function that is a JanetMathOperation, from the push at pc to
  * the call itself, which is the third instruction */
 static JanetMathOperation cg_match_math(const JanetFuncDef *def, int32_t pc) {
@@ -3806,9 +3892,7 @@ static JanetMathOperation cg_match_math(const JanetFuncDef *def, int32_t pc) {
     uint32_t load = def->bytecode[pc + 1];
     /* It has to be possible to start over with the push */
     if (CG_ID(push) == CG_IA(load) || CG_ID(push) >= CG_TRACKED_SLOTS) return JANET_MATH_NONE;
-    JanetMathOperation op = janet_math_operation(janet_unwrap_cfunction(def->constants[CG_IE(load)]));
-    if (op != JANET_MATH_ABS && op != JANET_MATH_SQRT && !cg_can_round()) return JANET_MATH_NONE;
-    return op;
+    return cg_find_math(janet_unwrap_cfunction(def->constants[CG_IE(load)]));
 }
 
 /* Add instructions that replace such a call */
@@ -4053,10 +4137,10 @@ static int cg_inline_outer_call(Codegen *c, const InlineCall *call, int32_t pc) 
     int32_t replaced = c->replaced;
     int32_t base = c->source->slotcount + JANET_FRAME_SIZE;
     int32_t start = def->bytecode_length;
-    int32_t starts[CG_CALL_TARGETS + 1];
-    int32_t ends[CG_CALL_TARGETS + 1];
+    int32_t starts[CG_CALL_TARGETS + 2];
+    int32_t ends[CG_CALL_TARGETS + 2];
     int32_t count = 0;
-    if (!call->func && (!profile || !(profile->target_count || profile->calls_data) ||
+    if (!call->func && (!profile || !(profile->target_count || profile->others) ||
                         profile->argument_count != call->argument_count)) return 0;
     if (base + call->argument_count > CG_TRACKED_SLOTS) return 0;
 
@@ -4089,6 +4173,16 @@ static int cg_inline_outer_call(Codegen *c, const InlineCall *call, int32_t pc) 
             } else {
                 def->bytecode_length = expect;
             }
+        }
+        InlineReturn ret;
+        ret.result = CG_IA(c->source->bytecode[call->call]);
+        ret.last = -1;
+        starts[count] = def->bytecode_length;
+        uint32_t natives = cg_inline_natives(c, call, profile->others, pc, -1, &ret);
+        if (natives) {
+            profile->inlined |= natives;
+            cg_return_here(c, &ret);
+            ends[count++] = def->bytecode_length;
         }
     }
     if (!count) {
@@ -4125,7 +4219,7 @@ static int32_t *cg_inline_calls(Codegen *c) {
     int is_useful = 0;
     for (int32_t pc = 0; pc < length && !is_useful; pc++)
         is_useful = (cg_match_inline_call(source, pc, &call) && call.func) || cg_match_math(source, pc);
-    for (int32_t i = 0; i < c->call_count; i++) is_useful |= c->calls[i].target_count > 0 || c->calls[i].calls_data;
+    for (int32_t i = 0; i < c->call_count; i++) is_useful |= c->calls[i].target_count > 0 || c->calls[i].others;
     /* All offsets of jumps and constants have to fit 16 bits */
     if (!is_useful || length > INT16_MAX - 2 * CG_INLINE_TOTAL) return NULL;
 
@@ -4140,7 +4234,7 @@ static int32_t *cg_inline_calls(Codegen *c) {
         memcpy(def->constants, source->constants, (size_t) source->constants_length * sizeof(Janet));
     c->def = def;
 
-    int has_math = 0;
+    int is_changed = 0;
 
     /* Jumps to a call go to its replacement, which goes on after the regular call */
     for (int32_t pc = 0; pc < length; pc++) {
@@ -4150,6 +4244,7 @@ static int32_t *cg_inline_calls(Codegen *c) {
                 cg_match_inline_call(source, pc, &call) &&
                 CG_OPCODE(source->bytecode[call.call]) == JOP_CALL &&
                 cg_inline_outer_call(c, &call, pc)) {
+            is_changed = 1;
             cg_add_instruction(c, source->bytecode[pc], pc, -1);
             while (++pc <= call.call) starts[pc] = cg_add_instruction(c, source->bytecode[pc], pc, -1);
             pc = call.call;
@@ -4160,11 +4255,18 @@ static int32_t *cg_inline_calls(Codegen *c) {
             cg_add_math(c, op, pc, -1, CG_IA(source->bytecode[pc + 2]));
             cg_add_instruction(c, cg_set_jump(JOP_JUMP, 4), pc, -1);
             for (int32_t i = start; i < def->bytecode_length; i++) c->sites[i] = CG_REPLACEMENT;
-            has_math = 1;
+            is_changed = 1;
+            /* The regular call stays in one piece */
+            cg_add_instruction(c, source->bytecode[pc], pc, -1);
+            for (int i = 0; i < 2; i++) {
+                pc++;
+                starts[pc] = cg_add_instruction(c, source->bytecode[pc], pc, -1);
+            }
+            continue;
         }
         cg_add_instruction(c, source->bytecode[pc], pc, -1);
     }
-    if (!c->inlined_count && !has_math) {
+    if (!is_changed) {
         cg_free_inlined(c);
         janet_free(starts);
         c->def = source;
@@ -4322,22 +4424,29 @@ static int cg_compile_def(JanetFuncDef *def) {
     return 1;
 }
 
-/* Get the index of a callee in a profile, or -1. target is NULL for data structures. */
-static int cg_find_target(const JanetCallProfile *profile, const JanetFuncDef *target) {
-    if (NULL == target) return profile->calls_data ? CG_DATA_TARGET : -1;
+/* What a call has run, which is either the funcdef of a function, or one of the
+ * CG_DATA_TARGET and so on */
+typedef struct {
+    JanetFuncDef *def;
+    int other;
+} CallTarget;
+
+/* Get the bit for a target in a profile, or -1 */
+static int cg_find_target(const JanetCallProfile *profile, CallTarget target) {
+    if (NULL == target.def) return profile->others >> target.other & 1 ? target.other : -1;
     for (int i = 0; i < profile->target_count; i++)
-        if (profile->targets[i] == target) return i;
+        if (profile->targets[i] == target.def) return i;
     return -1;
 }
 
 /* Add a callee to the profiles of all calls with the same origin */
-static void cg_add_target(JanetMachineCode *mc, const JanetCallProfile *profile, JanetFuncDef *target) {
+static void cg_add_target(JanetMachineCode *mc, const JanetCallProfile *profile, CallTarget target) {
     for (int32_t i = 0; i < mc->call_count; i++) {
         JanetCallProfile *other = mc->calls + i;
         if (other->origin != profile->origin || other->argument_count != profile->argument_count) continue;
         if (cg_find_target(other, target) >= 0) continue;
-        if (NULL == target) other->calls_data = 1;
-        else if (other->target_count < CG_CALL_TARGETS) other->targets[other->target_count++] = target;
+        if (NULL == target.def) other->others |= (uint32_t) 1 << target.other;
+        else if (other->target_count < CG_CALL_TARGETS) other->targets[other->target_count++] = target.def;
     }
 }
 
@@ -4348,16 +4457,20 @@ static void cg_learn_callee(JanetFiber *fiber, JanetFuncDef *def, JanetCallProfi
     uint32_t instr = def->bytecode[profile->pc];
     int is_tail = CG_OPCODE(instr) == JOP_TAILCALL;
     Janet callee = fiber->data[fiber->frame + (int32_t)(is_tail ? CG_ID(instr) : CG_IE(instr))];
-    JanetFuncDef *target = NULL;
+    CallTarget target = { NULL, CG_DATA_TARGET };
     if (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT) return;
     if (!mc->active || mc->version >= CG_MAX_VERSIONS || profile->target_count == CG_CALL_TARGETS) return;
     int is_instruction = 1; /* Which contains no other calls to learn about */
     if (janet_checktype(callee, JANET_FUNCTION)) {
-        target = janet_unwrap_function(callee)->def;
-        is_instruction = cg_find_operator(target, profile->argument_count) != JOP_NOOP;
-        if (target == def || cg_has_breakpoint(target)) return;
+        target.def = janet_unwrap_function(callee)->def;
+        is_instruction = cg_find_operator(target.def, profile->argument_count) != JOP_NOOP;
+        if (target.def == def || cg_has_breakpoint(target.def)) return;
         if (!is_instruction &&
-                (target->arity != profile->argument_count || !cg_can_inline(target, 0))) return;
+                (target.def->arity != profile->argument_count || !cg_can_inline(target.def, 0))) return;
+    } else if (janet_checktype(callee, JANET_CFUNCTION)) {
+        JanetMathOperation op = profile->argument_count == 1
+                                ? cg_find_math(janet_unwrap_cfunction(callee)) : JANET_MATH_NONE;
+        target.other = op == JANET_MATH_NONE ? CG_NATIVE_TARGET : CG_MATH_TARGET + (int) op;
     } else if (profile->argument_count != 1 ||
                !janet_checktypes(callee, JANET_TFLAG_INDEXED | JANET_TFLAG_DICTIONARY)) {
         return;
