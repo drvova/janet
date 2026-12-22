@@ -53,7 +53,9 @@
  *
  * Most other calls count how often they run. After a while, the function gets
  * compiled again with a copy of whatever they call, which is used as long as the
- * callee has the same funcdef. This is what makes functions such as map fast.
+ * callee has the same funcdef. This is what makes functions such as map fast. The
+ * same happens when copies turn out to be incomplete, as they can only contain what
+ * was known about the calls in them at that time.
  * Operators and data structures that are called with a key become single instructions.
  *
  * The garbage collector does not know about values in inlined code. It never runs
@@ -149,8 +151,9 @@ typedef struct {
 /* Takes the place of a target for data structures */
 #define CG_DATA_TARGET CG_CALL_TARGETS
 
-/* What a call without a constant callee has called so far. The code of the call
- * counts down, and has the callee looked at when it gets to 0. */
+/* What a call has called so far. Its code counts down, and has the callee looked at
+ * when it gets to 0. So does inlined code when it has to leave because of a call that
+ * is not inlined, except that it stops at 1 to leave the rest to the regular call. */
 struct JanetCallProfile {
     int32_t pc;
     int32_t argument_count;
@@ -160,6 +163,7 @@ struct JanetCallProfile {
     int calls_data;       /* If there were data structures, called with a key */
     int32_t target_count;
     uint32_t inlined;     /* Bit set of the targets that the newest code contains */
+    int32_t replaced;     /* Number of calls that the newest code replaces for this one */
     JanetFuncDef *targets[CG_CALL_TARGETS];
 };
 
@@ -183,6 +187,7 @@ typedef struct {
     int32_t *sites;                  /* Per pc, 1 + the index in inlined, 0 for source, or CG_REPLACEMENT */
     int32_t *pushed;                 /* Per pc, how many values its function has pushed */
     int32_t pushed_count;            /* The same for instructions to add */
+    int32_t replaced;                /* Number of calls replaced so far, also inside of others */
     int has_makes;                   /* If inlined functions have added a CG_MAKE */
     SlotSet *unset;                  /* Per pc, slots of an inlined function without any value yet */
     Inlined *inlined;
@@ -1632,6 +1637,14 @@ static void cg_expect_function(Codegen *c, int32_t pc) {
     if (site->parent < 0) cg_check_functions(c, pc, index, otherwise);
 }
 
+/* Get the profile of the call in source that contains an inlined function, if the
+ * regular call counts */
+static JanetCallProfile *cg_get_outer_profile(const Codegen *c, int32_t index) {
+    while (c->inlined[index].parent >= 0) index = c->inlined[index].parent;
+    JanetCallProfile *profile = cg_find_profile(c->calls, c->call_count, c->inlined[index].call);
+    return profile && profile->target_count < CG_CALL_TARGETS ? profile : NULL;
+}
+
 /* Check everything that the inlined calls would check, so that nothing until the
  * outermost one returns can fail without notice. */
 static void cg_check_inlined(Codegen *c, int32_t pc) {
@@ -1639,10 +1652,19 @@ static void cg_check_inlined(Codegen *c, int32_t pc) {
     int32_t base = c->source->slotcount + JANET_FRAME_SIZE;
     int32_t top = base;
     int32_t first = pc + 1;
+    int can_leave = 0;
+    for (int32_t i = first; i < otherwise; i++) can_leave |= CG_OPCODE(c->def->bytecode[i]) == CG_LEAVE;
     while (first < otherwise && !cg_is_inlined(c, first)) first++;
     if (first < otherwise) {
         /* There can be several functions for the same call */
         first = c->sites[first] - 1;
+        JanetCallProfile *profile = can_leave ? cg_get_outer_profile(c, first) : NULL;
+        if (profile) {
+            /* Time to look at the callee, which the regular call does */
+            cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) &profile->remaining);
+            cg_cmp_mem_imm(c, RAX, 0, 1);
+            cg_jump_to_instruction(c, CC_E, pc, otherwise);
+        }
         for (int32_t i = first; i < c->inlined_count; i++) {
             const Inlined *site = c->inlined + i;
             if (site->parent < 0 && site->call != c->inlined[first].call) break;
@@ -1753,9 +1775,19 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case CG_ENTER:
             cg_clear_slots(c, &c->inlined[c->sites[pc] - 1].nil_before);
             break;
-        case CG_LEAVE:
+        case CG_LEAVE: {
+            JanetCallProfile *profile = cg_get_outer_profile(c, c->sites[pc] - 1);
+            if (profile) {
+                cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) &profile->remaining);
+                cg_cmp_mem_imm(c, RAX, 0, 1);
+                size_t is_last = cg_jump_start(c, CC_E);
+                cg_op_rm(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, RAX, 0);
+                cg_emit1(c, 1);
+                cg_jump_here(c, is_last);
+            }
             cg_leave_inlined(c, pc);
             break;
+        }
         case CG_EXPECT:
             cg_expect_function(c, pc);
             break;
@@ -3466,6 +3498,7 @@ static void cg_inline_lookup(Codegen *c, const InlineCall *call, int32_t origin,
     uint32_t caller_base = parent < 0 ? 0 : (uint32_t) c->inlined[parent].base;
     uint32_t data = call->callee + caller_base;
     uint32_t key = call->arguments[0] + caller_base;
+    c->replaced++;
     int32_t expect = cg_add_instruction(c, CG_EXPECT_DATA | data << 8, origin, parent);
     cg_add_instruction(c, JOP_IN | ret->result << 8 | data << 16 | key << 24, origin, parent);
     cg_add_return(c, ret, origin, parent);
@@ -3482,6 +3515,7 @@ static int32_t cg_add_site(Codegen *c, const JanetFunction *func, const JanetFun
                            int32_t parent, int32_t base) {
     const JanetFuncDef *caller = parent < 0 ? c->source : c->inlined[parent].def;
     int32_t index = c->inlined_count++;
+    c->replaced++;
     c->inlined = cg_grow(c->inlined, &c->inlined_capacity, (size_t) c->inlined_count, sizeof(Inlined));
     Inlined *site = c->inlined + index;
     memset(site, 0, sizeof(Inlined));
@@ -3737,6 +3771,7 @@ static int cg_inline_outer_callee(Codegen *c, const InlineCall *call, JanetFuncD
     int32_t start = c->def->bytecode_length;
     int32_t constants_length = c->def->constants_length;
     int32_t inlined_count = c->inlined_count;
+    int32_t replaced = c->replaced;
     int32_t base = c->source->slotcount + JANET_FRAME_SIZE;
     InlineReturn ret;
     ret.result = CG_IA(c->source->bytecode[call->call]);
@@ -3756,6 +3791,7 @@ static int cg_inline_outer_callee(Codegen *c, const InlineCall *call, JanetFuncD
     c->def->bytecode_length = start;
     c->def->constants_length = constants_length;
     c->inlined_count = inlined_count;
+    c->replaced = replaced;
     return 0;
 }
 
@@ -3763,7 +3799,8 @@ static int cg_inline_outer_callee(Codegen *c, const InlineCall *call, JanetFuncD
  * Returns 0 without any change if there is nothing to inline. */
 static int cg_inline_outer_call(Codegen *c, const InlineCall *call, int32_t pc) {
     JanetFuncDef *def = c->def;
-    JanetCallProfile *profile = call->func ? NULL : cg_find_profile(c->calls, c->call_count, call->call);
+    JanetCallProfile *profile = cg_find_profile(c->calls, c->call_count, call->call);
+    int32_t replaced = c->replaced;
     int32_t base = c->source->slotcount + JANET_FRAME_SIZE;
     int32_t start = def->bytecode_length;
     int32_t starts[CG_CALL_TARGETS + 1];
@@ -3778,6 +3815,7 @@ static int cg_inline_outer_call(Codegen *c, const InlineCall *call, int32_t pc) 
         cg_prepare_constant(c, call, pc, -1, base);
         starts[0] = def->bytecode_length;
         count = cg_inline_outer_callee(c, call, call->func->def, pc, ends);
+        if (profile) profile->inlined = (uint32_t) count;
     } else {
         cg_load_callee(c, call, pc, -1);
         if (cg_can_look_up(c, profile, call, -1)) {
@@ -3807,6 +3845,7 @@ static int cg_inline_outer_call(Codegen *c, const InlineCall *call, int32_t pc) 
         def->bytecode_length = start;
         return 0;
     }
+    if (profile) profile->replaced = c->replaced - replaced;
     if (!call->func) {
         cg_add_instruction(c, CG_PUSHED | (uint32_t) call->argument_count << 8, pc, -1);
         cg_add_instruction(c, cg_set_jump(JOP_JUMP, 1 + call->call - pc), pc, -1);
@@ -3907,7 +3946,9 @@ static int32_t *cg_inline_calls(Codegen *c) {
 #define CG_SAMPLE_INTERVAL_MAX (1 << 28)
 #define CG_SAMPLE_INTERVAL_FACTOR 64
 
-/* Find the calls in a function that depend on a profile */
+/* Find the calls in a function that need a profile. Calls of constant functions
+ * have their only target from the start. They still need one, as it can take until
+ * later to know what those functions call themselves. */
 static JanetCallProfile *cg_create_profiles(const JanetFuncDef *def, int32_t *count) {
     JanetCallProfile *calls = NULL;
     size_t capacity = 0;
@@ -3919,7 +3960,10 @@ static JanetCallProfile *cg_create_profiles(const JanetFuncDef *def, int32_t *co
         if (!cg_match_inline_call(def, pc, &call)) continue;
         pc = call.call;
         /* Tail calls are only inlined along with the function */
-        if (call.func || (CG_OPCODE(def->bytecode[pc]) == JOP_TAILCALL && !can_inline)) continue;
+        int is_tail = CG_OPCODE(def->bytecode[pc]) == JOP_TAILCALL;
+        JanetFuncDef *known = call.func ? call.func->def : NULL;
+        if (is_tail && (known || !can_inline)) continue;
+        if (known && (known == def || known->arity != call.argument_count || !cg_can_inline(known, 0))) continue;
         calls = cg_grow(calls, &capacity, (size_t) *count + 1, sizeof(JanetCallProfile));
         JanetCallProfile *profile = calls + (*count)++;
         memset(profile, 0, sizeof(JanetCallProfile));
@@ -3930,6 +3974,7 @@ static JanetCallProfile *cg_create_profiles(const JanetFuncDef *def, int32_t *co
                           : JOP_MOVE_NEAR | call.callee << 16;
         profile->interval = interval < CG_SAMPLE_INTERVAL_MIN ? CG_SAMPLE_INTERVAL_MIN : interval;
         profile->remaining = profile->interval;
+        if (known) profile->targets[profile->target_count++] = known;
     }
     return calls;
 }
@@ -3946,7 +3991,7 @@ static JanetMachineCode *cg_translate(JanetFuncDef *def, JanetCallProfile *calls
     c.source = def;
     c.calls = calls;
     c.call_count = call_count;
-    for (int32_t i = 0; i < call_count; i++) calls[i].inlined = 0;
+    for (int32_t i = 0; i < call_count; i++) calls[i].inlined = calls[i].replaced = 0;
     int32_t *starts = cg_inline_calls(&c);
     size_t inlined_length = (size_t) c.def->bytecode_length;
 
@@ -4038,7 +4083,7 @@ static void cg_add_target(JanetMachineCode *mc, const JanetCallProfile *profile,
 }
 
 /* Add what a call in the current frame is about to call to its profile, and compile
- * def again if that allows to inline it. */
+ * def again if that allows to inline it, or more of what it calls. */
 static void cg_learn_callee(JanetFiber *fiber, JanetFuncDef *def, JanetCallProfile *profile) {
     JanetMachineCode *mc = def->machine_code;
     uint32_t instr = def->bytecode[profile->pc];
@@ -4047,10 +4092,12 @@ static void cg_learn_callee(JanetFiber *fiber, JanetFuncDef *def, JanetCallProfi
     JanetFuncDef *target = NULL;
     if (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT) return;
     if (!mc->active || mc->version >= CG_MAX_VERSIONS || profile->target_count == CG_CALL_TARGETS) return;
+    int is_instruction = 1; /* Which contains no other calls to learn about */
     if (janet_checktype(callee, JANET_FUNCTION)) {
         target = janet_unwrap_function(callee)->def;
+        is_instruction = cg_find_operator(target, profile->argument_count) != JOP_NOOP;
         if (target == def || cg_has_breakpoint(target)) return;
-        if (cg_find_operator(target, profile->argument_count) == JOP_NOOP &&
+        if (!is_instruction &&
                 (target->arity != profile->argument_count || !cg_can_inline(target, 0))) return;
     } else if (profile->argument_count != 1 ||
                !janet_checktypes(callee, JANET_TFLAG_INDEXED | JANET_TFLAG_DICTIONARY)) {
@@ -4058,14 +4105,15 @@ static void cg_learn_callee(JanetFiber *fiber, JanetFuncDef *def, JanetCallProfi
     }
 
     int index = cg_find_target(profile, target);
-    if (index >= 0 && (is_tail || (profile->inlined >> index & 1))) return;
+    if (index >= 0 && (is_tail || (is_instruction && (profile->inlined >> index & 1)))) return;
+    int32_t replaced = profile->replaced;
     size_t size = (size_t) mc->call_count * sizeof(JanetCallProfile);
     JanetCallProfile *saved = cg_calloc(1, size);
     memcpy(saved, mc->calls, size);
     cg_add_target(mc, profile, target);
     if (!is_tail) {
         JanetMachineCode *newer = cg_translate(def, mc->calls, mc->call_count);
-        if (newer && (profile->inlined >> cg_find_target(profile, target) & 1)) {
+        if (newer && (profile->inlined >> cg_find_target(profile, target) & 1) && profile->replaced > replaced) {
             janet_vm.next_collection += newer->mapped_size;
             def->machine_code = newer;
         } else {
@@ -4187,7 +4235,8 @@ JANET_CORE_FN(cfun_codegen_compile,
               "All closures that share a definition with `func` are affected. The behavior of the function does not "
               "change. Breakpoints turn a function back to bytecode, as they only work in the interpreter. "
               "Small functions that `func` calls can become a part of its code, and are compiled as well. "
-              "For functions in variables or arguments, this happens once `func` has called them often enough. "
+              "This can take until `func` has called them often enough, such as for functions in variables or "
+              "arguments. "
               "Returns `func`.") {
     janet_fixarity(argc, 1);
     JanetFunction *func = janet_getfunction(argv, 0);

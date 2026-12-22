@@ -463,6 +463,50 @@
                        [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
   (assert (deep= ;results) "stack limit with data"))
 
+# What inlined functions call can become known after they are inlined, or after they
+# could not be
+(defn code-size [f] (length (codegen/code f)))
+(defn learning-functions []
+  (def env (make-env))
+  (each form '[(defn lookup [p] (p :x))
+               (defn lookup-twice [a b] (+ (a :x) (b :x)))
+               (defn maybe-lookup [p k] (if (nil? p) 0 (p k)))
+               (defn apply-twice [f x] (f (f x)))
+               (defn outer-lookup [p] (def x (lookup p)) (+ x 1))
+               (defn outer-tail [p k] (maybe-lookup p k))
+               (defn use-text [p k] (if (nil? p) 0 (string k)))]
+    (eval form env))
+  env)
+(def learning-callers
+  '[[(fn caller [n p f] (var s 0) (for i 0 n (set s (lookup p))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (lookup-twice p p))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (maybe-lookup (if (> i 2) p) :x))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (apply-twice f i))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (outer-lookup p))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (outer-tail p :x))) s) true]
+    [(fn caller [n p f] (def g (fn [p] (def x (lookup p)) x)) (var s 0) (for i 0 n (set s (g p))) s) true]
+    [(fn caller [n p f] (var s 0) (for i 0 n (set s (use-text p :x))) s) false]])
+(each [form is-learning] learning-callers
+  (def [caller compiled] (map (fn [_] (eval form (learning-functions))) [0 1]))
+  (codegen/compile compiled)
+  (def arguments [{:x 3} (fn [x] (+ x 1))])
+  (def before (code-size compiled))
+  (repeat 20 (assert (= (caller 5000 ;arguments) (compiled 5000 ;arguments)) "while learning"))
+  (def after (code-size compiled))
+  (assert (= is-learning (> after before)) (string/format "%n learns: %d %d" form before after))
+  (repeat 20 (compiled 5000 ;arguments))
+  (assert (= after (code-size compiled)) "done with learning")
+  (loop [p :in [{:x 3} @{:x :a} [1] nil "text" (int/s64 4) inc] f :in [inc {1 2 2 5} string nil] n :in [0 1 4 7]]
+    (def [want got] (map |(mask-addresses (string/format "%n" (failure $ n p f))) [caller compiled]))
+    (assert (= want got) (string/format "%n with %n %n %n: %s %s" form n p f want got))))
+
+# Looking at something that cannot be inlined does not use up later chances
+(let [caller (codegen/compile (eval '(fn caller [n p f] (var s 0) (for i 0 n (set s (maybe-lookup p :x))) s) (learning-functions)))]
+  (repeat 4 (caller 5000 string nil))
+  (def before (code-size caller))
+  (repeat 40 (caller 5000 {:x 3} nil))
+  (assert (> (code-size caller) before) "learns after failures"))
+
 # Functions that create data structures
 (def making-functions
   '[(fn callee [x] [x (+ x 1)])
