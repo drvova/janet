@@ -83,6 +83,7 @@ typedef enum {
     CC_P = 0xA,
     CC_NP = 0xB,
     CC_L = 0xC,
+    CC_GE = 0xD,
     CC_LE = 0xE,
     CC_G = 0xF,
     CC_ALWAYS = 0x10
@@ -907,7 +908,8 @@ static void cg_load_machine_code(Codegen *c, SlowJumps *slow, Reg mc, Reg def) {
 typedef enum {
     CALLEE_ANY,
     CALLEE_CONSTANT, /* A function in the constants of the caller */
-    CALLEE_SELF      /* The function that contains the call */
+    CALLEE_SELF,     /* The function that contains the call */
+    CALLEE_METHOD    /* A keyword in the constants of the caller */
 } CalleeKind;
 
 /* JOP_CALL and JOP_TAILCALL for a compiled function without variable arguments,
@@ -1074,7 +1076,7 @@ static void cg_call_function(Codegen *c, SlowJumps *slow, SlowJumps *variadic, S
 
 /* Find out what a call most likely calls, by looking for the closest previous
  * instruction that sets the callee. */
-static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t slot, const JanetFunction **constant) {
+static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t slot, Janet *constant) {
     int32_t end = pc > CG_KNOWN_CALL_DISTANCE ? pc - CG_KNOWN_CALL_DISTANCE : 0;
     for (int32_t i = pc - 1; i >= end; i--) {
         uint32_t instr = def->bytecode[i];
@@ -1083,10 +1085,10 @@ static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t s
         CalleeKind kind = CALLEE_SELF;
         if (CG_OPCODE(instr) == JOP_LOAD_CONSTANT) {
             if ((int32_t) CG_IE(instr) >= def->constants_length) return CALLEE_ANY;
-            Janet value = def->constants[CG_IE(instr)];
-            if (!janet_checktype(value, JANET_FUNCTION)) return CALLEE_ANY;
-            *constant = janet_unwrap_function(value);
-            callee = (*constant)->def;
+            *constant = def->constants[CG_IE(instr)];
+            if (janet_checktype(*constant, JANET_KEYWORD)) return CALLEE_METHOD;
+            if (!janet_checktype(*constant, JANET_FUNCTION)) return CALLEE_ANY;
+            callee = janet_unwrap_function(*constant)->def;
             kind = CALLEE_CONSTANT;
         } else if (CG_OPCODE(instr) != JOP_LOAD_SELF) {
             return CALLEE_ANY;
@@ -1101,16 +1103,140 @@ static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t s
     return CALLEE_ANY;
 }
 
+/* What to do with a key of a table or struct */
+typedef enum {
+    FIND_GET,   /* Get the value as janet_get, which is nil if there is none */
+    FIND_IN,    /* Get the value as janet_in */
+    FIND_INDEX, /* Get the value as janet_getindex */
+    FIND_NEXT,  /* Get the key that follows in iteration order, or nil */
+    FIND_PUT    /* Set the value to r11. Only for tables. */
+} FindKind;
+
+/* These include prototypes */
+static int cg_finds_value(FindKind kind) {
+    return kind == FIND_GET || kind == FIND_IN || kind == FIND_INDEX;
+}
+
+/* Load the entries of the table or struct with its pointer and tag in rax and
+ * rcx: capacity to r8, and start to r9. */
+static void cg_load_entries(Codegen *c, FindKind kind) {
+    size_t is_struct = 0;
+    if (kind != FIND_PUT) {
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_TABLE));
+        is_struct = cg_jump_start(c, CC_NE);
+    }
+    cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_FIELD(JanetTable, capacity));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, RAX, CG_FIELD(JanetTable, data));
+    if (cg_finds_value(kind)) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_FIELD(JanetTable, proto));
+    if (kind != FIND_PUT) {
+        size_t done = cg_jump_start(c, CC_ALWAYS);
+        cg_jump_here(c, is_struct);
+        cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_STRUCT_FIELD(capacity));
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, R9);
+        if (cg_finds_value(kind)) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_STRUCT_FIELD(proto));
+        cg_jump_here(c, done);
+    }
+}
+
+/* Load the address after the last entry to r8, given the result of cg_load_entries */
+static void cg_load_end(Codegen *c) {
+    cg_op_rx(c, CG_W | CG_LEA, R8, R8, R8, 0); /* an entry has two words */
+    cg_op_rx(c, CG_W | CG_LEA, R8, R9, R8, 3);
+}
+
+/* Call the method with a constant name of the first argument, with the callee in
+ * rax. Continues without any change for other callees, and if the first argument
+ * has no such function. The search is the same as in cg_find_key.
+ *
+ * Objects and their prototypes can change at any time, so this only remembers
+ * where to search. A result would need the same loads to check. */
+static void cg_call_method(Codegen *c, int32_t pc, int tail, Janet name) {
+    SlowJumps slow = { {0}, 0 };
+    SlowJumps missing = { {0}, 0 };
+    const Reg nil = RAX, tag = RCX, entry = RDX, key = RSI, capacity = R8, start = R9, proto = R10, depth = R11;
+    const Reg end = capacity;
+
+    cg_mov_imm64(c, key, name.u64);
+    cg_op_rr(c, CG_W | CG_CMP, key, RAX);
+    cg_slow_if(c, &slow, CC_NE);
+    cg_op_rm(c, CG_MOVSXD_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    cg_op_rm(c, CG_CMP_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_slow_if(c, &slow, CC_GE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, data));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, RAX, RCX, RDX, 3);
+    cg_split_pointer(c, RAX, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_TABLE));
+    size_t is_table = cg_jump_start(c, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_STRUCT));
+    cg_slow_if(c, &slow, CC_NE);
+    cg_jump_here(c, is_table);
+    cg_mov_imm64(c, depth, JANET_MAX_PROTO_DEPTH);
+
+    size_t next_proto = c->count;
+    cg_load_entries(c, FIND_GET);
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
+    cg_op_rr(c, CG_TEST, capacity, capacity);
+    cg_slow_if(c, &missing, CC_E);
+    cg_op_rm(c, CG_LEA, entry, capacity, -1);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, entry);
+    cg_emit4(c, (uint32_t) janet_string_hash(janet_unwrap_keyword(name)));
+    cg_op_rx(c, CG_W | CG_LEA, entry, entry, entry, 0);
+    cg_op_rx(c, CG_W | CG_LEA, entry, start, entry, 3);
+    cg_load_end(c);
+
+    size_t probe = c->count;
+    cg_op_rm(c, CG_W | CG_CMP, key, entry, CG_FIELD(JanetKV, key));
+    size_t found = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, key));
+    size_t used = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, value));
+    cg_slow_if(c, &missing, CC_E);
+    cg_jump_here(c, used);
+    cg_op_rm(c, CG_W | CG_LEA, entry, entry, sizeof(JanetKV));
+    cg_op_rr(c, CG_W | CG_CMP, end, entry);
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), probe);
+    cg_op_rr(c, CG_W | CG_TEST, start, start);
+    cg_slow_if(c, &slow, CC_E);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, start, entry);
+    cg_mov_imm64(c, start, 0);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), probe);
+
+    cg_slow_here(c, &missing);
+    cg_op_rr(c, CG_W | CG_TEST, proto, proto);
+    cg_slow_if(c, &slow, CC_E);
+    cg_op_rm(c, CG_LEA, depth, depth, -1);
+    cg_op_rr(c, CG_TEST, depth, depth);
+    cg_slow_if(c, &slow, CC_E);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, proto, RAX);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next_proto);
+
+    cg_jump_here(c, found);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, entry, CG_FIELD(JanetKV, value));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, tag);
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, tag, 47);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_FUNCTION));
+    cg_slow_if(c, &slow, CC_NE);
+    cg_load_pc(c, RSI, pc);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM,
+             tail ? CG_FIELD(JanetVM, codegen_tailcall) : CG_FIELD(JanetVM, codegen_call));
+    cg_slow_here(c, &slow);
+}
+
 static void cg_call(Codegen *c, int32_t pc, int tail) {
     uint32_t instr = c->def->bytecode[pc];
     uint32_t slot = tail ? CG_ID(instr) : CG_IE(instr);
-    const JanetFunction *constant = NULL;
+    Janet constant = janet_wrap_nil();
     CalleeKind kind = cg_find_callee(c->def, pc, slot, &constant);
     cg_load_slot(c, RAX, slot);
+    if (kind == CALLEE_METHOD) {
+        cg_call_method(c, pc, tail, constant);
+        cg_load_slot(c, RAX, slot);
+    }
     cg_load_pc(c, RSI, pc);
-    if (kind != CALLEE_ANY) {
+    if (kind == CALLEE_CONSTANT || kind == CALLEE_SELF) {
         SlowJumps slow = { {0}, 0 };
-        cg_call_function(c, &slow, &slow, &slow, tail, kind, constant);
+        cg_call_function(c, &slow, &slow, &slow, tail, kind,
+                         kind == CALLEE_CONSTANT ? janet_unwrap_function(constant) : NULL);
         cg_slow_here(c, &slow);
         cg_load_slot(c, RAX, slot);
     }
@@ -1714,22 +1840,6 @@ static void cg_stub_return(Codegen *c) {
     cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_exit));
 }
 
-/* Map the code that connects C with compiled functions, and those to each
- * other. Unlike the functions it is never freed while the VM exists. */
-/* What to do with a key of a table or struct */
-typedef enum {
-    FIND_GET,   /* Get the value as janet_get, which is nil if there is none */
-    FIND_IN,    /* Get the value as janet_in */
-    FIND_INDEX, /* Get the value as janet_getindex */
-    FIND_NEXT,  /* Get the key that follows in iteration order, or nil */
-    FIND_PUT    /* Set the value to r11. Only for tables. */
-} FindKind;
-
-/* These include prototypes */
-static int cg_finds_value(FindKind kind) {
-    return kind == FIND_GET || kind == FIND_IN || kind == FIND_INDEX;
-}
-
 /* How to compare keys */
 typedef enum {
     MATCH_BITS,  /* Equal keys have the same bits */
@@ -1793,33 +1903,6 @@ static void cg_match_string(Codegen *c, SlowJumps *equal, Reg entry) {
     cg_slow_here(c, &differ);
 }
 
-/* Load the entries of the table or struct with its pointer and tag in rax and
- * rcx: capacity to r8, and start to r9. */
-static void cg_load_entries(Codegen *c, FindKind kind) {
-    size_t is_struct = 0;
-    if (kind != FIND_PUT) {
-        cg_cmp_imm(c, RCX, CG_TAG(JANET_TABLE));
-        is_struct = cg_jump_start(c, CC_NE);
-    }
-    cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_FIELD(JanetTable, capacity));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, RAX, CG_FIELD(JanetTable, data));
-    if (cg_finds_value(kind)) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_FIELD(JanetTable, proto));
-    if (kind != FIND_PUT) {
-        size_t done = cg_jump_start(c, CC_ALWAYS);
-        cg_jump_here(c, is_struct);
-        cg_op_rm(c, CG_MOV_LOAD, R8, RAX, CG_STRUCT_FIELD(capacity));
-        cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, R9);
-        if (cg_finds_value(kind)) cg_op_rm(c, CG_W | CG_MOV_LOAD, R10, RAX, CG_STRUCT_FIELD(proto));
-        cg_jump_here(c, done);
-    }
-}
-
-/* Load the address after the last entry to r8, given the result of cg_load_entries */
-static void cg_load_end(Codegen *c) {
-    cg_op_rx(c, CG_W | CG_LEA, R8, R8, R8, 0); /* an entry has two words */
-    cg_op_rx(c, CG_W | CG_LEA, R8, R9, R8, 3);
-}
-
 /* Return the first key after the entry in rdx, up to the end in r8 */
 static void cg_find_next(Codegen *c, MatchKind match) {
     const Reg nil = RAX, entry = RDX, end = R8;
@@ -1838,6 +1921,7 @@ static void cg_find_next(Codegen *c, MatchKind match) {
  * return from the stub. */
 static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
     SlowJumps use_c = { {0}, 0 };
+    SlowJumps missing = { {0}, 0 };
     SlowJumps found = { {0}, 0 };
     const Reg nil = RAX, table = RCX, entry = RDX, key = RSI, hash = RDI, end = R8, start = R9;
     const Reg proto = R10, depth = R11; /* cg_finds_value */
@@ -1853,8 +1937,9 @@ static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
     cg_load_entries(c, kind);
     if (kind == FIND_PUT) cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, table);
 
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
     cg_op_rr(c, CG_TEST, R8, R8);
-    cg_slow_if(c, &use_c, CC_E);
+    cg_slow_if(c, cg_finds_value(kind) ? &missing : &use_c, CC_E);
     if (match == MATCH_ZERO) {
         cg_op_rr(c, CG_W | CG_MOV_STORE, start, entry);
     } else {
@@ -1864,7 +1949,6 @@ static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
         cg_op_rx(c, CG_W | CG_LEA, entry, start, entry, 3);
     }
     cg_load_end(c);
-    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
 
     /* Unused entries have a nil key, and a value of false if they were deleted.
      * The search only ends at an entry that was never in use. */
@@ -1874,7 +1958,7 @@ static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
     cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, key));
     size_t used = cg_jump_start(c, CC_NE);
     cg_op_rm(c, CG_W | CG_CMP, nil, entry, CG_FIELD(JanetKV, value));
-    size_t missing = cg_jump_start(c, CC_E);
+    cg_slow_if(c, &missing, CC_E);
     size_t deleted = cg_jump_start(c, CC_ALWAYS);
     cg_jump_here(c, used);
     if (match == MATCH_ZERO) {
@@ -1897,7 +1981,7 @@ static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
     cg_mov_imm64(c, start, 0);
     cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), probe);
 
-    cg_jump_here(c, missing);
+    cg_slow_here(c, &missing);
     if (cg_finds_value(kind)) {
         cg_op_rr(c, CG_W | CG_TEST, proto, proto);
         size_t no_proto = cg_jump_start(c, CC_E);
@@ -2130,6 +2214,8 @@ static void cg_stub_find(Codegen *c, FindKind kind) {
     cg_find_return(c, MATCH_BITS, 1);
 }
 
+/* Map the code that connects C with compiled functions, and those to each
+ * other. Unlike the functions it is never freed while the VM exists. */
 static int cg_ensure_stubs(void) {
     if (janet_vm.codegen_stubs) return 1;
     janet_assert(CG_STRING_FIELD(length) == -8 && CG_STRING_FIELD(hash) == -4, "unexpected layout of strings");

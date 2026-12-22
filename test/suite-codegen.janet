@@ -377,6 +377,53 @@
 (check-same '(fn [f & args] (def x (f ;args)) [x]) [@{}] [{}] [[1]] [@{:a 1} :a :b] [:a] [[1 2] 0 1])
 (check-same '(fn [t] (var s 0) (for i 0 50 (+= s (t :x) (t i) ([1 2] (% i 2)))) s) [(tabseq [k :in [:x ;(range 50)]] k 1.5)])
 (check-same '(fn [o] (var s 0) (for i 0 50 (+= s (:add o i 1))) s) ;(take 3 method-calls))
+# Methods that change between calls from the same place
+(def method-changes
+  ~(fn [steps]
+     (def [a b c d] (map |(codegen/compile (fn method [self & xs] [$ (length self) ;xs])) [:a :b :c :d]))
+     (def [one two] (map |(codegen/compile (fn [self x] [$ x])) [:one :two]))
+     (def base @{:m a :other b}) (def class (table/setproto @{} base)) (def object (table/setproto @{} class))
+     (def struct-object (struct/with-proto {:m one} :x 1))
+     (def log @[])
+     (defn call [o x] (def r (:m o x)) r)
+     (defn tail [o x] (:m o x))
+     # Leaves out the address in messages
+     (defn result [f o x] (def [ok r] (protect (f o x))) (if ok r (first (string/split "<" r))))
+     (each step steps
+       (case step
+         0 (put class :m one) 1 (put object :m two) 2 (put object :m nil) 3 (put class :m nil) 4 (put base :m c)
+         5 (table/setproto object base) 6 (table/setproto object class) 7 (put base :m nil) 8 (put base :m d)
+         9 (for i 0 40 (put class i i)) 10 (table/clear class) 11 (put object :m :x) 12 (table/setproto object nil)
+         13 (for i 0 9 (put object [i] i)) 14 (put object :m table/rawget) 15 (gccollect) 16 (put base :m two))
+       (each o [object class struct-object {:m b} (table/setproto @{} object)]
+         (array/push log (result call o step) (result tail o 1))))
+     log))
+(def change-rng (math/rng 5))
+(check-same method-changes [(range 17)] [[1 2 0 2 3 2 7 2 8 2]]
+            ;(seq [_ :range [0 40]] [(seq [_ :range [0 25]] (math/rng-int change-rng 17))]))
+# Search past the end of the entries, for each position of the name
+(each name [:m :a :b :c :d :e :f :g]
+  (check-same ~(fn [o] [(,name o) (do (def x (,name o)) x)])
+              ;(seq [n :range [0 20] own :in [true false]]
+                 (def o (tabseq [i :range [0 n]] (keyword "k" i) i))
+                 (def f (codegen/compile (fn [self] [n (length self)])))
+                 (if own (put o name f) (table/setproto o @{name f :z 1}))
+                 [o])))
+(let [loop-a @{} loop-b (table/setproto @{:x 1} loop-a)]
+  (table/setproto loop-a loop-b)
+  (check-same '(fn [o] (def x (:m o)) x) [loop-a] [loop-b]))
+(each depth [1 2 198 199 200 201 202]
+  (def f (codegen/compile (fn [self] :found)))
+  (check-same '(fn [o] (def x (:m o)) x) [(reduce (fn [o _] (table/setproto @{} o)) @{:m f} (range depth))]
+              [(reduce (fn [o i] (table/setproto @{i i} o)) @{:m f} (range depth))]))
+# The name is only known on one of the paths to the call
+(check-same '(fn [o x] (def y ((if x x :get-x) o)) y)
+            ;(seq [o :in (map first method-calls) x :in [nil :fail :add length get]] [o x]))
+(check-same '(fn [& args] (def x (:get-x ;args)) x) [] ;method-calls)
+# The object of the previous call is still on the stack
+(check-same '(fn [o & none] (def x (:m o)) (def y (:m ;none)) [x y])
+            [@{:m (codegen/compile (fn [&opt self] (if self :object)))}])
+
 (check-same '(do (defn walk [t n] (if (= n 0) (t :x) (walk t (- n 1)))) (fn [t] [(walk t 5) (walk t 0)])) [@{:x 1}] [{:x 1}])
 (each form ['(fn data-call [d] (def x (d 5)) x) '(fn data-call [d] (d 5)) '(fn data-call [d] (:missing d))]
   (def f (codegen/compile (eval form)))
