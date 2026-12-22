@@ -463,6 +463,128 @@
                        [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
   (assert (deep= ;results) "stack limit with data"))
 
+# C functions that are called by inlined functions
+(defn describe-frames [stack] (map |(put $ :locals nil) stack)) # Which have generated names
+(defn describe-stack [f] (mask-addresses (string/format "%n" (describe-frames (debug/stack f)))))
+(def native-functions
+  '[(fn callee [x] (math/floor (/ x 2)))
+    (fn callee [x] (def y (math/floor (/ x 2))) (+ y x))
+    (fn callee [x] (string x ":" 1 "a" [x] nil))
+    (fn callee [x] (def a (array x x)) (def b (array/push a [x 1])) [b a])
+    (fn callee [x] (if (= x 3) (type x) (do (var y 1) (set y (tuple x y)) y)))
+    (fn callee [x] (def y [x]) (if (= 0 (% x 100)) (gccollect)) [y x])
+    (fn callee [x] (def y (length (debug/stack (fiber/current)))) (if (< x 5) [y (length (string/format "%n" (debug/stack (fiber/current))))] y))
+    (fn callee [x] (def y (string/replace-all "a" (fn [a] (if (= 0 (% x 100)) (gccollect)) (string a x)) "abca")) [y x])
+    (fn callee [x] (os/getenv "JANET_NO_SUCH_VARIABLE"))
+    # More slots than its callers have, so that these overlap when a tail call moves them
+    (fn callee [x] (def [a b c d] [(+ x 1) (+ x 2) (+ x 3) (+ x 4)]) (def e (+ x 5)) (def y (string x a)) [a b c d e y])
+    (fn callee [x] (def a (+ x 1)) (def b (+ x 2)) (def c (+ x 3)) (def d (+ x 4)) (def e (+ x 5)) (def f (+ x 6)) (def g (+ x 7)) (def h (+ x 8)) (def y (string x a)) (+ a (* 2 b) (* 3 c) (* 5 d) (* 7 e) (* 11 f) (* 13 g) (* 17 h)))
+    (fn callee [x] (string/repeat "a" x))])
+(def native-callers
+  '[(fn caller [f n] (def out @[]) (for i 0 n (array/push out (f i))) out)
+    (fn caller [f n] (def g (fn [y] (def z (f y)) [z y])) (def out @[]) (for i 0 n (array/push out (g i))) out)
+    (fn caller [f n] (def g (fn [y] (f y))) (def h (fn [y] (def t [y]) (g y))) (def out @[]) (for i 0 n (array/push out (h i) (g i))) out)
+    (fn caller [f n] (var a 0.5) (def out @[]) (for i 0 n (set a (* a 1.5)) (array/push out (f i) a)) out)])
+(each callee native-functions
+  (each caller native-callers
+    (check-warm caller (seq [n :in [0 1 5]] [(eval callee) n]) [(eval callee) 60])
+    (def f (eval callee))
+    (check-warm caller (seq [n :in [0 1 5]] [f n]) [f 900])))
+
+# Such as those that suspend the fiber, or change functions that are inlined
+(defn native-effects [caller-form make]
+  (map (fn [is-compiled]
+         (def env (make-env))
+         (def f (make env))
+         (def caller (eval caller-form env))
+         (when is-compiled
+           (codegen/compile caller)
+           (repeat 3 (caller f 2000 nil)))
+         [caller f env])
+       [false true]))
+(def effect-callers
+  '[(fn caller [f n g] (var s nil) (for i 0 n (set s [(f i g) i])) s)
+    (fn caller [f n g] (def h (fn [i g] (def r (f i g)) [r i])) (var s nil) (for i 0 n (set s (h i g))) s)
+    (fn caller [f n g] (def h (fn [i g] (f i g))) (def k (fn [i g] (def r (h i g)) (def q (h r nil)) [r q])) (var s nil) (for i 0 n (set s (k i g))) s)])
+(each caller-form effect-callers
+  (each f-form '[(fn callee [i g] (if g (ev/sleep 0)) [i])
+                 (fn callee [i g] (if g (ev/sleep 0) [i i]))
+                 (fn callee [i g] (def r (if g (ev/take g) 5)) [i r])]
+    (def results
+      (map (fn [[caller f]]
+             (def channel (ev/chan 10))
+             (for i 0 6 (ev/give channel i))
+             (def fib (ev/go (fiber/new (fn [] (def r (caller f 4 channel)) r) :tp) nil (def done (ev/chan 1))))
+             (ev/take done)
+             [(fiber/status fib) (fiber/last-value fib) (ev/count channel)])
+           (native-effects caller-form (fn [env] (eval f-form env)))))
+    (assert (deep= ;results) (string/format "suspends: %n" results)))
+  # All frames are there
+  (def results
+    (map (fn [[caller f]]
+           (def fib (fiber/new (fn [] (def r (caller f 1 describe-frames)) r)))
+           (mask-addresses (string/format "%n" (resume fib))))
+         (native-effects caller-form
+                         (fn [env] (eval '(fn callee [i g] (if g (g (debug/stack (fiber/current))) (do (def x [i]) (def y (type x)) [x y]))) env)))))
+  (assert (= ;results) (string/format "frames: %n" results))
+  # Breakpoints, and going on from there
+  (def results
+    (map (fn [[caller f]]
+           (def fib (fiber/new (fn [] (def r (caller f 4 f)) r) :ed))
+           (def log @[])
+           (repeat 4
+             (def value (resume fib))
+             (array/push log (fiber/status fib) value (describe-stack fib))
+             (if (= :dead (fiber/status fib)) (break)))
+           (debug/unfbreak f)
+           (map |(if (string? $) (mask-addresses $) $) log))
+         (native-effects caller-form
+                         (fn [env] (eval '(fn callee [i g] (if g (if (= i 2) (debug/fbreak g 0))) (def x [i]) (def y (type x)) [x y]) env)))))
+  (assert (deep= ;results) (string/format "breakpoints: %n" results))
+  # In the function that has the copy
+  (def length-of-caller (length ((disasm (eval caller-form)) :bytecode)))
+  (for pc 0 length-of-caller
+    (def results
+      (map (fn [[caller f]]
+             (def fib (fiber/new (fn [] (def r (caller f 4 caller)) r) :ed))
+             (def log @[])
+             (repeat 6
+               (resume fib)
+               (array/push log (fiber/status fib) (describe-stack fib))
+               (if (= :dead (fiber/status fib)) (break)))
+             (debug/unfbreak caller pc)
+             log)
+           (native-effects caller-form
+                           (fn [env] (eval ~(fn callee [i g] (if g (if (= i 1) (debug/fbreak g ,pc))) (def x [i]) x) env)))))
+    (assert (deep= ;results) (string/format "breakpoint at %d: %n" pc results)))
+  # The stack moves
+  (def results
+    (map (fn [[caller f]]
+           (seq [depth :in [0 10 100 1000]]
+             (defn deep [n] (if (= n 0) 0 (+ 1 (deep (- n 1)))))
+             (resume (fiber/new (fn [] (def r (caller f 3 (fn [_] (string (deep depth))))) r)))))
+         (native-effects caller-form
+                         (fn [env] (eval '(fn callee [i g] (def a [i 1]) (def r (if g (string/replace "x" g "axb") "")) [i a r]) env)))))
+  (assert (deep= ;results) (string/format "stack moves: %n" results))
+  (def results
+    (map (fn [[caller f]]
+           (def out @"")
+           (def value (with-dyns [*err* out *out* out] (def r (caller f 4 f)) r))
+           (untrace f)
+           [value (mask-addresses (string out))])
+         (native-effects caller-form
+                         (fn [env] (eval '(fn callee [i g] (if g (if (= i 2) (setdyn :x 1))) (def x [i]) (def y (type x)) [x y]) env)))))
+  (assert (deep= ;results) (string/format "dynamic bindings: %n" results))
+  (def results
+    (map (fn [[caller f]]
+           (seq [limit :range [10 70]]
+             (def fib (fiber/new (fn [] (def r (caller f 5 limit)) r) :e))
+             (def value (resume fib))
+             [(fiber/status fib) value (map |[($ :name) ($ :pc)] (debug/stack fib))]))
+         (native-effects caller-form
+                         (fn [env] (eval '(fn callee [i g] (if g (if (= i 2) (fiber/setmaxstack (fiber/current) g))) (def x [i]) [x]) env)))))
+  (assert (deep= ;results) (string/format "limits: %n" results)))
+
 # What inlined functions call can become known after they are inlined, or after they
 # could not be
 (defn code-size [f] (length (codegen/code f)))
@@ -568,7 +690,8 @@
       (caller f 5000 weak)
       (put weak @[] 1)
       (assert (= 1 (length weak)) "weak reference")
-      (assert (= 0 (caller f 20000 weak)) "inlined code collects garbage")))
+      # That much is more than what is in use
+      (assert (= 0 (caller f 200000 weak)) "inlined code collects garbage")))
   (gcsetinterval interval))
 (let [caller (pair '(fn caller [f n] (var s 0) (for i 0 n (set s (f i))) s))
       f (eval '(fn callee [x] [x x x x x x x x x x x x x x x x x x x x x x x x x x]))

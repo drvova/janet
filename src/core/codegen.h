@@ -110,6 +110,10 @@ void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_return(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */
 
+/* Call the C function in a slot of the current frame with the pushed arguments, and
+ * return its value */
+uint64_t janet_vm_op_native(JanetFiber *fiber, uint32_t slot);
+
 #endif
 
 /* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the

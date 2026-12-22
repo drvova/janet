@@ -1673,6 +1673,10 @@ void *janet_vm_op_return(JanetFiber *fiber, uint32_t *pc) {
     return vm_op_finish_call(fiber, value);
 }
 
+uint64_t janet_vm_op_native(JanetFiber *fiber, uint32_t slot) {
+    return vm_op_call_native(fiber, fiber->data[fiber->frame + (int32_t) slot]).u64;
+}
+
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc) {
     (void) pc;
     janet_collect();
