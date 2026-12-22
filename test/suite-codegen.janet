@@ -48,16 +48,22 @@
   (def value (resume fib))
   (string/format "%v %q" (fiber/status fib) value))
 
-(defn check-same
-  [form & arglists]
+(defn check-with
+  [prepare form & arglists]
   (def [bytecode compiled] (pair form))
   (var bad nil)
   (each args arglists
-    (def expected (outcome bytecode args))
-    (def got (outcome compiled args))
+    (def expected (outcome bytecode (map prepare args)))
+    (def got (outcome compiled (map prepare args)))
     (unless (= expected got)
       (set bad (string/format "%q with %q: expected %s, got %s" form args expected got))))
   (assert (nil? bad) (or bad (string/format "%q" form))))
+
+(def check-same (partial check-with identity))
+
+(def check-changing
+  "For functions that change their arguments"
+  (partial check-with (fn [x] (case (type x) :array (array/slice x) :table (table/clone x) :buffer (buffer x) x))))
 
 # All operators with all kinds of operands, including those that use the slow paths
 (def method-table
@@ -73,7 +79,7 @@
 (def all-singles (map tuple operands))
 
 (each op '[+ - * / div mod % band bor bxor blshift brshift brushift
-           < <= > >= = not= compare in get]
+           < <= > >= = not= cmp compare in get next]
   (check-same ~(fn [a b] (,op a b)) ;all-pairs)
   # Comparisons as conditions become part of the jump
   (check-same ~(fn [a b] (if (,op a b) :yes :no)) ;all-pairs)
@@ -88,13 +94,28 @@
              (a) (a 0) (a :a) (:+ a 1) (get a 0) (get a 200) (in a 1) (in a -1) (error a) (- a)]
   (check-same ~(fn [a] ,form) ;all-singles))
 
-(check-same '(fn [a i x] (put a i x) a)
+(check-changing '(fn [a i x] (put a i x) a)
             [@[] 0 1] [@[1 2] 1 :x] [@[1 2] 5 :x] [@[1] -1 :x] [@[1] 0.5 :x] [@[1] math/nan :x]
             [@{} :k 1] [@"abc" 1 65] [@"abc" 1 :x] [[1] 0 1] [nil 0 1] [{} 0 1])
-(check-same '(fn [a x] (put a 0 x) (put a 1 x) (put a 7 x) a)
+(check-changing '(fn [a x] (put a 0 x) (put a 1 x) (put a 7 x) a)
             [@[] 1] [@[1 2] :x] [@"a" 1] [@{} 1] [nil 1] [[1 2] 3])
 (check-same '(fn [[a b & rest] {:k k}] [a b rest k])
             [[1 2 3 4] {:k 1}] [@[] @{}] [[1] {}] [nil nil] ["abc" "abc"] [1 2])
+
+
+# Sequences
+(def seq-keys [nil 0 1 2 3 4 -1 -2 -0 0.5 math/nan math/inf 2147483646 2147483647 -2147483648 2147483648 :a "a" true])
+(check-same '(fn [ds k] (next ds k)) ;(seq [ds :in operands k :in seq-keys] [ds k]))
+(check-same '(fn [ds k] (var n nil) (for i 0 3 (set n (next ds k))) n) ;(seq [ds :in operands k :in seq-keys] [ds k]))
+(check-same '(fn [ds] (var s 0) (for i 0 3 (+= s (length ds))) s) ;all-singles)
+(check-same '(fn [a b] (var s 0) (for i 0 3 (+= s (cmp a b))) s) ;all-pairs)
+(check-same '(fn [a b] (var s 0) (for i 0 3 (+= s (cmp (+ a i) (+ b i)))) s) ;all-pairs)
+(each k seq-keys
+  (check-same ~(fn [n] (def a (array/clear (array/new-filled n :old))) (put a 0 1) (put a 1 2) (def k ,k) (var j k) (put a j :x) [(length a) a]) [0] [2] [3] [8]))
+(check-same '(fn [n] (def a @[]) (for i 0 n (put a (length a) (* i i))) a) [0] [1] [100])
+(check-changing '(fn [a] (def seen @[]) (each x a (array/push seen x) (if (< (length a) 9) (put a (length a) (length a)))) seen) [@[1 2]])
+(check-changing '(fn [a] (def seen @[]) (each x a (array/push seen x) (array/remove a 0)) seen) [@[1 2 3 4 5]])
+(check-same '(fn [f] (seq [x :in f] x)) ;(map tuple [[1 nil 3] @[] "ab" @"ab" {:a 1}]))
 
 # Arity
 (each form '[(fn f [a b] [a b]) (fn f [a &opt b] [a b]) (fn f [a & b] [a b]) (fn f [&named a b] [a b])
@@ -143,20 +164,22 @@
       (if (< (math/rng-uniform rng) 0.03)
         (pick [nil "s" :k])
         (pick [;vars ;vars 'i 'i 0 1 -1 3 0.5 100 200]))
-      (case (pick [:num :num :num :num :bit :cmp :if :call :get :len :yield])
+      (case (pick [:num :num :num :num :bit :cmp :if :call :get :len :yield :next :order])
         :num [(pick '[+ - * / + - * mod % div]) (expr (- n 1)) (expr (- n 1))]
         :bit [(pick '[band bor bxor blshift brshift brushift]) (pick '[i i 5 c]) (pick [0 1 3 'i])]
         :cmp [(pick '[< > <= >= = not=]) (expr (- n 1)) (expr (- n 1))]
         :if ['if (expr (- n 1)) (expr (- n 1)) (expr (- n 1))]
         :call ['h (expr (- n 1))]
         :get [(pick '[get get in]) 'xs (pick '[i i 0 1 (% i 2) a])]
-        :len ['length (pick '[xs a])]
+        :len ['length (pick '[xs xs a])]
+        :next ['next 'xs (pick '[nil i a c (% i 3)])]
+        :order ['cmp (expr (- n 1)) (expr (- n 1))]
         :yield ['yield (expr (- n 1))])))
   (defn statement []
     (case (pick [:set :set :set :set :when :put :loop :closure :break])
       :set ['set (pick vars) (expr 2)]
       :when ['if (expr 1) (statement) (statement)]
-      :put ['put 'xs (pick '[i i 0]) (expr 1)]
+      :put ['put 'xs (pick '[i i 0 (length xs)]) (expr 1)]
       :closure ['g (expr 1)]
       :break ['if ['= 'i 7] ['break]]
       :loop (if (>= depth 2)

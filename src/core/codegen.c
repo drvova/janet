@@ -795,7 +795,7 @@ static Effects cg_effects(const JanetFuncDef *def, uint32_t instr) {
         case JOP_SHIFT_RIGHT_UNSIGNED_IMMEDIATE:
         case JOP_COMPARE:
         case JOP_LENGTH:
-            /* Always out of line, so a guard checks the result */
+            /* Always a number, with operands that often are not */
             e.is_number = 1;
             break;
         case JOP_LOAD_INTEGER:
@@ -1084,6 +1084,64 @@ static void cg_call(Codegen *c, int32_t pc, int tail) {
              tail ? CG_FIELD(JanetVM, codegen_tailcall) : CG_FIELD(JanetVM, codegen_call));
 }
 
+/* The key after a key of an array or tuple, or nil */
+static void cg_next(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    cg_load_sequence(c, pc, CG_IB(instr), 1);
+    cg_load_slot(c, RSI, CG_IC(instr));
+    cg_mov_imm64(c, RDI, janet_wrap_nil().u64);
+    cg_mov_imm64(c, RCX, 0);
+    cg_op_rr(c, CG_W | 0x39, RDI, RSI); /* cmp rsi, rdi */
+    size_t first = cg_jump_start(c, CC_E);
+    cg_load_int(c, pc, RCX, CG_IC(instr));
+    cg_op_rm(c, CG_LEA, RCX, RCX, 1);
+    cg_jump_here(c, first);
+    cg_op_rr(c, 0x39, RDX, RCX); /* cmp ecx, edx */
+    size_t end = cg_jump_start(c, CC_AE); /* unsigned, so includes negative keys */
+    cg_store_int(c, CG_IA(instr), RCX);
+    size_t done = cg_jump_start(c, CC_ALWAYS);
+    cg_jump_here(c, end);
+    cg_store_slot(c, CG_IA(instr), RDI);
+    cg_jump_here(c, done);
+}
+
+/* Replace an item of an array, or append one if there is capacity left */
+static void cg_put(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    cg_load_slot(c, RAX, CG_IA(instr));
+    cg_split_pointer(c, RAX, RCX);
+    cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
+    cg_jump_slow(c, CC_NE, pc);
+    cg_load_int(c, pc, RCX, CG_IB(instr));
+    cg_op_rm(c, CG_CMP_LOAD, RCX, RAX, CG_FIELD(JanetArray, count));
+    size_t replace = cg_jump_start(c, CC_B);
+    cg_jump_slow(c, CC_NE, pc);
+    cg_op_rm(c, CG_CMP_LOAD, RCX, RAX, CG_FIELD(JanetArray, capacity));
+    cg_jump_slow(c, CC_AE, pc);
+    cg_op_rm(c, CG_LEA, RDX, RCX, 1);
+    cg_op_rm(c, CG_MOV_STORE, RDX, RAX, CG_FIELD(JanetArray, count));
+    cg_jump_here(c, replace);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetArray, data));
+    cg_load_slot(c, RDX, CG_IC(instr));
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, RAX, RCX, 3);
+}
+
+/* Order two numbers as -1, 0 or 1. NaN takes the slow path. */
+static void cg_order(Codegen *c, int32_t pc) {
+    static const uint8_t flags_to_int[] = {
+        0x0F, 0x97, 0xC0, /* seta al */
+        0x1C, 0x00,       /* sbb al, 0 */
+        0x0F, 0xBE, 0xC0  /* movsx eax, al */
+    };
+    uint32_t instr = c->def->bytecode[pc];
+    int lhs = cg_operand(c, pc, CG_IB(instr), 0);
+    int rhs = cg_operand(c, pc, CG_IC(instr), 1);
+    cg_op_rr(c, CG_UCOMISD, lhs, rhs);
+    cg_jump_slow(c, CC_P, pc);
+    cg_emit_bytes(c, flags_to_int, sizeof(flags_to_int));
+    cg_store_int(c, CG_IA(instr), RAX);
+}
+
 static void cg_compile_instruction(Codegen *c, int32_t pc) {
     JanetFuncDef *def = c->def;
     uint32_t instr = def->bytecode[pc];
@@ -1286,10 +1344,17 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_store_slot(c, CG_IA(instr), RAX);
             break;
         case JOP_PUT:
-            cg_load_sequence(c, pc, CG_IA(instr), 0);
-            cg_load_index(c, pc, CG_IB(instr));
-            cg_load_slot(c, RDX, CG_IC(instr));
-            cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, RAX, RCX, 3);
+            cg_put(c, pc);
+            break;
+        case JOP_NEXT:
+            cg_next(c, pc);
+            break;
+        case JOP_LENGTH:
+            cg_load_sequence(c, pc, CG_IE(instr), 1);
+            cg_store_int(c, CG_IA(instr), RDX);
+            break;
+        case JOP_COMPARE:
+            cg_order(c, pc);
             break;
         case JOP_PUT_INDEX:
             cg_load_sequence(c, pc, CG_IA(instr), 0);
