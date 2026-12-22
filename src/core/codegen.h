@@ -57,6 +57,8 @@ int janet_codegen_compile(JanetFuncDef *def);
 
 /* Set in the gc flags of a funcdef once it was called with automatic compilation */
 #define JANET_FUNCDEF_GCFLAG_CALLED (1 << 16)
+/* Set while a funcdef is being compiled */
+#define JANET_FUNCDEF_GCFLAG_COMPILING (1 << 17)
 
 /* Make the interpreter run def until the next janet_codegen_compile. The code
  * is kept because it may be running at the moment. */

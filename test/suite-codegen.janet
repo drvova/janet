@@ -308,6 +308,75 @@
       (def [want got] (map |(string/format "%n" (failure $ ;(copy))) [bytecode compiled]))
       (assert (= ;(map mask-addresses [want got])) (string/format "%n with %n:\n%s\n%s" caller args want got)))))
 
+# Inlined functions that call each other, both with regular and with tail calls
+# Only definitions at the top level are constants, which is what inlining needs
+(def nested-functions
+  (let [env (make-env)]
+    (map |(eval $ env)
+         '[(defn leaf [x y] (def a (+ x 1)) (if (= x 5) (error [:leaf x]) (- a y)))
+           (defn regular [x y] (var kept nil) (if (> y 1) (set kept y)) (def z (leaf x y)) (def [p] [kept]) (+ z (if kept kept 0)))
+           (defn plain [x y] (var kept nil) (if (> y 1) (set kept y)) (def z (leaf x y)) (+ z (leaf z x) (if kept kept 0)))
+           (defn swapped [x y] (leaf y x))
+           (defn wrapper [x y] (def t (* x 2)) (swapped t y))
+           (defn deep [x y] (def u (wrapper x y)) (def v (plain u y)) (wrapper v u))
+           (defn partial [x y] (if (= y 3) (string x y) (swapped x y)))
+           (defn sometimes [x y] (var z 0) (if (= y 1) (set z (leaf x y))) (+ z (leaf x y)))
+           (defn late [x y] (if (= x 5) (error x)) (def a (+ x 1)) (def b (* a y)) (- b a))
+           (defn twice [x y] (def z (late 1 2)) (+ z (late x y)))
+           (defn many [x y] (deep (deep x y) (deep y x)))])))
+(each f (filter |(not (index-of ($ :name) ["leaf" "late"])) (map disasm nested-functions))
+  (assert (find |(= (first $) 'ldc) (f :bytecode)) "calls a constant function"))
+(def nested-arguments (seq [x :in [0 1 2 4 5 6 nil :a] y :in [0 1 2 3 5 6 nil "s"]] [x y]))
+(each f nested-functions
+  (check-same ~(fn [x y] (def z (,f x y)) [x z y]) ;nested-arguments)
+  (check-same ~(fn [n y] (var s 0) (for i 0 n (def r (,f (% i 4) y)) (if (number? r) (+= s r))) s) [0 0] [30 0] [30 1] [30 3])
+  (def [bytecode compiled] (pair ~(fn caller [x y] (def a [x]) (def b (,f x y)) [a b])))
+  (each args nested-arguments
+    (def [want got] (map |(mask-addresses (string/format "%n" (failure $ ;args))) [bytecode compiled]))
+    (assert (= want got) (string/format "%n with %n:\n%s\n%s" f args want got)))
+  (def traces
+    (map (fn [g] (seq [limit :range [0 120 3]]
+                   (def fib (fiber/new (fn [] (def r (g 1 2)) r) :e))
+                   (fiber/setmaxstack fib limit)
+                   (def result (resume fib))
+                   (string/format "%n %n" result (map |[($ :name) ($ :pc) ($ :tail)] (debug/stack fib))))) [bytecode compiled]))
+  (assert (deep= ;(map |(map mask-addresses $) traces)) "stack limit in nested calls"))
+# Functions that call each other, and chains that are longer than the limits
+(let [ping-pong '(do
+                   (var pong nil)
+                   (def table-of-functions @[])
+                   (defn ping [n] (if (< n 1) :done ((in table-of-functions 0) (- n 1))))
+                   (array/push table-of-functions (fn pong [n] (if (< n 1) :pong (ping (- n 1)))))
+                   (fn [n] (def r (ping n)) r))]
+  (check-same ping-pong [0] [1] [10] [11]))
+(def cyclic-source
+  {:arity 1 :min-arity 1 :max-arity 1 :slotcount 4
+   :bytecode '@[(ltim 1 0 1) (jmpno 1 2) (ret 0) (subim 2 0 1) (push 2) (ldc 3 0) (tcall 3)]})
+(defn cycle []
+  # The constants of a function can only refer to an earlier one, so go through an array
+  (def link @[nil])
+  (def first-function (asm (merge cyclic-source {:constants [(fn [n] (if-let [f (in link 0)] (f n) n))]})))
+  (def second-function (asm (merge cyclic-source {:constants [first-function]})))
+  (put link 0 second-function)
+  second-function)
+(check-same ~(fn [n] (def r (,(cycle) n)) r) [0] [1] [2] [50])
+(var chain (eval '(fn link [x] (+ x 1))))
+(for i 0 60 (set chain (eval (if (even? i) ~(fn link [x] (,chain x)) ~(fn link [x] (def y (,chain x)) (+ y 1))))))
+(check-same ~(fn [x] (def y (,chain x)) y) [1] [:a])
+(let [inner (eval '(fn inner [x] (+ x 1)))
+      outer (eval ~(fn outer [x] (def y (,inner x)) (* y 2)))
+      caller (codegen/compile (eval ~(fn [x] (def y (,outer x)) y)))
+      out @""]
+  (assert (= 6 (caller 2)) "nested")
+  (with-dyns [:err out :out out] (root-trace inner) (caller 2) (untrace inner))
+  (assert (string/find "inner" out) "traced nested function")
+  (def fib (fiber/new (fn [] (caller 2)) :d))
+  (debug/fbreak inner 0)
+  (resume fib)
+  (assert (deep= ["inner" "outer"] (tuple ;(map |($ :name) (take 2 (debug/stack fib))))) "breakpoint in nested function")
+  (debug/unfbreak inner 0)
+  (assert (= 6 (resume fib)) "continue after nested breakpoint"))
+
 # What a call checks can change at any time
 (let [f (fn small [x] (+ x 1))
       caller (codegen/compile (eval ~(fn [x] (def y (,f x)) y)))

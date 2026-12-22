@@ -163,6 +163,7 @@ struct JanetVM {
 
     /* Machine code generation. The stubs are mapped upon first use. */
     int codegen_auto; /* Compile functions when they are called */
+    int codegen_depth; /* Number of functions being compiled */
     void *codegen_stubs;
     size_t codegen_stubs_size;
     void *codegen_exit;

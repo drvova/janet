@@ -2077,6 +2077,7 @@ int janet_init(void) {
 
     /* Machine code */
     janet_vm.codegen_auto = 0;
+    janet_vm.codegen_depth = 0;
     janet_vm.codegen_stubs = NULL;
 
     /* Initialize registry */
