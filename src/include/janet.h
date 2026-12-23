@@ -1190,6 +1190,8 @@ struct JanetFuncDef {
 
     JanetMachineCode *machine_code; /* NULL if only interpreted */
     uint32_t interpreted; /* Calls and passes through loops with automatic compilation */
+    uint32_t unloaded; /* For functions of the core library that have not been used yet. All arrays,
+                        * their lengths, name and source are only set once this is 0. */
 };
 
 /* A function environment */

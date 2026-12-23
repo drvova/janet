@@ -360,4 +360,122 @@ neldb\0\0\0\xD8\x05printG\x01\0\xDE\xDE\xDE'\x03\0marshal_tes/\x02
   (assert (buffer? (f marshaller))
           "marshal live-fiber closure with no closure bitset"))
 
+# Damaged function definitions
+(do
+  (def bytes (string (marshal (fn named [x &named p1 p2] (fn [] [x p1 p2 "constant" :key])) m-lookup)))
+  (var accepted 0)
+  (for i 0 (length bytes)
+    (when (first (protect (unmarshal (string/slice bytes 0 i) um-lookup))) (++ accepted)))
+  (assert (zero? accepted) "truncated function")
+  (each value [0 127 128 191 200 215 218 220 233 255]
+    (for i 0 (length bytes)
+      (def damaged (buffer bytes))
+      (put damaged i value)
+      (protect (unmarshal damaged um-lookup))))
+  (gccollect)
+  (assert (deep= (disasm (unmarshal bytes um-lookup)) (disasm (unmarshal bytes um-lookup))) "undamaged function")
+  (assert-error "function definition without a body" (unmarshal "\xD7\0\xE9\0\x01\0\0\0\0"))
+  (assert-error "invalid bytecode" (unmarshal "\xD7\0\0\x01\0\0\0\0\x01\x7F\0\0\0")))
+
+# Function definitions of the core library are loaded when they are first used, which is a
+# different thing in each of these. Only a new process starts without any, as a new thread
+# gets copies of what it refers to.
+(def janet (dyn *executable*))
+(def run (filter next (string/split " " (os/getenv "SUBRUN" ""))))
+
+(defn in-new-process
+  "Evaluate forms with functions that has all functions of the core library, and return what is printed"
+  [& forms]
+  (def code
+    ~(do
+       (def functions
+         (let [seen @{}]
+           (defn visit [x]
+             (unless (or (nil? x) (seen x))
+               (put seen x true)
+               (case (type x)
+                 :table (eachp [k v] x (visit k) (visit v))
+                 :struct (eachp [k v] x (visit k) (visit v))
+                 :array (each v x (visit v))
+                 :tuple (each v x (visit v)))))
+           (visit root-env)
+           (filter function? (keys seen))))
+       ,;forms))
+  (def proc (os/spawn [;run janet "-e" (string/format "%j" code)] :p {:out :pipe}))
+  (def output (:read (proc :out) :all))
+  (assert (zero? (os/proc-wait proc)) (string/format "exit code of %q" forms))
+  (string output))
+
+(def contents
+  '(do
+     (def lookup (invert (env-lookup root-env)))
+     (loop [value :keys (table/clone lookup) :when (function? value)] (put lookup value nil))
+     (each line (sorted (seq [f :in functions] (string f " " (hash (string (marshal f lookup))))))
+       (print (string/replace-all "0x" "" (if (string/find "0x" line) "anonymous" line))))))
+
+(unless (= (os/which) :windows)
+  (def expected (in-new-process contents))
+  (assert (< 250 (length (string/split "\n" expected))) "core functions")
+  (defn check-first-use [form message]
+    (assert (= expected (in-new-process form '(gccollect) contents)) message))
+  (check-first-use '(each f functions (string f)) "describe core functions")
+  (when (get root-env 'disasm)
+    (check-first-use '(each f functions (disasm f)) "disassemble core functions")
+    (check-first-use '(each f functions (disasm f :constants)) "constants of core functions"))
+  (check-first-use '(each f functions (debug/unfbreak f 0)) "breakpoints in core functions")
+  (check-first-use '(protect (debug/unbreak "boot.janet" 1000 0)) "find core functions by source")
+  (check-first-use '(each f functions (protect (codegen/compile f))) "compile core functions")
+  (check-first-use '(each f (reverse functions) (protect (codegen/compile f))) "compile core functions in another order")
+
+  # A closure in module/paths has a definition that is a part of the one of this function
+  (check-first-use '(protect (codegen/compile module/add-file-extension)) "compile module/add-file-extension")
+
+  (defn check [output & forms]
+    (assert (= (string output "\n") (in-new-process ;forms)) (string/format "%q" forms)))
+  (check "<function sum>" '(print sum))
+  (check 1
+         '(def lints @[])
+         '(compile '(fn [] (dofile "file" :exit true :unknown true)) (make-env) "file" lints)
+         '(print (length lints)))
+  (when (get root-env 'disasm)
+    (check "sum" '(print (disasm sum :name)))
+    (when-let [{:source source :sourcemap [[line column]]} (disasm sum)]
+      (check "debug"
+             ~(debug/break ,source ,line ,column)
+             '(def f (fiber/new (fn [] (sum [1 2 3])) :d))
+             '(resume f)
+             '(print (fiber/status f)))))
+  (check "1234" '(gccollect) '(print ;(mapcat identity (partition 2 [1 2 3 4]))))
+  (check 6 '(def f (fiber/new sum)) '(gccollect) '(print (resume f [1 2 3])))
+  (check 6
+         '(defn create [f] (fiber/new f))
+         '(protect (codegen/compile create))
+         '(repeat 10 (create (fn [])))
+         '(gccollect) # Leaves stacks to use again
+         '(print (resume (create sum) [1 2 3])))
+  (check 24
+         '(defn call [x] (product x))
+         '(protect (codegen/compile call))
+         '(print (call [2 3 4])))
+  # One of these calls is sampled to find out what gets called
+  (check "@[true false false true 4 2 3 false true]"
+         '(defn call [f x] (f x))
+         '(protect (codegen/compile call))
+         '(repeat 508 (call (fn [x] x) 1))
+         '(def results (seq [f :in [pos? neg? zero? odd? inc dec identity even? number?]] (call f 3)))
+         '(repeat 2000 (each f [pos? neg? zero? odd? inc dec identity even? number?] (call f 3)))
+         '(print (string/format "%j" results)))
+  (check "debug 6"
+         '(debug/fbreak sum)
+         '(def f (fiber/new (fn [] (sum [1 2 3])) :d))
+         '(resume f)
+         '(prin (fiber/status f) " ")
+         '(debug/unfbreak sum)
+         '(print (resume f)))
+  (check "truefalse"
+         '(def env (put (make-env) *optimize* 2))
+         '(def f ((compile '(fn [x] (even? x)) env)))
+         '(print (f 2) (f 3)))
+  (check "trace (sum @[1 2])" '(setdyn *err* stdout) '(trace sum) '(sum @[1 2])))
+
 (end-suite)

@@ -1412,12 +1412,7 @@ JanetTable *janet_core_env(JanetTable *replacements) {
     const void *previous = janet_vm.blocks;
 
     /* Unmarshal bytecode */
-    Janet marsh_out = janet_unmarshal(
-                          janet_core_image,
-                          janet_core_image_size,
-                          0,
-                          dict,
-                          NULL);
+    Janet marsh_out = janet_unmarshal_core(janet_core_image, janet_core_image_size, dict);
 
     /* Memoize */
     janet_gcroot(marsh_out);

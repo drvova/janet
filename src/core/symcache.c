@@ -38,7 +38,7 @@
 
 /* Initialize the cache (allocate cache memory) */
 void janet_symcache_init() {
-    janet_vm.cache_capacity = 1024;
+    janet_vm.cache_capacity = 4096;
     janet_vm.cache = janet_calloc(1, (size_t) janet_vm.cache_capacity * sizeof(const uint8_t *));
     if (NULL == janet_vm.cache) {
         JANET_OUT_OF_MEMORY;

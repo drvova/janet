@@ -211,6 +211,7 @@ void janet_to_string_b(JanetBuffer *buffer, Janet x) {
                 janet_buffer_push_cstring(buffer, "<incomplete function>");
                 break;
             }
+            janet_funcdef_load(def);
             if (def->name) {
                 const uint8_t *n = def->name;
                 janet_buffer_push_cstring(buffer, "<function ");

@@ -155,6 +155,14 @@ struct JanetVM {
     /* Cache the core environment */
     JanetTable *core_env;
 
+    /* What function definitions of the core library that are not loaded yet can refer to */
+    const uint8_t *core_bodies;
+    const uint8_t *core_image_end;
+    Janet *core_values;
+    int32_t core_value_count;
+    JanetFuncDef **core_defs;
+    int32_t core_def_count;
+
     /* How many VM stacks have been entered */
     int stackn;
 

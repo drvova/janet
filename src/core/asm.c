@@ -1058,6 +1058,7 @@ static Janet janet_disasm_defs(JanetFuncDef *def) {
 }
 
 Janet janet_disasm(JanetFuncDef *def) {
+    janet_funcdef_load(def);
     JanetTable *ret = janet_table(10);
     janet_table_put(ret, janet_ckeywordv("arity"), janet_disasm_arity(def));
     janet_table_put(ret, janet_ckeywordv("min-arity"), janet_disasm_min_arity(def));
@@ -1124,6 +1125,7 @@ JANET_CORE_FN(cfun_disasm,
     JanetFunction *f = janet_getfunction(argv, 0);
     if (argc == 2) {
         JanetKeyword kw = janet_getkeyword(argv, 1);
+        janet_funcdef_load(f->def);
         if (!janet_cstrcmp(kw, "arity")) return janet_disasm_arity(f->def);
         if (!janet_cstrcmp(kw, "min-arity")) return janet_disasm_min_arity(f->def);
         if (!janet_cstrcmp(kw, "max-arity")) return janet_disasm_max_arity(f->def);

@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers, and use integers as indices without
   checking them again. Pointers to the arrays that a loop uses most are kept in registers, too.
   Patterns from `peg/compile` can be compiled as well.
+- Start faster by loading functions of the core library when they are first used. C code that reads the
+  definition of a function from the core library finds it empty until then, see `JanetFuncDef`.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
 - Make `string/format` faster, above all for `%s` with a width or precision and text between the values.

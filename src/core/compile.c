@@ -618,12 +618,13 @@ static int function_can_inline(JanetFopts opts, JanetFunction *func, JanetSlot *
     /* TODO - hoist this check to a flag on the func def */
     if (opts.compiler->optimize < 2) return 0;
     if (def->environments_length) return 0;
-    if (def->defs_length) return 0;
     if (def->slotcount > 32) return 0;
-    if (def->bytecode_length > 40) return 0;
     if (def->flags & (JANET_FUNCDEF_FLAG_NAMEDARGS | JANET_FUNCDEF_FLAG_STRUCTARG | JANET_FUNCDEF_FLAG_VARARG)) return 0;
     if (janet_v_count(slots) != def->min_arity) return 0; /* TODO - optional arguments */
     if (janet_v_count(slots) != def->max_arity) return 0;
+    janet_funcdef_load(def);
+    if (def->defs_length) return 0;
+    if (def->bytecode_length > 40) return 0;
     /* Check for JOP_LOAD_SELF */
     for (int32_t i = 0; i < def->bytecode_length; i++) {
         if ((def->bytecode[i] & 0x7F) == JOP_LOAD_SELF) return 0;
@@ -760,6 +761,7 @@ static JanetSlot janetc_call(JanetFopts opts, JanetSlot *slots, JanetSlot fun, c
                                              "odd number of named arguments to `&keys` function %v", fun.constant);
                             }
                         }
+                        if (namedarg) janet_funcdef_load(f->def);
                         if (namedarg && f->def->named_args_count > 0) {
                             /* For each argument passed in, check if it is one of the used named arguments
                              * by checking the list defined in the function def. If not, raise a normal compiler

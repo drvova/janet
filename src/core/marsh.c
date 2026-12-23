@@ -38,6 +38,9 @@ typedef struct {
     JanetFuncDef **seen_defs;
     int32_t nextid;
     int maybe_cycles;
+    int is_core; /* Only write headers of function definitions */
+    int is_body; /* In a function definition of the core library, which can only refer to what
+                  * was marshalled before all of them, as they are loaded in any order. */
 } MarshalState;
 
 /* Lead bytes in marshaling protocol */
@@ -77,6 +80,8 @@ enum {
     LB_TABLE_WEAKV_PROTO, /* 230 */
     LB_TABLE_WEAKKV_PROTO, /* 231 */
     LB_ARRAY_WEAK, /* 232 */
+    LB_FUNCDEF_HEADER = 233 /* Only in the core library. The same value in all configurations, as
+                             * the interpreter that creates the image can have another one. */
 } LeadBytes;
 
 /* Helper to look inside an entry in an environment */
@@ -256,9 +261,12 @@ static void janet_marshal_u32s(MarshalState *st, const uint32_t *u32s, int32_t n
     }
 }
 
+static void marshal_def_body(MarshalState *st, JanetFuncDef *def, int flags);
+
 /* Marshal a function def */
 static void marshal_one_def(MarshalState *st, JanetFuncDef *def, int flags) {
     MARSH_STACKCHECK;
+    janet_funcdef_load(def);
     for (int32_t i = 0; i < janet_v_count(st->seen_defs); i++) {
         if (st->seen_defs[i] == def) {
             pushbyte(st, LB_FUNCDEF_REF);
@@ -267,8 +275,22 @@ static void marshal_one_def(MarshalState *st, JanetFuncDef *def, int flags) {
         }
     }
     /* Add to lookup */
-    janet_v_push(st->seen_defs, def);
+    if (!st->is_body) janet_v_push(st->seen_defs, def);
 
+    if (st->is_core && !st->is_body) {
+        pushbyte(st, LB_FUNCDEF_HEADER);
+        pushint(st, def->flags);
+        pushint(st, def->slotcount);
+        pushint(st, def->arity);
+        pushint(st, def->min_arity);
+        pushint(st, def->max_arity);
+        pushint(st, def->environments_length);
+    } else {
+        marshal_def_body(st, def, flags);
+    }
+}
+
+static void marshal_def_body(MarshalState *st, JanetFuncDef *def, int flags) {
     pushint(st, def->flags);
     pushint(st, def->slotcount);
     pushint(st, def->arity);
@@ -414,7 +436,7 @@ void janet_marshal_janet(JanetMarshalContext *ctx, Janet x) {
 
 #ifdef JANET_MARSHAL_DEBUG
 #define MARK_SEEN() \
-    do { if (st->maybe_cycles) { \
+    do { if (st->maybe_cycles && !st->is_body) { \
         Janet _check = janet_table_get(&st->seen, x); \
         if (!janet_checktype(_check, JANET_NIL)) janet_eprintf("double MARK_SEEN on %v\n", x); \
         janet_eprintf("made reference %d (%t) to %v\n", st->nextid, x, x); \
@@ -422,7 +444,7 @@ void janet_marshal_janet(JanetMarshalContext *ctx, Janet x) {
     } } while (0)
 #else
 #define MARK_SEEN() \
-    do { if (st->maybe_cycles) { \
+    do { if (st->maybe_cycles && !st->is_body) { \
         janet_table_put(&st->seen, x, janet_wrap_integer(st->nextid++)); \
     } } while (0)
 #endif
@@ -464,6 +486,10 @@ static void marshal_one_abstract(MarshalState *st, Janet x, int flags) {
         janet_panicf("cannot marshal %p", x);
     }
 }
+
+/* What the function definitions of the core library can contain without sharing it */
+#define JANET_CORE_BODY_TYPES (JANET_TFLAG_NIL | JANET_TFLAG_BOOLEAN | JANET_TFLAG_NUMBER | \
+                               JANET_TFLAG_STRING | JANET_TFLAG_SYMBOL | JANET_TFLAG_KEYWORD)
 
 /* The main body of the marshaling function. Is the main
  * entry point for the mutually recursive functions. */
@@ -513,6 +539,10 @@ static void marshal_one(MarshalState *st, Janet x, int flags) {
                 return;
             }
         }
+    }
+
+    if (st->is_body && !janet_checktypes(x, JANET_CORE_BODY_TYPES)) {
+        janet_panicf("cannot marshal %v in a function of the core library", x);
     }
 
     /* Reference types */
@@ -701,12 +731,80 @@ void janet_marshal(
     st.seen_envs = NULL;
     st.rreg = rreg;
     st.maybe_cycles = !(flags & JANET_MARSHAL_NO_CYCLES);
+    st.is_core = 0;
+    st.is_body = 0;
     janet_table_init(&st.seen, 0);
     marshal_one(&st, x, flags);
     janet_table_deinit(&st.seen);
     janet_v_free(st.seen_envs);
     janet_v_free(st.seen_defs);
 }
+
+#ifdef JANET_BOOTSTRAP
+
+/* Marshal everything that the body of a function definition refers to, and can not contain.
+ * Returns the number of values. */
+static int32_t marshal_core_shared(MarshalState *st, JanetFuncDef *def) {
+    int32_t count = 0;
+    if (def->source) {
+        marshal_one(st, janet_wrap_string(def->source), 0);
+        count++;
+    }
+    for (int32_t i = 0; i < def->constants_length; i++) {
+        if (janet_checktypes(def->constants[i], JANET_CORE_BODY_TYPES)) continue;
+        marshal_one(st, def->constants[i], 0);
+        count++;
+    }
+    for (int32_t i = 0; i < def->defs_length; i++) count += marshal_core_shared(st, def->defs[i]);
+    return count;
+}
+
+/* Marshal the environment of the core library. The image contains
+ *
+ * - the environment, with only the headers of function definitions,
+ * - the number of values that their bodies share, and these values,
+ * - the offset of the body of each definition in what follows, with 4 bytes each,
+ * - the bodies, in the order of the headers. */
+JANET_CORE_FN(cfun_boot_marshal,
+              "(boot/marshal env rev-lookup)",
+              "Marshal the core library.") {
+    janet_fixarity(argc, 2);
+    MarshalState st;
+    memset(&st, 0, sizeof(st));
+    JanetBuffer *image = janet_buffer(0);
+    JanetBuffer *shared = janet_buffer(0);
+    JanetBuffer *bodies = janet_buffer(0);
+    st.rreg = janet_gettable(argv, 1);
+    st.maybe_cycles = 1;
+    st.is_core = 1;
+    janet_table_init(&st.seen, 0);
+    st.buf = image;
+    marshal_one(&st, argv[0], 0);
+
+    /* This can find more definitions */
+    int32_t shared_count = 0;
+    st.buf = shared;
+    for (int32_t i = 0; i < janet_v_count(st.seen_defs); i++) shared_count += marshal_core_shared(&st, st.seen_defs[i]);
+    st.buf = image;
+    pushint(&st, shared_count);
+    janet_buffer_push_bytes(image, shared->data, shared->count);
+
+    st.is_body = 1;
+    for (int32_t i = 0; i < janet_v_count(st.seen_defs); i++) {
+        uint32_t offset = (uint32_t) bodies->count;
+        st.buf = image;
+        janet_marshal_u32s(&st, &offset, 1);
+        st.buf = bodies;
+        marshal_def_body(&st, st.seen_defs[i], 0);
+    }
+    janet_buffer_push_bytes(image, bodies->data, bodies->count);
+    janet_table_deinit(&st.seen);
+    janet_v_free(st.seen_envs);
+    janet_v_free(st.seen_defs);
+    return janet_wrap_buffer(image);
+}
+
+#endif
 
 typedef struct {
     jmp_buf err;
@@ -716,14 +814,16 @@ typedef struct {
     JanetFuncDef **lookup_defs;
     const uint8_t *start;
     const uint8_t *end;
+    int is_core;
+    int is_body; /* References are to janet_vm.core_values and janet_vm.core_defs */
 } UnmarshalState;
 
 #define MARSH_EOS(st, data) do { \
     if ((data) >= (st)->end) janet_panic("unexpected end of source");\
 } while (0)
 
-/* Helper to read a 32 bit integer from an unmarshal state */
-static int32_t readint(UnmarshalState *st, const uint8_t **atdata) {
+/* Read an integer of any size, or panic */
+static JANET_NO_INLINE int32_t readint_slow(UnmarshalState *st, const uint8_t **atdata) {
     const uint8_t *data = *atdata;
     int32_t ret;
     MARSH_EOS(st, data);
@@ -754,8 +854,16 @@ static int32_t readint(UnmarshalState *st, const uint8_t **atdata) {
     return ret;
 }
 
+/* Helper to read a 32 bit integer from an unmarshal state. Most take a single byte. */
+static inline int32_t readint(UnmarshalState *st, const uint8_t **atdata) {
+    const uint8_t *data = *atdata;
+    if (data >= st->end || *data >= 128) return readint_slow(st, atdata);
+    *atdata = data + 1;
+    return *data;
+}
+
 /* Helper to read a natural number (int >= 0). */
-static int32_t readnat(UnmarshalState *st, const uint8_t **atdata) {
+static inline int32_t readnat(UnmarshalState *st, const uint8_t **atdata) {
     int32_t ret = readint(st, atdata);
     if (ret < 0) {
         janet_panicf("expected integer >= 0, got %d", ret);
@@ -877,8 +985,13 @@ static const uint8_t *unmarshal_one_env(
 
 /* Unmarshal a series of u32s */
 static const uint8_t *janet_unmarshal_u32s(UnmarshalState *st, const uint8_t *data, uint32_t *into, int32_t n) {
+    if (n <= 0) return data;
+    if ((size_t)(st->end - data) / sizeof(uint32_t) < (size_t) n) janet_panic("unexpected end of source");
+#ifdef JANET_LITTLE_ENDIAN
+    memcpy(into, data, (size_t) n * sizeof(uint32_t));
+    data += (size_t) n * sizeof(uint32_t);
+#else
     for (int32_t i = 0; i < n; i++) {
-        MARSH_EOS(st, data + 3);
         into[i] =
             (uint32_t)(data[0]) |
             ((uint32_t)(data[1]) << 8) |
@@ -886,6 +999,136 @@ static const uint8_t *janet_unmarshal_u32s(UnmarshalState *st, const uint8_t *da
             ((uint32_t)(data[3]) << 24);
         data += 4;
     }
+#endif
+    return data;
+}
+
+/* Unmarshal everything in a funcdef, which has to be empty */
+static const uint8_t *unmarshal_def_body(
+    UnmarshalState *st,
+    const uint8_t *data,
+    JanetFuncDef *def,
+    int flags) {
+
+    /* Read flags and other fixed values */
+    def->flags = readint(st, &data);
+    def->slotcount = readnat(st, &data);
+    def->arity = readnat(st, &data);
+    def->min_arity = readnat(st, &data);
+    def->max_arity = readnat(st, &data);
+
+    /* Read some lengths. They are only set once there is something in the arrays, as
+     * unmarshalling can fail at any time, and must not break garbage collection. */
+    int32_t constants_length = readnat(st, &data);
+    int32_t bytecode_length = readnat(st, &data);
+    int32_t environments_length = 0;
+    int32_t defs_length = 0;
+    int32_t symbolmap_length = 0;
+    if (def->flags & JANET_FUNCDEF_FLAG_NAMEDARGS)
+        def->named_args_count = readnat(st, &data);
+    if (def->flags & JANET_FUNCDEF_FLAG_HASENVS)
+        environments_length = readnat(st, &data);
+    if (def->flags & JANET_FUNCDEF_FLAG_HASDEFS)
+        defs_length = readnat(st, &data);
+    if (def->flags & JANET_FUNCDEF_FLAG_HASSYMBOLMAP)
+        symbolmap_length = readnat(st, &data);
+    int32_t sourcemap_length = (def->flags & JANET_FUNCDEF_FLAG_HASSOURCEMAP) ? bytecode_length : 0;
+    int32_t bitset_length = (def->flags & JANET_FUNCDEF_FLAG_HASCLOBITSET) ? ((def->slotcount - 1) >> 5) + 1 : 0;
+
+    /* Check name and source (optional) */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASNAME) {
+        Janet x;
+        data = unmarshal_one(st, data, &x, flags + 1);
+        janet_asserttype(x, JANET_STRING, st);
+        def->name = janet_unwrap_string(x);
+    }
+    if (def->flags & JANET_FUNCDEF_FLAG_HASSOURCE) {
+        Janet x;
+        data = unmarshal_one(st, data, &x, flags + 1);
+        janet_asserttype(x, JANET_STRING, st);
+        def->source = janet_unwrap_string(x);
+    }
+
+    /* All arrays are in one block, in an order that aligns them */
+    const uint64_t symbolmap_offset = sizeof(Janet) * (uint64_t) constants_length;
+    const uint64_t defs_offset = symbolmap_offset + sizeof(JanetSymbolMap) * (uint64_t) symbolmap_length;
+    const uint64_t bytecode_offset = defs_offset + sizeof(JanetFuncDef *) * (uint64_t) defs_length;
+    const uint64_t sourcemap_offset = bytecode_offset + sizeof(uint32_t) * (uint64_t) bytecode_length;
+    const uint64_t environments_offset = sourcemap_offset + sizeof(JanetSourceMapping) * (uint64_t) sourcemap_length;
+    const uint64_t bitset_offset = environments_offset + sizeof(int32_t) * (uint64_t) environments_length;
+    const uint64_t size = bitset_offset + sizeof(uint32_t) * (uint64_t) bitset_length;
+    uint8_t *block = size == (size_t) size ? janet_malloc(size ? (size_t) size : 1) : NULL;
+    if (NULL == block) {
+        JANET_OUT_OF_MEMORY;
+    }
+    def->constants = (Janet *) block;
+    def->gc.flags |= JANET_FUNCDEF_GCFLAG_ONE_BLOCK;
+
+    /* Unmarshal constants */
+    for (int32_t i = 0; i < constants_length; i++)
+        data = unmarshal_one(st, data, def->constants + i, flags + 1);
+    def->constants_length = constants_length;
+
+    /* Unmarshal symbol map, if needed */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASSYMBOLMAP) {
+        def->symbolmap = (JanetSymbolMap *)(block + symbolmap_offset);
+        for (int32_t i = 0; i < symbolmap_length; i++) {
+            def->symbolmap[i].birth_pc = (uint32_t) readint(st, &data);
+            def->symbolmap[i].death_pc = (uint32_t) readint(st, &data);
+            def->symbolmap[i].slot_index = (uint32_t) readint(st, &data);
+            Janet value;
+            data = unmarshal_one(st, data, &value, flags + 1);
+            if (!janet_checktype(value, JANET_SYMBOL)) {
+                janet_panicf("corrupted symbolmap when unmarshalling debug info, got %v", value);
+            }
+            def->symbolmap[i].symbol = janet_unwrap_symbol(value);
+        }
+        def->symbolmap_length = symbolmap_length;
+    }
+
+    /* Unmarshal bytecode */
+    def->bytecode = (uint32_t *)(block + bytecode_offset);
+    data = janet_unmarshal_u32s(st, data, def->bytecode, bytecode_length);
+    def->bytecode_length = bytecode_length;
+
+    /* Unmarshal environments */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASENVS) {
+        def->environments = (int32_t *)(block + environments_offset);
+        for (int32_t i = 0; i < environments_length; i++) {
+            def->environments[i] = readint(st, &data);
+        }
+    }
+    def->environments_length = environments_length;
+
+    /* Unmarshal sub funcdefs */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASDEFS) {
+        def->defs = (JanetFuncDef **)(block + defs_offset);
+        for (int32_t i = 0; i < defs_length; i++) {
+            data = unmarshal_one_def(st, data, def->defs + i, flags + 1);
+        }
+        def->defs_length = defs_length;
+    }
+
+    /* Unmarshal source maps if needed */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASSOURCEMAP) {
+        int32_t current = 0;
+        def->sourcemap = (JanetSourceMapping *)(block + sourcemap_offset);
+        for (int32_t i = 0; i < bytecode_length; i++) {
+            current += readint(st, &data);
+            def->sourcemap[i].line = current;
+            def->sourcemap[i].column = readint(st, &data);
+        }
+    }
+
+    /* Unmarshal closure bitset if needed */
+    if (def->flags & JANET_FUNCDEF_FLAG_HASCLOBITSET) {
+        def->closure_bitset = (uint32_t *)(block + bitset_offset);
+        data = janet_unmarshal_u32s(st, data, def->closure_bitset, bitset_length);
+    }
+
+    /* Validate */
+    int status = janet_verify(def);
+    if (status) janet_panicf("funcdef has invalid bytecode: %d", status);
     return data;
 }
 
@@ -900,179 +1143,34 @@ static const uint8_t *unmarshal_one_def(
     if (*data == LB_FUNCDEF_REF) {
         data++;
         int32_t index = readint(st, &data);
-        if (index < 0 || index >= janet_v_count(st->lookup_defs) || NULL == st->lookup_defs[index])
+        JanetFuncDef **defs = st->is_body ? janet_vm.core_defs : st->lookup_defs;
+        int32_t count = st->is_body ? janet_vm.core_def_count : janet_v_count(st->lookup_defs);
+        if (index < 0 || index >= count || NULL == defs[index])
             janet_panicf("invalid funcdef reference %d", index);
-        *out = st->lookup_defs[index];
-    } else {
-        /* Initialize with values that will not break garbage collection
-         * if unmarshalling fails. */
-        JanetFuncDef *def = janet_gcalloc(JANET_MEMORY_FUNCDEF, sizeof(JanetFuncDef));
-        def->machine_code = NULL;
-        def->interpreted = 0;
-        def->environments_length = 0;
-        def->defs_length = 0;
-        def->constants_length = 0;
-        def->bytecode_length = 0;
-        def->name = NULL;
-        def->source = NULL;
-        def->closure_bitset = NULL;
-        def->defs = NULL;
-        def->environments = NULL;
-        def->constants = NULL;
-        def->bytecode = NULL;
-        def->sourcemap = NULL;
-        def->symbolmap = NULL;
-        def->symbolmap_length = 0;
-        def->named_args_count = 0;
-        /* Not referenceable until fully unmarshalled */
-        int32_t def_index = janet_v_count(st->lookup_defs);
-        janet_v_push(st->lookup_defs, NULL);
-
-        /* Set default lengths to zero */
-        int32_t bytecode_length = 0;
-        int32_t constants_length = 0;
-        int32_t environments_length = 0;
-        int32_t defs_length = 0;
-        int32_t symbolmap_length = 0;
-
-        /* Read flags and other fixed values */
+        /* Everything in a definition that is loaded is loaded as well */
+        if (st->is_body) janet_funcdef_load(defs[index]);
+        *out = defs[index];
+        return data;
+    }
+    JanetFuncDef *def = janet_gcalloc(JANET_MEMORY_FUNCDEF, sizeof(JanetFuncDef));
+    memset((uint8_t *) def + sizeof(JanetGCObject), 0, sizeof(JanetFuncDef) - sizeof(JanetGCObject));
+    if (st->is_core && !st->is_body && *data == LB_FUNCDEF_HEADER) {
+        data++;
         def->flags = readint(st, &data);
         def->slotcount = readnat(st, &data);
         def->arity = readnat(st, &data);
         def->min_arity = readnat(st, &data);
         def->max_arity = readnat(st, &data);
-
-        /* Read some lengths */
-        constants_length = readnat(st, &data);
-        bytecode_length = readnat(st, &data);
-        if (def->flags & JANET_FUNCDEF_FLAG_NAMEDARGS)
-            def->named_args_count = readnat(st, &data);
-        if (def->flags & JANET_FUNCDEF_FLAG_HASENVS)
-            environments_length = readnat(st, &data);
-        if (def->flags & JANET_FUNCDEF_FLAG_HASDEFS)
-            defs_length = readnat(st, &data);
-        if (def->flags & JANET_FUNCDEF_FLAG_HASSYMBOLMAP)
-            symbolmap_length = readnat(st, &data);
-
-        /* Check name and source (optional) */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASNAME) {
-            Janet x;
-            data = unmarshal_one(st, data, &x, flags + 1);
-            janet_asserttype(x, JANET_STRING, st);
-            def->name = janet_unwrap_string(x);
-        }
-        if (def->flags & JANET_FUNCDEF_FLAG_HASSOURCE) {
-            Janet x;
-            data = unmarshal_one(st, data, &x, flags + 1);
-            janet_asserttype(x, JANET_STRING, st);
-            def->source = janet_unwrap_string(x);
-        }
-
-        /* Unmarshal constants */
-        if (constants_length) {
-            def->constants = array_allocate(sizeof(Janet), constants_length);
-            if (!def->constants) {
-                JANET_OUT_OF_MEMORY;
-            }
-            for (int32_t i = 0; i < constants_length; i++)
-                data = unmarshal_one(st, data, def->constants + i, flags + 1);
-        } else {
-            def->constants = NULL;
-        }
-        def->constants_length = constants_length;
-
-        /* Unmarshal symbol map, if needed */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASSYMBOLMAP) {
-            def->symbolmap = array_allocate(sizeof(JanetSymbolMap), symbolmap_length);
-            if (def->symbolmap == NULL) {
-                JANET_OUT_OF_MEMORY;
-            }
-            for (int32_t i = 0; i < symbolmap_length; i++) {
-                def->symbolmap[i].birth_pc = (uint32_t) readint(st, &data);
-                def->symbolmap[i].death_pc = (uint32_t) readint(st, &data);
-                def->symbolmap[i].slot_index = (uint32_t) readint(st, &data);
-                Janet value;
-                data = unmarshal_one(st, data, &value, flags + 1);
-                if (!janet_checktype(value, JANET_SYMBOL)) {
-                    janet_panicf("corrupted symbolmap when unmarshalling debug info, got %v", value);
-                }
-                def->symbolmap[i].symbol = janet_unwrap_symbol(value);
-            }
-            def->symbolmap_length = (uint32_t) symbolmap_length;
-        }
-
-        /* Unmarshal bytecode */
-        def->bytecode = array_allocate(sizeof(uint32_t), bytecode_length);
-        if (!def->bytecode) {
-            JANET_OUT_OF_MEMORY;
-        }
-        data = janet_unmarshal_u32s(st, data, def->bytecode, bytecode_length);
-        def->bytecode_length = bytecode_length;
-
-        /* Unmarshal environments */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASENVS) {
-            def->environments = janet_calloc(1, sizeof(int32_t) * (size_t) environments_length);
-            if (!def->environments) {
-                JANET_OUT_OF_MEMORY;
-            }
-            for (int32_t i = 0; i < environments_length; i++) {
-                def->environments[i] = readint(st, &data);
-            }
-        } else {
-            def->environments = NULL;
-        }
-        def->environments_length = environments_length;
-
-        /* Unmarshal sub funcdefs */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASDEFS) {
-            def->defs = janet_calloc(1, sizeof(JanetFuncDef *) * (size_t) defs_length);
-            if (!def->defs) {
-                JANET_OUT_OF_MEMORY;
-            }
-            for (int32_t i = 0; i < defs_length; i++) {
-                data = unmarshal_one_def(st, data, def->defs + i, flags + 1);
-            }
-        } else {
-            def->defs = NULL;
-        }
-        def->defs_length = defs_length;
-
-        /* Unmarshal source maps if needed */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASSOURCEMAP) {
-            int32_t current = 0;
-            def->sourcemap = array_allocate(sizeof(JanetSourceMapping), bytecode_length);
-            if (!def->sourcemap) {
-                JANET_OUT_OF_MEMORY;
-            }
-            for (int32_t i = 0; i < bytecode_length; i++) {
-                current += readint(st, &data);
-                def->sourcemap[i].line = current;
-                def->sourcemap[i].column = readint(st, &data);
-            }
-        } else {
-            def->sourcemap = NULL;
-        }
-
-        /* Unmarshal closure bitset if needed */
-        if (def->flags & JANET_FUNCDEF_FLAG_HASCLOBITSET) {
-            int32_t n = ((def->slotcount - 1) >> 5) + 1;
-            def->closure_bitset = array_allocate(sizeof(uint32_t), n);
-            if (NULL == def->closure_bitset) {
-                JANET_OUT_OF_MEMORY;
-            }
-            data = janet_unmarshal_u32s(st, data, def->closure_bitset, n);
-        }
-
-        /* Validate */
-        int status;
-        if ((status = janet_verify(def))) {
-            janet_panicf("funcdef has invalid bytecode: %d", status);
-        }
-
-        /* Set def */
+        def->environments_length = readnat(st, &data);
+        janet_v_push(st->lookup_defs, def);
+    } else {
+        /* Not referenceable until fully unmarshalled */
+        int32_t def_index = janet_v_count(st->lookup_defs);
+        janet_v_push(st->lookup_defs, NULL);
+        data = unmarshal_def_body(st, data, def, flags);
         st->lookup_defs[def_index] = def;
-        *out = def;
     }
+    *out = def;
     return data;
 }
 
@@ -1530,9 +1628,9 @@ static const uint8_t *unmarshal_one(
                 *out = janet_wrap_struct(janet_struct_end(struct_));
                 janet_v_push(st->lookup, *out);
             } else if (lead == LB_REFERENCE) {
-                if (len >= janet_v_count(st->lookup))
+                if (len >= (st->is_body ? janet_vm.core_value_count : janet_v_count(st->lookup)))
                     janet_panicf("invalid reference %d", len);
-                *out = st->lookup[len];
+                *out = (st->is_body ? janet_vm.core_values : st->lookup)[len];
             } else {
                 /* Table */
                 JanetTable *t;
@@ -1679,6 +1777,8 @@ Janet janet_unmarshal(
     st.lookup_envs = NULL;
     st.lookup = NULL;
     st.reg = reg;
+    st.is_core = 0;
+    st.is_body = 0;
     Janet out;
     const uint8_t *nextbytes = unmarshal_one(&st, bytes, &out, flags);
     if (next) *next = nextbytes;
@@ -1686,6 +1786,51 @@ Janet janet_unmarshal(
     janet_v_free(st.lookup_envs);
     janet_v_free(st.lookup);
     return out;
+}
+
+/* Unmarshal what boot/marshal creates */
+Janet janet_unmarshal_core(const uint8_t *image, size_t size, JanetTable *reg) {
+    UnmarshalState st;
+    memset(&st, 0, sizeof(st));
+    st.start = image;
+    st.end = image + size;
+    st.reg = reg;
+    st.is_core = 1;
+    Janet env, shared;
+    const uint8_t *data = unmarshal_one(&st, image, &env, 0);
+    for (int32_t i = readnat(&st, &data); i > 0; i--) data = unmarshal_one(&st, data, &shared, 0);
+
+    int32_t def_count = janet_v_count(st.lookup_defs);
+    for (int32_t i = 0; i < def_count; i++) {
+        uint32_t offset;
+        data = janet_unmarshal_u32s(&st, data, &offset, 1);
+        st.lookup_defs[i]->unloaded = offset + 1;
+    }
+    janet_vm.core_bodies = data;
+    janet_vm.core_image_end = st.end;
+    janet_vm.core_value_count = janet_v_count(st.lookup);
+    janet_vm.core_values = janet_v_flatten(st.lookup);
+    janet_vm.core_def_count = def_count;
+    janet_vm.core_defs = janet_v_flatten(st.lookup_defs);
+    janet_v_free(st.lookup_defs);
+    janet_v_free(st.lookup_envs);
+    janet_v_free(st.lookup);
+    return env;
+}
+
+/* This neither collects garbage nor calls anything */
+void janet_funcdef_load_body(JanetFuncDef *def) {
+    UnmarshalState st;
+    memset(&st, 0, sizeof(st));
+    st.start = janet_vm.core_bodies;
+    st.end = janet_vm.core_image_end;
+    st.is_core = 1;
+    st.is_body = 1;
+    janet_gc_change(def);
+    unmarshal_def_body(&st, st.start + (def->unloaded - 1), def, 0);
+    def->unloaded = 0;
+    janet_v_free(st.lookup_defs);
+    janet_v_free(st.lookup);
 }
 
 /* C functions */
@@ -1750,6 +1895,9 @@ JANET_CORE_FN(cfun_unmarshal,
 void janet_lib_marsh(JanetTable *env) {
     JanetRegExt marsh_cfuns[] = {
         JANET_CORE_REG("marshal", cfun_marshal),
+#ifdef JANET_BOOTSTRAP
+        JANET_CORE_REG("boot/marshal", cfun_boot_marshal),
+#endif
         JANET_CORE_REG("unmarshal", cfun_unmarshal),
         JANET_CORE_REG("env-lookup", cfun_env_lookup),
         JANET_REG_END

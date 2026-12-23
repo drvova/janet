@@ -340,6 +340,14 @@ void janet_lib_fiber(JanetTable *env);
 void janet_lib_os(JanetTable *env);
 void janet_lib_string(JanetTable *env);
 void janet_lib_marsh(JanetTable *env);
+
+/* Most programs use few functions of the core library, so the rest of a function definition is
+ * only read from the image when something needs more than its flags, slotcount, arities and
+ * environments_length. Creating the first frame of a function does that. All other code that
+ * gets a definition from a function value and reads more of it has to load it first. */
+Janet janet_unmarshal_core(const uint8_t *image, size_t size, JanetTable *reg);
+void janet_funcdef_load_body(JanetFuncDef *def);
+#define janet_funcdef_load(def) do { if ((def)->unloaded) janet_funcdef_load_body(def); } while (0)
 void janet_lib_parse(JanetTable *env);
 #ifdef JANET_ASSEMBLER
 void janet_lib_asm(JanetTable *env);

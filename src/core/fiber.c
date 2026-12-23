@@ -204,6 +204,7 @@ int janet_fiber_funcframe(JanetFiber *fiber, JanetFunction *func) {
     /* Check strict arity before messing with state */
     if (next_arity < func->def->min_arity) return 1;
     if (next_arity > func->def->max_arity) return 1;
+    janet_funcdef_load(func->def);
 
     if (fiber->capacity < nextstacktop) {
         janet_fiber_setcapacity(fiber, 2 * nextstacktop);
@@ -350,6 +351,7 @@ int janet_fiber_funcframe_tail(JanetFiber *fiber, JanetFunction *func) {
     /* Check strict arity before messing with state */
     if (next_arity < func->def->min_arity) return 1;
     if (next_arity > func->def->max_arity) return 1;
+    janet_funcdef_load(func->def);
 
     if (fiber->capacity < nextstacktop) {
         janet_fiber_setcapacity(fiber, 2 * nextstacktop);

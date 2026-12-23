@@ -544,14 +544,15 @@ static void janet_deinit_block(JanetGCObject *mem) {
         break;
         case JANET_MEMORY_FUNCDEF: {
             JanetFuncDef *def = (JanetFuncDef *)mem;
-            /* TODO - get this all with one alloc and one free */
-            janet_free(def->defs);
-            janet_free(def->environments);
             janet_free(def->constants);
-            janet_free(def->bytecode);
-            janet_free(def->sourcemap);
-            janet_free(def->closure_bitset);
-            janet_free(def->symbolmap);
+            if (!(mem->flags & JANET_FUNCDEF_GCFLAG_ONE_BLOCK)) {
+                janet_free(def->defs);
+                janet_free(def->environments);
+                janet_free(def->bytecode);
+                janet_free(def->sourcemap);
+                janet_free(def->closure_bitset);
+                janet_free(def->symbolmap);
+            }
             janet_codegen_free(def);
         }
         break;

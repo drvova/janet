@@ -101,6 +101,9 @@ enum JanetMemoryType {
     JANET_MEMORY_ARRAY_WEAK
 };
 
+/* Set in the gc flags of a funcdef whose arrays are all in one block, which starts with constants */
+#define JANET_FUNCDEF_GCFLAG_ONE_BLOCK (1 << 17)
+
 /* To allocate collectable memory, one must call janet_alloc, initialize the memory,
  * and then call when janet_enablegc when it is initialized and reachable by the gc (on the JANET stack) */
 void *janet_gcalloc(enum JanetMemoryType type, size_t size);

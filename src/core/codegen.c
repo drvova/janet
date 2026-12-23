@@ -1763,13 +1763,15 @@ static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t s
         uint32_t instr = def->bytecode[i];
         if (cg_effects(def, instr).written != (int32_t) slot) continue;
         const JanetFuncDef *callee = def;
+        JanetFunction *constant_function = NULL;
         CalleeKind kind = CALLEE_SELF;
         if (CG_OPCODE(instr) == JOP_LOAD_CONSTANT) {
             if ((int32_t) CG_IE(instr) >= def->constants_length) return CALLEE_ANY;
             *constant = def->constants[CG_IE(instr)];
             if (janet_checktype(*constant, JANET_KEYWORD)) return CALLEE_METHOD;
             if (!janet_checktype(*constant, JANET_FUNCTION)) return CALLEE_ANY;
-            callee = janet_unwrap_function(*constant)->def;
+            constant_function = janet_unwrap_function(*constant);
+            callee = constant_function->def;
             kind = CALLEE_CONSTANT;
         } else if (CG_OPCODE(instr) != JOP_LOAD_SELF) {
             return CALLEE_ANY;
@@ -1779,6 +1781,7 @@ static CalleeKind cg_find_callee(const JanetFuncDef *def, int32_t pc, uint32_t s
                 callee->max_arity != callee->arity ||
                 callee->arity > CG_KNOWN_CALL_ARITY ||
                 callee->slotcount - callee->arity > CG_KNOWN_CALL_LOCALS) return CALLEE_ANY;
+        if (constant_function) janet_funcdef_load(constant_function->def);
         return kind;
     }
     return CALLEE_ANY;
@@ -3869,6 +3872,8 @@ static void cg_stub_new_fiber(Codegen *c) {
     cg_slow_if(c, &use_c, CC_G);
     cg_op_rm(c, CG_TEST_IMM, 0, def, CG_FIELD(JanetFuncDef, flags));
     cg_emit4(c, JANET_FUNCDEF_FLAG_VARARG);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_cmp_mem_imm(c, def, CG_FIELD(JanetFuncDef, unloaded), 0);
     cg_slow_if(c, &use_c, CC_NE);
     cg_op_rm(c, CG_MOV_LOAD, top, def, CG_FIELD(JanetFuncDef, slotcount));
     cg_op_rm(c, CG_LEA, top, top, 2 * JANET_FRAME_SIZE);
@@ -6263,6 +6268,7 @@ static int cg_match_inline_call(const JanetFuncDef *def, int32_t pc, InlineCall 
         if (is_constant && (int32_t) CG_IE(load) >= def->constants_length) return 0;
         if (is_constant && janet_checktype(def->constants[CG_IE(load)], JANET_FUNCTION)) {
             call->func = janet_unwrap_function(def->constants[CG_IE(load)]);
+            janet_funcdef_load(call->func->def);
         } else if (is_constant) {
             uint32_t get = def->bytecode[pc];
             if (CG_OPCODE(get) != JOP_GET_INDEX || CG_IA(get) != CG_IA(load) || CG_IB(get) != CG_IA(load)) return 0;
@@ -7252,6 +7258,7 @@ static void cg_learn_callee(JanetFiber *fiber, JanetFuncDef *def, JanetCallProfi
     int is_instruction = 1; /* Which contains no other calls to learn about */
     if (janet_checktype(callee, JANET_FUNCTION)) {
         target.def = janet_unwrap_function(callee)->def;
+        janet_funcdef_load(target.def);
         is_instruction = cg_find_operator(target.def, profile->argument_count) != JOP_NOOP;
         if (target.def == def || cg_has_breakpoint(target.def)) return;
         if (!is_instruction &&
@@ -7298,6 +7305,7 @@ static void *cg_sample_call(JanetFiber *fiber, uint32_t *pc) {
 }
 
 int janet_codegen_compile(JanetFuncDef *def) {
+    janet_funcdef_load(def);
     int ok = cg_compile_def(def);
     for (int32_t i = 0; i < def->defs_length; i++)
         ok &= janet_codegen_compile(def->defs[i]);

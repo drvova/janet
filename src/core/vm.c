@@ -361,6 +361,7 @@ static inline int vm_seq_index(Janet key, int32_t len, int32_t *index) {
  */
 #define vm_do_trace(func, argc, argv) do { \
     JanetFunction* _func = (func);\
+    janet_funcdef_load(_func->def); \
     if (_func->def->name) {\
         janet_eprintf("trace (%S", _func->def->name);\
     } else {\
@@ -2273,6 +2274,12 @@ int janet_init(void) {
 
     /* Core env */
     janet_vm.core_env = NULL;
+    janet_vm.core_bodies = NULL;
+    janet_vm.core_image_end = NULL;
+    janet_vm.core_values = NULL;
+    janet_vm.core_value_count = 0;
+    janet_vm.core_defs = NULL;
+    janet_vm.core_def_count = 0;
 
     /* Auto suspension */
     janet_vm.auto_suspend = 0;
@@ -2321,6 +2328,12 @@ void janet_deinit(void) {
     janet_vm.root_capacity = 0;
     janet_vm.abstract_registry = NULL;
     janet_vm.core_env = NULL;
+    janet_free(janet_vm.core_values);
+    janet_vm.core_values = NULL;
+    janet_vm.core_value_count = 0;
+    janet_free(janet_vm.core_defs);
+    janet_vm.core_defs = NULL;
+    janet_vm.core_def_count = 0;
     janet_vm.top_dyns = NULL;
     janet_vm.user = NULL;
     janet_free(janet_vm.traversal_base);

@@ -5263,8 +5263,10 @@
     (if (v :private)
       (put root-env k nil)
       (put root-env k flat)))
+  (def marshal-core boot/marshal)
   (put root-env 'boot/config nil)
   (put root-env 'boot/args nil)
+  (put root-env 'boot/marshal nil)
 
   # Build dictionary for loading images
   (def load-dict (env-lookup root-env))
@@ -5284,7 +5286,7 @@
       (eachp [k v] lookup
         (if (in temp v) (errorf "duplicate value: %v" v))
         (put temp v k))
-      (marshal root-env reverse-lookup)))
+      (marshal-core root-env reverse-lookup)))
 
   # Create amalgamation
 

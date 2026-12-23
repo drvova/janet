@@ -37,6 +37,7 @@
 
 /* Add a break point to a function */
 void janet_debug_break(JanetFuncDef *def, int32_t pc) {
+    janet_funcdef_load(def);
     if (pc >= def->bytecode_length || pc < 0)
         janet_panic("invalid bytecode offset");
     janet_codegen_deactivate(def);
@@ -45,6 +46,7 @@ void janet_debug_break(JanetFuncDef *def, int32_t pc) {
 
 /* Remove a break point from a function */
 void janet_debug_unbreak(JanetFuncDef *def, int32_t pc) {
+    janet_funcdef_load(def);
     if (pc >= def->bytecode_length || pc < 0)
         janet_panic("invalid bytecode offset");
     def->bytecode[pc] &= ~((uint32_t)0x80);
@@ -58,6 +60,7 @@ void janet_debug_find(
     JanetFuncDef **def_out, int32_t *pc_out,
     const uint8_t *source, int32_t sourceLine, int32_t sourceColumn) {
     /* Scan the heap for right func def */
+    for (int32_t i = 0; i < janet_vm.core_def_count; i++) janet_funcdef_load(janet_vm.core_defs[i]);
     JanetGCObject *current = janet_vm.blocks;
     JanetGCObject *rest = janet_vm.permanent_blocks;
     /* Keep track of the best source mapping we have seen so far */

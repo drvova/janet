@@ -1911,6 +1911,7 @@ JanetFuncDef *janet_funcdef_alloc(void) {
     def->named_args_count = 0;
     def->machine_code = NULL;
     def->interpreted = 0;
+    def->unloaded = 0;
     return def;
 }
 
