@@ -1693,7 +1693,7 @@ uint32_t *janet_bytecode_inline_chunk(JanetFuncDef *idef,
                     int32_t pc = remap[old_pc];
                     int32_t old_jump = ((int32_t)(idef->bytecode[old_pc])) >> 8;
                     int32_t new_jump = remap[old_pc + old_jump] - pc;
-                    code[pc] = JOP_JUMP | (uint32_t)(new_jump << 8);
+                    code[pc] = JOP_JUMP | ((uint32_t)new_jump << 8);
                 }
                 continue;
             }
