@@ -123,6 +123,12 @@ void *janet_gcalloc_values(JanetGCObject *owner, size_t item_size, int32_t count
 Janet *janet_gcrealloc_values(JanetGCObject *owner, Janet *values, int32_t old_count, int32_t count);
 void janet_gcfree_values(JanetGCObject *owner, void *values);
 
+/* The usual capacity of a new fiber */
+#define JANET_GC_STACK_CAPACITY 64
+/* Allocate the stack of a fiber, which belongs to it like memory from janet_malloc. Returns
+ * NULL if there is no memory. */
+Janet *janet_gcalloc_stack(int32_t capacity);
+
 /* Never free what was allocated since previous was the first of janet_vm.blocks, and skip it in
  * each collection. That needs no check when marking, as these blocks stay marked as reachable.
  * They can only refer to each other, to roots, and to symbols and keywords of any age.

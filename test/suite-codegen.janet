@@ -1219,6 +1219,70 @@
     (defn wrap [call f] (fn [xs] (def r (call f xs)) r))
     (assert (deep= (run (wrap (eval caller) (make)) xs) (run (wrap call g) xs)) (string/format "inlined %n with %n" bytecode xs))))
 
+# Fibers with each status, and what else is not a fiber
+(defn make-fibers []
+  (def fibers
+    [(fiber/new (fn [] 1))
+     ;(map (fn [f] (def fib (fiber/new f :a)) (resume fib) fib)
+            [(fn [] 1) (fn [] [1 2]) (fn []) (fn [] (error "a")) (fn [] (yield 5)) (fn [] (yield nil)) (fn [] (debug [3]))
+             ;(seq [i :range [0 10]] (fn [] (signal i i)))])])
+  [;fibers nil 0 :pending "text" [1] @{} math/nan print])
+(def status-callers
+  '[(fn caller [xs] (def out @[]) (for i 0 (length xs) (array/push out (fiber/status (in xs i)))) out)
+    (fn caller [xs] (def f (fn [x] (fiber/status x))) (def out @[]) (each x xs (array/push out (f x))) out)
+    (fn caller [xs] (def f (fn [x] (def s (fiber/status x)) [s x])) (def out @[]) (each x xs (array/push out (in (f x) 0))) out)
+    (fn caller [xs] (def out @[]) (each x xs (array/push out (= (fiber/status x) :error) (if (not= :pending (fiber/status x)) 1 2))) out)
+    (fn caller [xs] (map fiber/status xs))
+    (fn caller [xs] (seq [x :in xs k :in [0 -0 1 nil :a "a"]] (get x k)))
+    (fn caller [xs] (seq [x :in xs] [(get x 0) (in x 0)]))
+    (fn caller [xs] (seq [x :in xs] (def [a] x) a))
+    (fn caller [xs] (seq [x :in xs k :in [-0]] (in x k)))
+    (fn caller [xs] (seq [x :in xs k :in [1]] (in x k)))
+    (fn caller [xs] (seq [x :in xs k :in [nil]] (in x k)))])
+(def fibers (make-fibers))
+(assert (deep= @[:new :dead :dead :dead :error :pending :pending :debug :user0 :user1 :user2 :user3 :user4 :user5 :user6 :user7
+                 :interrupted :suspended]
+               (map fiber/status (filter fiber? fibers))) "names of statuses")
+(assert (= :alive ((in (pair '(fn caller [] (fiber/status (fiber/current)))) 1))) "status of the current fiber")
+# Calling these looks them up in the argument
+(each form '[(fn caller [d k] (def x (d k)) x) (fn caller [d k] (d k))]
+  (check-warm form (seq [d :in ['abc (first fibers) true 1 nil] k :in [0 @{'abc 7 true 8} [4 5] :k nil]] [d k]) ['abc 0] [{0 1} 0]))
+(each form status-callers
+  (check-warm form [[fibers] ;(seq [x :in fibers] [[x x]])] [(slice fibers 0 5)] [(slice fibers 0 5)]))
+
+# Stacks of dead fibers are used again, also if they have grown or their fiber has no end
+(let [[bytecode compiled]
+      (pair '(fn caller [n]
+                 (var total 0)
+                 (defn deep [k] (if (= k 0) (do (yield 1) 1) (+ 1 (deep (- k 1)))))
+                 (for i 0 n
+                   (var captured i)
+                   (def add (try (do (if (odd? i) (error (fn [x] (+= captured x)))) (fn [x] (-= captured x))) ([err] err)))
+                   (add 5)
+                   (+= total captured)
+                   (def f (coro (yield i) (deep (% i 40)) (yield [i i])))
+                   (+= total (resume f))
+                   (if (= 0 (% i 3)) (each x f (+= total (length [x]))))
+                   (if (= 0 (% i 100)) (gccollect)))
+                 total))
+      before (gcinterval)]
+  (each interval [10000 1000000]
+    (gcsetinterval interval)
+    (assert (= (bytecode 1000) (compiled 1000)) "stacks of fibers"))
+  (gcsetinterval before))
+# Fibers that run stay alive, whoever has started them
+(each f (pair '(fn caller [n]
+                 (def out @[])
+                 (defn inner [k] (gccollect) (def s (string "inner" k)) (gccollect) (yield s) (gccollect) s)
+                 (for i 0 n
+                   (each x (coro (each y (coro (inner i)) (yield [y (try (do (gccollect) (error [y])) ([e] (gccollect) e))])))
+                     (array/push out x))
+                   (array/push out (sort-by (fn [x] (try (do (gccollect) (error (- x))) ([e] e))) @[1 2 3]))
+                   (array/push out (string/replace-all "a" (fn [x] (resume (coro (gccollect) (inner i) x))) "aa")))
+                 out))
+  (assert (deep= @[["inner0" ["inner0"]] @[3 2 1] "inner0inner0" ["inner1" ["inner1"]] @[3 2 1] "inner1inner1"] (f 2))
+          "garbage collection in fibers"))
+
 # Types of values, and comparisons with keywords
 (def typed-values
   [nil true false 0 -7.5 math/nan (- math/nan) math/inf math/-inf "a" 'a :a :number :table [1] '[2] @[] {:a 1} @{} @"b"

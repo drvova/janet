@@ -332,4 +332,16 @@
 (debug/unbreak source line column)
 (assert (deep= @[2 3 4] (resume fiber)) "after the breakpoint")
 
+# Stacks of fibers with other sizes are not used for new fibers
+(defn spoil [size]
+  (repeat 200
+    (def small (unmarshal (marshal (fiber/new (fn [] 1)) make-image-dict) load-image-dict))
+    (assert (= 1 (resume small)) "unmarshalled fiber"))
+  (def fill (eval ~(fn [x] (fn [] [,;(seq [i :range [0 size]] ~(+ x ,i))]))))
+  (gccollect)
+  (def fibers (seq [i :range [0 300]] (fiber/new (fill i))))
+  (eachp [i f] fibers (assert (= (tuple ;(range i (+ i size))) (resume f)) "values in a new fiber")))
+(spoil 20)
+(spoil 45)
+
 (end-suite)

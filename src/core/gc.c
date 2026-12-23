@@ -464,6 +464,33 @@ void janet_gc_make_permanent(const void *previous) {
         janet_gc_always_mark(mem);
 }
 
+/* Stacks with the usual capacity are kept when their fibers are freed, as most programs
+ * with many short fibers will soon need them again. Those that nothing has needed until
+ * the next collection are freed. */
+Janet *janet_gcalloc_stack(int32_t capacity) {
+    void *stack = janet_vm.gc_stacks;
+    if (capacity != JANET_GC_STACK_CAPACITY || NULL == stack) return array_allocate(sizeof(Janet), capacity);
+    janet_vm.gc_stacks = *(void **) stack;
+    return stack;
+}
+
+static void janet_gcfree_stack(Janet *stack, int32_t capacity) {
+    if (!JANET_GC_POOL_MAX || capacity != JANET_GC_STACK_CAPACITY || NULL == stack) {
+        janet_free(stack);
+        return;
+    }
+    *(void **) stack = janet_vm.gc_stacks;
+    janet_vm.gc_stacks = stack;
+}
+
+static void janet_gc_free_stacks(void) {
+    while (NULL != janet_vm.gc_stacks) {
+        void *next = *(void **) janet_vm.gc_stacks;
+        janet_free(janet_vm.gc_stacks);
+        janet_vm.gc_stacks = next;
+    }
+}
+
 /* Deinitialize a block of memory */
 static void janet_deinit_block(JanetGCObject *mem) {
     switch (mem->flags & JANET_MEM_TYPEBITS) {
@@ -493,7 +520,7 @@ static void janet_deinit_block(JanetGCObject *mem) {
                 janet_ev_dec_refcount();
             }
 #endif
-            janet_free(f->data);
+            janet_gcfree_stack(f->data, f->capacity);
         }
         break;
         case JANET_MEMORY_BUFFER:
@@ -746,6 +773,7 @@ void janet_sweep() {
     }
 
     /* Free blocks */
+    janet_gc_free_stacks();
     janet_vm.gc_pool_live = janet_sweep_list(&janet_vm.weak_blocks);
     janet_vm.gc_pool_live += janet_sweep_list(&janet_vm.blocks);
     janet_vm.gc_pool_live += janet_vm.gc_pool_values + janet_vm.gc_permanent_pool;
@@ -1046,6 +1074,7 @@ void janet_clear_memory(void) {
     janet_clear_list(&janet_vm.weak_blocks);
     janet_clear_list(&janet_vm.blocks);
     janet_clear_list(&janet_vm.permanent_blocks);
+    janet_gc_free_stacks();
     janet_free(janet_vm.gc_changed);
     janet_vm.gc_changed = NULL;
     janet_vm.gc_changed_count = 0;

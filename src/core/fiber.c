@@ -27,6 +27,7 @@
 #include "state.h"
 #include "gc.h"
 #include "util.h"
+#include "codegen.h"
 #endif
 
 static void fiber_reset(JanetFiber *fiber) {
@@ -55,7 +56,7 @@ static JanetFiber *fiber_alloc(int32_t capacity) {
         capacity = 32;
     }
     fiber->capacity = capacity;
-    data = array_allocate(sizeof(Janet), capacity);
+    data = janet_gcalloc_stack(capacity);
     if (NULL == data) {
         JANET_OUT_OF_MEMORY;
     }
@@ -515,7 +516,7 @@ JANET_CORE_FN(cfun_fiber_new,
     if (func->def->min_arity > 1) {
         janet_panicf("fiber function must accept 0 or 1 arguments");
     }
-    fiber = janet_fiber(func, 64, func->def->min_arity, NULL);
+    fiber = janet_fiber(func, JANET_GC_STACK_CAPACITY, func->def->min_arity, NULL);
     janet_assert(fiber != NULL, "bad fiber arity check");
     if (argc == 3 && !janet_checktype(argv[2], JANET_NIL)) {
         fiber->env = janet_gettable(argv, 2);
@@ -602,8 +603,12 @@ JANET_CORE_FN(cfun_fiber_status,
     janet_fixarity(argc, 1);
     JanetFiber *fiber = janet_getfiber(argv, 0);
     uint32_t s = janet_fiber_status(fiber);
-    return janet_ckeywordv(janet_status_names[s]);
+    return janet_vm.status_keywords[s];
 }
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_fiber_status_function = cfun_fiber_status;
+#endif
 
 JANET_CORE_FN(cfun_fiber_current,
               "(fiber/current)",

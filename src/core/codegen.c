@@ -868,6 +868,7 @@ static int cg_can_round(void) {
 static JanetCFunction cg_intrinsic_function(JanetIntrinsic op) {
     if (op == JANET_INTRINSIC_TYPE) return janet_type_function;
     if (op == JANET_INTRINSIC_NOT) return janet_not_function;
+    if (op == JANET_INTRINSIC_STATUS) return janet_fiber_status_function;
     return janet_math_functions[op];
 }
 
@@ -961,6 +962,20 @@ static void cg_intrinsic(Codegen *c, int32_t pc) {
     if (CG_IC(instr) == JANET_INTRINSIC_NOT) {
         cg_test_truthy(c, CG_IB(instr));
         cg_finish_comparison(c, pc, CC_E);
+        return;
+    }
+    if (CG_IC(instr) == JANET_INTRINSIC_STATUS) {
+        cg_load_slot(c, RAX, CG_IB(instr));
+        cg_split_pointer(c, RAX, RCX);
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_FIBER));
+        cg_jump_slow(c, CC_NE, pc);
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetFiber, flags));
+        cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, RAX);
+        cg_emit4(c, JANET_FIBER_STATUS_MASK);
+        cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, JANET_FIBER_STATUS_OFFSET);
+        cg_op_rx(c, CG_W | CG_LEA, RAX, CG_VM, RAX, 3);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetVM, status_keywords));
+        cg_store_slot(c, CG_IA(instr), RAX);
         return;
     }
     int xmm = cg_operand(c, pc, CG_IB(instr), 0);
@@ -3049,8 +3064,10 @@ static void cg_call_other(Codegen *c, SlowJumps *slow, SlowJumps *interpret, int
     SlowJumps done = { {0}, 0 };
     const Reg tag = RCX, argc = RDX, args = R9, data = R11;
 
-    /* Looks up the symbol in the argument instead */
+    /* These have values as well, but calling them looks them up in the argument */
     cg_cmp_imm(c, tag, CG_TAG(JANET_SYMBOL));
+    cg_slow_if(c, slow, CC_E);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_FIBER));
     cg_slow_if(c, slow, CC_E);
     if (tail) {
         /* This is left to C code by JOP_RETURN */
@@ -3908,6 +3925,21 @@ static void cg_find_other(Codegen *c, FindKind kind) {
     cg_int_to_xmm(c, 0, index);
     cg_op_rr(c, CG_MOVQ_REG_XMM, 0, RAX);
     cg_find_return(c, MATCH_BITS, 0);
+
+    if (cg_finds_value(kind)) {
+        /* The last value of a fiber, for loops over all of them */
+        cg_slow_here(c, &not_bytes);
+        not_bytes.count = 0;
+        cg_cmp_imm(c, RCX, CG_TAG(JANET_FIBER));
+        size_t not_fiber = cg_jump_start(c, CC_NE);
+        cg_op_rr(c, CG_W | CG_TEST, key, key);
+        size_t not_zero = cg_jump_start(c, CC_NE);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetFiber, last_value));
+        cg_find_return(c, MATCH_BITS, 0);
+        cg_jump_here(c, not_fiber);
+        cg_jump_here(c, not_zero);
+        cg_slow_if(c, &not_bytes, CC_ALWAYS);
+    }
 
     if (kind != FIND_IN) {
         cg_slow_here(c, &none);

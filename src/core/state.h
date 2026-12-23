@@ -161,6 +161,9 @@ struct JanetVM {
     /* What (type x) returns for each JanetType besides JANET_ABSTRACT. These are roots. */
     Janet type_keywords[JANET_COUNT_TYPES];
 
+    /* What (fiber/status x) returns for each JanetFiberStatus. These are roots as well. */
+    Janet status_keywords[JANET_STATUS_ALIVE + 1];
+
     /* Immutable value cache */
     const uint8_t **cache;
     uint32_t cache_capacity;
@@ -187,6 +190,7 @@ struct JanetVM {
     size_t gc_chunk_count;
     size_t gc_pool_live; /* Bytes in chunks used by blocks that survived the last sweep */
     size_t gc_pool_values; /* The same for contents of arrays, tables and function environments, at any time */
+    void *gc_stacks; /* Stacks of dead fibers. Each starts with a pointer to the next one. */
     size_t gc_pool_credit; /* Bytes allocated since chunks were last trimmed */
     size_t block_count;
     int gc_suspend;

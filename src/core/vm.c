@@ -1946,10 +1946,11 @@ static JanetSignal janet_continue_no_check(JanetFiber *fiber, Janet in, Janet *o
     }
 
     /* If this is a nested continue (root_fiber already set), root the fiber
-     * so it survives GC. janet_collect only marks root_fiber, so without
-     * this a nested fiber (e.g., from janet_pcall in a C function) would be
-     * invisible to GC and could be collected while actively running. */
-    int fiber_rooted = (janet_vm.root_fiber != NULL);
+     * so it survives GC. janet_collect only marks root_fiber and its children,
+     * so without this other nested fibers (e.g., from janet_pcall in a C function)
+     * would be invisible to GC and could be collected while actively running. */
+    int is_child = janet_vm.fiber != NULL && janet_vm.fiber->child == fiber;
+    int fiber_rooted = janet_vm.root_fiber != NULL && !is_child;
     if (fiber_rooted) {
         janet_gcroot(janet_wrap_fiber(fiber));
     }
@@ -2057,6 +2058,7 @@ int janet_init(void) {
     janet_vm.gc_chunks = NULL;
     janet_vm.gc_last_chunk = NULL;
     janet_vm.gc_chunk_count = 0;
+    janet_vm.gc_stacks = NULL;
     janet_vm.gc_pool_live = 0;
     janet_vm.gc_pool_values = 0;
     janet_vm.gc_pool_credit = 0;
@@ -2100,6 +2102,10 @@ int janet_init(void) {
     for (int i = 0; i < JANET_COUNT_TYPES; i++) {
         janet_vm.type_keywords[i] = janet_ckeywordv(janet_type_names[i]);
         janet_gcroot(janet_vm.type_keywords[i]);
+    }
+    for (int i = 0; i <= JANET_STATUS_ALIVE; i++) {
+        janet_vm.status_keywords[i] = janet_ckeywordv(janet_status_names[i]);
+        janet_gcroot(janet_vm.status_keywords[i]);
     }
 
     /* Traversal */

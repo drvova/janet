@@ -120,7 +120,8 @@ void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */
 
 /* Functions of one argument that take only a few machine instructions. All of them
- * take a number, except for those from JANET_INTRINSIC_TYPE on, which take any value. */
+ * take a number, except for those from JANET_INTRINSIC_TYPE on. The type and not take
+ * any value, and the status takes a fiber. */
 typedef enum {
     JANET_INTRINSIC_NONE,
     JANET_INTRINSIC_ABS,
@@ -131,14 +132,16 @@ typedef enum {
     JANET_INTRINSIC_ROUND,
     JANET_INTRINSIC_TYPE,
     JANET_INTRINSIC_NOT,
+    JANET_INTRINSIC_STATUS,
     JANET_INTRINSIC_COUNT
 } JanetIntrinsic;
 
 /* The C functions for numbers, implemented in math.c. Starts with NULL. */
 extern const JanetCFunction janet_math_functions[JANET_INTRINSIC_TYPE];
-/* The others, implemented in corelib.c and math.c */
+/* The others, implemented in corelib.c, math.c and fiber.c */
 extern const JanetCFunction janet_type_function;
 extern const JanetCFunction janet_not_function;
+extern const JanetCFunction janet_fiber_status_function;
 
 /* The function that makes a string, from corelib.c */
 extern const JanetCFunction janet_string_function;
