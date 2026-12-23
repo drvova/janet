@@ -1406,7 +1406,7 @@
   [0 (/ -1 math/inf) 1 -2.5 1e300 5e-324 math/inf math/nan nil true false "" "text" 'symbol :keyword
    [] [1 2] '[] '[1 2] [[nil] '[true]] {} {:a 1} @[1] @{:a 1} @"buffer" (int/s64 7) (int/u64 7) print inc
    (fiber/new (fn [] 1)) stdout])
-(def tuple-sizes [0 1 2 3 4 5 11 12 13 20])
+(def tuple-sizes [0 1 2 3 4 5 11 12 13 14 15 20])
 (defn names [n] (seq [i :range [0 n]] (symbol "p" i)))
 (defn same-tuple? [a b]
   (and (= (type a) (type b)) (= (length a) (length b)) (= (hash a) (hash b)) (= (tuple/type a) (tuple/type b))
@@ -1431,7 +1431,7 @@
           (assert (= :found (in {want :found} got) (in {got :found} want)) "tuple as a key"))))))
 # A number of values that is only known at runtime
 (let [[plain compiled] (pair '(fn caller [xs ys] [;xs 1 ;ys :a]))]
-  (each n [0 1 5 6 10 11 40]
+  (each n [0 1 5 6 7 10 11 40]
     (def args [(range n) (map string (range (- 10 (min n 10))))])
     (assert (same-tuple? (plain ;args) (compiled ;args)) (string "spliced tuple " n))))
 
@@ -1454,7 +1454,7 @@
 
 # Arrays that are allocated in machine code, together with their values
 (defn same-items? [a b] (same-tuple? (tuple ;a) (tuple ;b)))
-(each size [0 1 2 3 4 5 14 15 16 20]
+(each size [0 1 2 3 4 5 14 15 16 17 18 20]
   (def params (names size))
   (def make (array ;params))
   (each form [~(fn caller ,(tuple/brackets ;params) ,make)
@@ -1473,7 +1473,7 @@
         (assert (same-items? want got) (string/format "%n %n, changed: %n" form items got)))
       (assert (same-items? items other) "arrays do not share values"))))
 (let [[plain compiled] (pair '(fn caller [xs ys] @[;xs 1 ;ys :a]))]
-  (each n [0 1 5 6 10 13 14 40]
+  (each n [0 1 5 6 10 13 14 15 16 40]
     (def args [(range n) (map string (range (- 10 (min n 10))))])
     (assert (same-items? (plain ;args) (compiled ;args)) (string "spliced array " n))))
 (each form

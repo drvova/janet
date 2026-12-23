@@ -40,7 +40,7 @@ static void janet_array_impl(JanetArray *array, int32_t capacity) {
     Janet *data = NULL;
     if (capacity > 0) {
         janet_vm.next_collection += capacity * sizeof(Janet);
-        data = janet_gcalloc_values(&array->gc, capacity);
+        data = janet_gcalloc_values(&array->gc, sizeof(Janet), capacity);
         if (NULL == data) {
             JANET_OUT_OF_MEMORY;
         }
@@ -69,7 +69,7 @@ JanetArray *janet_array_n(const Janet *elements, int32_t n) {
     JanetArray *array = janet_gcalloc(JANET_MEMORY_ARRAY, sizeof(JanetArray));
     array->capacity = n;
     array->count = n;
-    array->data = janet_gcalloc_values(&array->gc, n);
+    array->data = janet_gcalloc_values(&array->gc, sizeof(Janet), n);
     if (!array->data) {
         JANET_OUT_OF_MEMORY;
     }

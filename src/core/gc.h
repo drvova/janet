@@ -44,7 +44,7 @@
 #define JANET_GC_POOL_UNIT 16
 #define janet_gc_class(m) ((uint32_t)(janet_gc_header(m)->flags & JANET_MEM_CLASSBITS) >> JANET_MEM_CLASS_SHIFT)
 
-/* Set for arrays and function environments whose values are in a chunk as well */
+/* Set for arrays, tables and function environments whose contents are in a chunk as well */
 #define JANET_MEM_POOLED_VALUES 0x4000
 
 /* AddressSanitizer can only check blocks that are allocated one by one. */
@@ -107,12 +107,13 @@ typedef struct {
 
 #define JANET_GC_VALUES_MARK 0x56A100FF
 
-/* Memory for the values of an array or function environment. Few values are in a chunk, which
- * the flags of the owner remember, so only use these functions for them. The functions that
- * allocate return NULL if there is no memory, and then change nothing. */
-Janet *janet_gcalloc_values(JanetGCObject *owner, int32_t count);
+/* Memory for the values of an array or function environment, or the pairs of a table. Small
+ * contents are in a chunk, which the flags of the owner remember, so only use these functions
+ * for them. The functions that allocate return NULL if there is no memory, and then change
+ * nothing. */
+void *janet_gcalloc_values(JanetGCObject *owner, size_t item_size, int32_t count);
 Janet *janet_gcrealloc_values(JanetGCObject *owner, Janet *values, int32_t old_count, int32_t count);
-void janet_gcfree_values(JanetGCObject *owner, Janet *values);
+void janet_gcfree_values(JanetGCObject *owner, void *values);
 
 /* Recompute allocation threshold for next collection */
 void janet_gc_update_threshold(void);

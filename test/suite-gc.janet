@@ -122,6 +122,46 @@
     (break)))
 (assert (all = (map tuple/slice arrays) models) "arrays that change their size")
 
+# Tables that change their size, compared to arrays with the value of each key
+# Weak tables can lose keys that are copied by unmarshal, which these are not
+(def table-keys (tuple ;(range 8) ;(map |(keyword "key" $) (range 10)) true math/pi))
+(def key-count (length table-keys))
+(def tables (seq [_ :range [0 60]] @{}))
+(def table-models (seq [_ :range [0 60]] (array/new-filled key-count)))
+(defn same-table? [t model]
+  (and (= (length t) (count |(not (nil? $)) model))
+       (all (fn [k v] (= v (in t k))) table-keys model)
+       (all (fn [k] (not (nil? (in t k)))) (keys t))))
+(for step 0 40000
+  (def i (random 60))
+  (def t (tables i))
+  (def model (table-models i))
+  (def k (random key-count))
+  (case (random 16)
+    0 (do (table/clear t) (array/fill model nil))
+    1 (put tables i (table/clone t))
+    2 (put tables i (merge-into ((in [table/weak table/weak-keys table/weak-values table/new] (random 4)) (random 12)) t))
+    3 (put tables i (unmarshal (marshal t)))
+    4 (put tables i (merge-into @{} (table/to-struct t)))
+    5 (let [j (random 60)]
+        (merge-into t (tables j))
+        (eachp [k v] (table-models j) (unless (nil? v) (put model k v))))
+    6 (put tables i (table/proto-flatten t))
+    7 (each k (range k) (put t (table-keys k) nil) (put model k nil))
+    8 (do (put t (table-keys k) nil) (put model k nil))
+    9 (do (put t (table-keys k) nil) (put model k nil))
+    (do (put t (table-keys k) step) (put model k step)))
+  (if (zero? (% step 500)) (gccollect))
+  (unless (same-table? (tables i) (table-models i))
+    (assert false (string/format "table %q, expected %q" (tables i) (table-models i)))
+    (break)))
+(assert (all same-table? tables table-models) "tables that change their size")
+(for size 0 40
+  (def content (tabseq [i :range [0 size]] i (string i)))
+  (def literal (eval ~(table ,;(mapcat |[$ (string $)] (range size)))))
+  (gccollect)
+  (assert (all |(deep= content $) [literal (table/clone content) (merge content)]) (string "table with " size " entries")))
+
 # Variables of closures after the function has returned
 (defn make-counter [size start]
   (def params (seq [i :range [0 size]] (symbol "v" i)))

@@ -367,7 +367,7 @@ static void janet_deinit_block(JanetGCObject *mem) {
         case JANET_MEMORY_TABLE_WEAKK:
         case JANET_MEMORY_TABLE_WEAKV:
         case JANET_MEMORY_TABLE_WEAKKV:
-            janet_free(((JanetTable *) mem)->data);
+            janet_gcfree_values(mem, ((JanetTable *) mem)->data);
             break;
         case JANET_MEMORY_FIBER: {
             JanetFiber *f = (JanetFiber *)mem;
@@ -731,24 +731,20 @@ void *janet_gcalloc(enum JanetMemoryType type, size_t size) {
     return janet_gc_add_block(vm, mem, type, size, size_class);
 }
 
-/* The most values that are in a chunk */
-#define JANET_GC_VALUES_MAX \
-    (JANET_GC_POOL_MAX ? (JANET_GC_POOL_MAX - (int32_t) sizeof(JanetGCValues)) / (int32_t) sizeof(Janet) : -1)
-
-static JanetGCObject *janet_gc_values_block(Janet *values) {
+static JanetGCObject *janet_gc_values_block(void *values) {
     JanetGCObject *mem = (JanetGCObject *)((char *) values - offsetof(JanetGCValues, values));
     janet_assert((mem->flags & ~JANET_MEM_CLASSBITS) == JANET_GC_VALUES_MARK,
-                 "values of an array were replaced or overwritten");
+                 "contents of an array or table were replaced or overwritten");
     return mem;
 }
 
-Janet *janet_gcalloc_values(JanetGCObject *owner, int32_t count) {
-    if (count < 0 || count > JANET_GC_VALUES_MAX) {
-        Janet *values = array_allocate(sizeof(Janet), count);
+void *janet_gcalloc_values(JanetGCObject *owner, size_t item_size, int32_t count) {
+    if (!JANET_GC_POOL_MAX || count < 0 || (size_t) count > (JANET_GC_POOL_MAX - sizeof(JanetGCValues)) / item_size) {
+        void *values = array_allocate(item_size, count);
         if (NULL != values) owner->flags &= ~JANET_MEM_POOLED_VALUES;
         return values;
     }
-    size_t size = sizeof(JanetGCValues) + (size_t) count * sizeof(Janet);
+    size_t size = sizeof(JanetGCValues) + (size_t) count * item_size;
     uint32_t size_class = (uint32_t)((size + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT);
     JanetVM *vm = &janet_vm;
     if (NULL == vm->gc_free[size_class]) janet_gc_add_chunk(size_class);
@@ -762,18 +758,18 @@ Janet *janet_gcalloc_values(JanetGCObject *owner, int32_t count) {
 }
 
 Janet *janet_gcrealloc_values(JanetGCObject *owner, Janet *values, int32_t old_count, int32_t count) {
-    if (NULL == values) return janet_gcalloc_values(owner, count);
+    if (NULL == values) return janet_gcalloc_values(owner, sizeof(Janet), count);
     if (!(owner->flags & JANET_MEM_POOLED_VALUES)) return janet_realloc(values, (size_t) count * sizeof(Janet));
     if (count <= old_count) return values;
     JanetGCObject old_owner = *owner;
-    Janet *new_values = janet_gcalloc_values(owner, count);
+    Janet *new_values = janet_gcalloc_values(owner, sizeof(Janet), count);
     if (NULL == new_values) return NULL;
     memcpy(new_values, values, (size_t) old_count * sizeof(Janet));
     janet_gcfree_values(&old_owner, values);
     return new_values;
 }
 
-void janet_gcfree_values(JanetGCObject *owner, Janet *values) {
+void janet_gcfree_values(JanetGCObject *owner, void *values) {
     if (!(owner->flags & JANET_MEM_POOLED_VALUES)) {
         janet_free(values);
         return;

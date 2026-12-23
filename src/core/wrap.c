@@ -90,16 +90,6 @@ MACRO_FILL(JanetTupleHead *, tuple_head, JanetTuple)
 
 /*****/
 
-void *janet_memalloc_empty(int32_t count) {
-    void *mem = array_allocate(sizeof(JanetKV), count);
-    janet_vm.next_collection += (size_t) count * sizeof(JanetKV);
-    if (NULL == mem) {
-        JANET_OUT_OF_MEMORY;
-    }
-    janet_memempty((JanetKV *) mem, count);
-    return mem;
-}
-
 void janet_memempty(JanetKV *mem, int32_t count) {
     int32_t i;
     for (i = 0; i < count; i++) {

@@ -28,39 +28,43 @@
 #include <math.h>
 #endif
 
+/* Tables that are not garbage collected. The memory of the first kind is scratch memory. The
+ * second kind can outlive the chunks of the garbage collector, and only uses janet_malloc. */
 #define JANET_TABLE_FLAG_STACK 0x10000
+#define JANET_TABLE_FLAG_RAW 0x20000
 
-static void *janet_memalloc_empty_local(int32_t count) {
-    int32_t i;
-    void *mem = janet_smalloc((size_t) count * sizeof(JanetKV));
-    JanetKV *mmem = (JanetKV *)mem;
-    for (i = 0; i < count; i++) {
-        JanetKV *kv = mmem + i;
-        kv->key = janet_wrap_nil();
-        kv->value = janet_wrap_nil();
+static JanetKV *janet_table_alloc_data(JanetTable *table, int32_t capacity) {
+    JanetKV *data;
+    if (table->gc.flags & JANET_TABLE_FLAG_STACK) {
+        data = janet_smalloc((size_t) capacity * sizeof(JanetKV));
+    } else {
+        if (table->gc.flags & JANET_TABLE_FLAG_RAW) {
+            data = array_allocate(sizeof(JanetKV), capacity);
+        } else {
+            data = janet_gcalloc_values(&table->gc, sizeof(JanetKV), capacity);
+        }
+        if (NULL == data) {
+            JANET_OUT_OF_MEMORY;
+        }
+        janet_vm.next_collection += (size_t) capacity * sizeof(JanetKV);
     }
-    return mem;
+    janet_memempty(data, capacity);
+    return data;
 }
 
-static JanetTable *janet_table_init_impl(JanetTable *table, int32_t count, int stackalloc) {
-    JanetKV *data;
-    int32_t capacity = janet_dict_capacity(count);
-    if (stackalloc) table->gc.flags = JANET_TABLE_FLAG_STACK;
-    if (capacity) {
-        if (stackalloc) {
-            data = janet_memalloc_empty_local(capacity);
-        } else {
-            data = (JanetKV *) janet_memalloc_empty(capacity);
-            if (NULL == data) {
-                JANET_OUT_OF_MEMORY;
-            }
-        }
-        table->data = data;
-        table->capacity = capacity;
+/* The owner is a table, or a copy of its header from before other data was allocated */
+static void janet_table_free_data(JanetGCObject *owner, JanetKV *data) {
+    if (owner->flags & JANET_TABLE_FLAG_STACK) {
+        janet_sfree(data);
     } else {
-        table->data = NULL;
-        table->capacity = 0;
+        janet_gcfree_values(owner, data);
     }
+}
+
+static JanetTable *janet_table_init_impl(JanetTable *table, int32_t count) {
+    int32_t capacity = janet_dict_capacity(count);
+    table->data = capacity ? janet_table_alloc_data(table, capacity) : NULL;
+    table->capacity = capacity;
     table->count = 0;
     table->deleted = 0;
     table->proto = NULL;
@@ -69,43 +73,41 @@ static JanetTable *janet_table_init_impl(JanetTable *table, int32_t count, int s
 
 /* Initialize a table (for use with scratch memory) */
 JanetTable *janet_table_init(JanetTable *table, int32_t capacity) {
-    return janet_table_init_impl(table, capacity, 1);
+    table->gc.flags = JANET_TABLE_FLAG_STACK;
+    return janet_table_init_impl(table, capacity);
 }
 
 /* Initialize a table without using scratch memory */
 JanetTable *janet_table_init_raw(JanetTable *table, int32_t capacity) {
-    return janet_table_init_impl(table, capacity, 0);
+    table->gc.flags = JANET_TABLE_FLAG_RAW;
+    return janet_table_init_impl(table, capacity);
 }
 
 /* Deinitialize a table */
 void janet_table_deinit(JanetTable *table) {
-    if (table->gc.flags & JANET_TABLE_FLAG_STACK) {
-        janet_sfree(table->data);
-    } else {
-        janet_free(table->data);
-    }
+    janet_table_free_data(&table->gc, table->data);
 }
 
 /* Create a new table */
 
 JanetTable *janet_table(int32_t capacity) {
     JanetTable *table = janet_gcalloc(JANET_MEMORY_TABLE, sizeof(JanetTable));
-    return janet_table_init_impl(table, capacity, 0);
+    return janet_table_init_impl(table, capacity);
 }
 
 JanetTable *janet_table_weakk(int32_t capacity) {
     JanetTable *table = janet_gcalloc(JANET_MEMORY_TABLE_WEAKK, sizeof(JanetTable));
-    return janet_table_init_impl(table, capacity, 0);
+    return janet_table_init_impl(table, capacity);
 }
 
 JanetTable *janet_table_weakv(int32_t capacity) {
     JanetTable *table = janet_gcalloc(JANET_MEMORY_TABLE_WEAKV, sizeof(JanetTable));
-    return janet_table_init_impl(table, capacity, 0);
+    return janet_table_init_impl(table, capacity);
 }
 
 JanetTable *janet_table_weakkv(int32_t capacity) {
     JanetTable *table = janet_gcalloc(JANET_MEMORY_TABLE_WEAKKV, sizeof(JanetTable));
-    return janet_table_init_impl(table, capacity, 0);
+    return janet_table_init_impl(table, capacity);
 }
 
 /* Find the bucket that contains the given key. Will also return
@@ -116,17 +118,9 @@ JanetKV *janet_table_find(JanetTable *t, Janet key) {
 
 /* Resize the dictionary table. */
 static void janet_table_rehash(JanetTable *t, int32_t size) {
+    JanetGCObject old_owner = t->gc;
     JanetKV *olddata = t->data;
-    JanetKV *newdata;
-    int islocal = t->gc.flags & JANET_TABLE_FLAG_STACK;
-    if (islocal) {
-        newdata = (JanetKV *) janet_memalloc_empty_local(size);
-    } else {
-        newdata = (JanetKV *) janet_memalloc_empty(size);
-        if (NULL == newdata) {
-            JANET_OUT_OF_MEMORY;
-        }
-    }
+    JanetKV *newdata = janet_table_alloc_data(t, size);
     int32_t oldcapacity = t->capacity;
     t->data = newdata;
     t->capacity = size;
@@ -138,11 +132,7 @@ static void janet_table_rehash(JanetTable *t, int32_t size) {
             *newkv = *kv;
         }
     }
-    if (islocal) {
-        janet_sfree(olddata);
-    } else {
-        janet_free(olddata);
-    }
+    janet_table_free_data(&old_owner, olddata);
 }
 
 /* Get a value out of the table */
@@ -260,7 +250,7 @@ JanetTable *janet_table_clone(JanetTable *table) {
     newTable->capacity = table->capacity;
     newTable->deleted = table->deleted;
     newTable->proto = table->proto;
-    newTable->data = array_allocate(sizeof(JanetKV), newTable->capacity);
+    newTable->data = janet_gcalloc_values(&newTable->gc, sizeof(JanetKV), newTable->capacity);
     if (NULL == newTable->data) {
         JANET_OUT_OF_MEMORY;
     }
