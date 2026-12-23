@@ -485,6 +485,30 @@ JANET_CORE_FN(cfun_fiber_setenv,
     return argv[0];
 }
 
+const int32_t janet_fiber_mask_flags[256] = {
+    ['0'] = JANET_FIBER_MASK_USER0,
+    ['1'] = JANET_FIBER_MASK_USER1,
+    ['2'] = JANET_FIBER_MASK_USER2,
+    ['3'] = JANET_FIBER_MASK_USER3,
+    ['4'] = JANET_FIBER_MASK_USER4,
+    ['5'] = JANET_FIBER_MASK_USER5,
+    ['6'] = JANET_FIBER_MASK_USER6,
+    ['7'] = JANET_FIBER_MASK_USER7,
+    ['8'] = JANET_FIBER_MASK_USER8,
+    ['9'] = JANET_FIBER_MASK_USER9,
+    ['a'] = JANET_FIBER_MASK_DEBUG | JANET_FIBER_MASK_ERROR | JANET_FIBER_MASK_USER | JANET_FIBER_MASK_YIELD,
+    ['t'] = JANET_FIBER_MASK_ERROR | JANET_FIBER_MASK_USER0 | JANET_FIBER_MASK_USER1 |
+            JANET_FIBER_MASK_USER2 | JANET_FIBER_MASK_USER3 | JANET_FIBER_MASK_USER4,
+    ['d'] = JANET_FIBER_MASK_DEBUG,
+    ['e'] = JANET_FIBER_MASK_ERROR,
+    ['u'] = JANET_FIBER_MASK_USER,
+    ['y'] = JANET_FIBER_MASK_YIELD,
+    ['w'] = JANET_FIBER_MASK_USER9,
+    ['r'] = JANET_FIBER_MASK_USER8,
+    ['i'] = JANET_FIBER_ENV_INHERIT,
+    ['p'] = JANET_FIBER_ENV_PROTO
+};
+
 JANET_CORE_FN(cfun_fiber_new,
               "(fiber/new func &opt sigmask env)",
               "Create a new fiber with function body func. Can optionally "
@@ -528,66 +552,31 @@ JANET_CORE_FN(cfun_fiber_new,
         fiber->flags = JANET_FIBER_RESUME_NO_USEVAL | JANET_FIBER_RESUME_NO_SKIP;
         janet_fiber_set_status(fiber, JANET_STATUS_NEW);
         for (i = 0; i < view.len; i++) {
-            if (view.bytes[i] >= '0' && view.bytes[i] <= '9') {
-                fiber->flags |= JANET_FIBER_MASK_USERN(view.bytes[i] - '0');
-            } else {
-                switch (view.bytes[i]) {
-                    default:
-                        janet_panicf("invalid flag %c, expected a, t, d, e, u, y, w, r, i, or p", view.bytes[i]);
-                        break;
-                    case 'a':
-                        fiber->flags |=
-                            JANET_FIBER_MASK_DEBUG |
-                            JANET_FIBER_MASK_ERROR |
-                            JANET_FIBER_MASK_USER |
-                            JANET_FIBER_MASK_YIELD;
-                        break;
-                    case 't':
-                        fiber->flags |=
-                            JANET_FIBER_MASK_ERROR |
-                            JANET_FIBER_MASK_USER0 |
-                            JANET_FIBER_MASK_USER1 |
-                            JANET_FIBER_MASK_USER2 |
-                            JANET_FIBER_MASK_USER3 |
-                            JANET_FIBER_MASK_USER4;
-                        break;
-                    case 'd':
-                        fiber->flags |= JANET_FIBER_MASK_DEBUG;
-                        break;
-                    case 'e':
-                        fiber->flags |= JANET_FIBER_MASK_ERROR;
-                        break;
-                    case 'u':
-                        fiber->flags |= JANET_FIBER_MASK_USER;
-                        break;
-                    case 'y':
-                        fiber->flags |= JANET_FIBER_MASK_YIELD;
-                        break;
-                    case 'w':
-                        fiber->flags |= JANET_FIBER_MASK_USER9;
-                        break;
-                    case 'r':
-                        fiber->flags |= JANET_FIBER_MASK_USER8;
-                        break;
-                    case 'i':
-                        if (!janet_vm.fiber->env) {
-                            janet_vm.fiber->env = janet_table(0);
-                        }
-                        fiber->env = janet_vm.fiber->env;
-                        break;
-                    case 'p':
-                        if (!janet_vm.fiber->env) {
-                            janet_vm.fiber->env = janet_table(0);
-                        }
-                        fiber->env = janet_table(0);
-                        fiber->env->proto = janet_vm.fiber->env;
-                        break;
+            int32_t flag = janet_fiber_mask_flags[view.bytes[i]];
+            if (!flag) {
+                janet_panicf("invalid flag %c, expected a, t, d, e, u, y, w, r, i, or p", view.bytes[i]);
+            }
+            if (flag & (JANET_FIBER_ENV_INHERIT | JANET_FIBER_ENV_PROTO)) {
+                if (!janet_vm.fiber->env) {
+                    janet_vm.fiber->env = janet_table(0);
                 }
+                if (flag == JANET_FIBER_ENV_INHERIT) {
+                    fiber->env = janet_vm.fiber->env;
+                } else {
+                    fiber->env = janet_table(0);
+                    fiber->env->proto = janet_vm.fiber->env;
+                }
+            } else {
+                fiber->flags |= flag;
             }
         }
     }
     return janet_wrap_fiber(fiber);
 }
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_fiber_new_function = cfun_fiber_new;
+#endif
 
 JANET_CORE_FN(cfun_fiber_status,
               "(fiber/status fib)",

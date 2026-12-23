@@ -1445,6 +1445,121 @@
       (assert (= 3 (fiber/last-value fib)) "steps in a fiber")
       (assert (deep= [1 6 :pending] (slice (f g) 0 3)) "without the breakpoint"))))
 
+# New fibers are the same as from C code. Marshaling them includes their flags and whole stack,
+# which starts as one of a dead fiber.
+(defn dirty-stacks []
+  (def fill (fn [] (let [a 1 b 2 c 3 d 4 e 5 f 6 g 7 h 8 i 9 j 10] (yield [a b c d e f g h i j]))))
+  (def full (asm ~{:bytecode @[,;(seq [i :range [0 56]] ~(ldi ,i ,i)) (sig 0 0 3) (ret 0)]}))
+  (repeat 20 (resume (fiber/new fill)) (resume (fiber/new full)))
+  (gccollect))
+(defn describe-new [f args]
+  (match (protect (f args))
+    [true fib] (let [run (fiber/new (fn [] (resume fib 5)) :a)]
+                 [(string (marshal fib)) (fiber/status fib) (fiber/maxstack fib) (fiber/last-value fib)
+                  (fiber/can-resume? fib) (resume run) (fiber/status run) (fiber/status fib)])
+    failed failed))
+(def makers
+  (pair '(fn caller [args]
+           (case (length args)
+             0 (fiber/new)
+             1 (do (def r (fiber/new (args 0))) r)
+             2 (do (def r (fiber/new (args 0) (args 1))) r)
+             3 (fiber/new (args 0) (args 1) (args 2))
+             (fiber/new (args 0) (args 1) (args 2) (args 3))))))
+(def tail-makers (pair '(fn caller [args] (if (= 1 (length args)) (fiber/new (args 0)) (fiber/new (args 0) (args 1))))))
+(defn sized [n] (asm ~{:bytecode @[(ldi ,(- n 1) ,n) (ret ,(- n 1))]}))
+(assert (= 57 ((disasm (sized 57)) :slotcount)) "slot count")
+(def bodies [(fn [] 1) (fn [x] x) (fn [&opt x] x) (fn [x &opt y] [x y]) (fn [& x] x) (fn [x & y] [x y])
+             (fn [&keys x] x) (fn [&named a] a) (fn [x y] x) (fn [] (error 1)) (fn [] (yield 1))])
+(def masks [: :a :t :d :e :u :y :w :r :i :p :ie :ti :yi :i0 :ip :pi :ey0123456789 "ye" @"ye" 'ye "" :x :y! :yx "\0" "\xFF"
+            nil 1 [] ;(seq [i :range [0 10]] (keyword i)) :aaaaaaaaaaaaaaaaaaaa])
+(def argument-lists
+  [[] [nil] [1] [:key] [print] [@[]]
+   ;(map tuple bodies)
+   ;(seq [m :in masks] [(bodies 0) m])
+   ;(seq [b :in bodies m :in [:yi :e :p]] [b m])
+   ;(seq [n :range [1 70]] [(sized n)])
+   ;(seq [n :in [1 2 55 56 57 120]] [(sized n) :ie])
+   ;(seq [e :in [nil @{:c 3} {} 1]] [(bodies 0) :y e])
+   ;(seq [e :in [nil @{:c 3} {} 1] m :in [:i :p :e nil]] [(bodies 0) m e])
+   [(bodies 0) :y @{} 1]])
+# A small environment, which gets marshaled as well
+(defn with-small-env [f] (resume (fiber/new f :y @{:small true})))
+(with-small-env
+  (fn []
+    (each fs [makers tail-makers]
+      (each args (if (= fs makers) argument-lists (filter |(<= 1 (length $) 2) argument-lists))
+        (dirty-stacks)
+        (def expected (describe-new (fs 0) args))
+        (dirty-stacks)
+        (repeat 2 # with a stack of a dead fiber, and maybe without
+          (assert (deep= expected (describe-new (fs 1) args)) (string/format "new fiber %n" args)))))))
+
+# The environment is shared, even if there was none before
+(each f (pair '(fn caller [body]
+                 (def a (fiber/new body :i))
+                 (def b (fiber/new body :yi))
+                 (def c (fiber/new body :p))
+                 [(fiber/getenv (fiber/current)) (fiber/getenv a) (fiber/getenv b) (fiber/getenv c)]))
+  (each env [nil @{:x 1}]
+    (dirty-stacks)
+    (def [current a b c] (resume (fiber/new (fn [] (f (fn [] 1))) :y env)))
+    (assert (table? current) "environment")
+    (when env (assert (= env current) "same environment"))
+    (assert (and (= current a) (= current b) (not= current c) (= current (table/getproto c))) "environments of new fibers")))
+
+# Every fiber has a stack of its own, and garbage collection finds everything on it
+(each f (pair '(fn caller [n]
+                 (def fibers (seq [i :range [0 n]] (coro (def a @[i]) (yield a) (def b @[a i]) (yield b) [a b])))
+                 (def first-values (map resume fibers))
+                 (gccollect)
+                 (def more (seq [i :range [0 n]] (coro (yield (string "text " i)) i)))
+                 (each m more (resume m))
+                 (def second-values (map resume fibers))
+                 (gccollect)
+                 [first-values second-values (map resume fibers) (map resume more)]))
+  (repeat 3
+    (assert (deep= [(seq [i :range [0 500]] @[i]) (seq [i :range [0 500]] @[@[i] i])
+                    (seq [i :range [0 500]] [@[i] @[@[i] i]]) (range 500)]
+                   (f 500)) "many new fibers")))
+
+# With what other fibers have left behind in the same memory
+(each f (pair '(fn caller [body] (def r (fiber/new body)) r))
+  (def f0 (fn [] (yield 7)))
+  (repeat 30 (resume (fiber/new f0)))
+  (gccollect)
+  (def new (seq [_ :range [0 40]] (f f0)))
+  (assert (all |(nil? (fiber/last-value $)) new) "last value of a new fiber"))
+(each f (pair '(fn caller [body] (def r (hash body)) (def s (fiber/new)) [r s]))
+  (def [success err] (protect (f (sized 5))))
+  (assert (and (not success) (string/has-prefix? "arity mismatch" err)) "fiber without a function"))
+
+# Sizes around that of the usual stack, which would damage its neighbors if it was too small
+(each f (pair '(fn caller [body] (def r (fiber/new body)) r))
+  (repeat 3
+    (dirty-stacks)
+    (each n [55 56 57 58 59 60] (assert (= [n n] [(resume (f (sized n))) (resume (f (sized n)))]) "size of a stack")))
+  (repeat 3 (gccollect)))
+
+# Without free blocks, while there still are free stacks
+(let [interval (gcinterval)]
+  (each f (pair '(fn caller [body] (def r (fiber/new body)) r))
+    (dirty-stacks)
+    (gcsetinterval 0x10000000)
+    (def kept (seq [n :range [60 160] i :range [0 1000]] (string/repeat "x" n)))
+    (assert (deep= (range 40) (seq [i :range [0 40]] (resume (f (fn [] i))))) "no free blocks")
+    (gcsetinterval interval)))
+
+# The instruction that calls fiber/new can call something else after a jump
+(defn jump-target [] 1)
+(def jump
+  '{:arity 2 :slotcount 4 
+    :bytecode @[(push 0) (movn 2 1) (jmpif 1 2) (ldc 2 0) (call 3 2) (ret 3)]})
+(each f [(asm (put (table ;(kvs jump)) :constants [fiber/new]))
+         (codegen/compile (asm (put (table ;(kvs jump)) :constants [fiber/new])))]
+  (assert (= :fiber (type (f jump-target nil))) "call after a jump")
+  (assert (= [jump-target] (f jump-target tuple)) "call something else after a jump"))
+
 # Types of values, and comparisons with keywords
 (def typed-values
   [nil true false 0 -7.5 math/nan (- math/nan) math/inf math/-inf "a" 'a :a :number :table [1] '[2] @[] {:a 1} @{} @"b"

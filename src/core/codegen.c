@@ -1737,6 +1737,7 @@ static int32_t cg_native_stub(const JanetFuncDef *def, int32_t pc) {
         if (fun == cg_slice_function(i)) return CG_FIELD(JanetVM, codegen_slice);
     if (fun == janet_string_function) return CG_FIELD(JanetVM, codegen_string);
     if (fun == janet_array_push_function) return CG_FIELD(JanetVM, codegen_array_push);
+    if (fun == janet_fiber_new_function) return CG_FIELD(JanetVM, codegen_new_fiber);
     for (int i = 0; i < JANET_PUSH_COUNT; i++)
         if (fun == janet_push_functions[i]) return CG_FIELD(JanetVM, codegen_push[0]) + i * (int32_t) sizeof(void *);
     return 0;
@@ -3598,6 +3599,140 @@ static void cg_stub_array_push(Codegen *c) {
     cg_native_stub_end(c, &use_c);
 }
 
+/* Create a fiber as described at cg_native_stub, as janet_fiber does. C code handles functions that
+ * collect their arguments or need a larger stack, new environments, and masks besides keywords.
+ * It also does so if there is no free block or stack, or if it would be time to collect garbage
+ * afterwards. */
+static void cg_stub_new_fiber(Codegen *c) {
+    static const uint8_t save[] = { 0x50 }; /* push rax */
+    const int32_t head = JANET_FRAME_SIZE * (int32_t) sizeof(Janet);
+    const int32_t flags_base = JANET_STATUS_NEW << JANET_FIBER_STATUS_OFFSET |
+                               JANET_FIBER_RESUME_NO_USEVAL | JANET_FIBER_RESUME_NO_SKIP;
+    const Reg tag = RCX, data = R11, argc = R10, func = RDI, flags = R8;
+    SlowJumps use_c = { {0}, 0 };
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_mov_imm64(c, RCX, janet_wrap_cfunction(janet_fiber_new_function).u64);
+    cg_op_rr(c, CG_W | CG_CMP, RCX, RAX);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_load_arguments(c, &use_c, data, argc);
+    cg_op_rm(c, CG_LEA, RCX, argc, -1);
+    cg_cmp_imm(c, RCX, 1);
+    cg_slow_if(c, &use_c, CC_A); /* unsigned, so includes no arguments */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, func, data, CG_SLOT(0));
+    cg_split_pointer(c, func, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_FUNCTION));
+    cg_slow_if(c, &use_c, CC_NE);
+
+    const Reg mask = RAX, length = RDX, meanings = RSI, env = RSI;
+    cg_mov_imm64(c, flags, flags_base | JANET_FIBER_MASK_YIELD);
+    cg_cmp_imm(c, argc, 2);
+    size_t no_mask = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, mask, data, CG_SLOT(1));
+    cg_split_pointer(c, mask, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_KEYWORD));
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_mov_imm64(c, flags, flags_base);
+    cg_op_rm(c, CG_MOV_LOAD, length, mask, CG_STRING_FIELD(length));
+    cg_mov_imm64(c, meanings, (uint64_t)(uintptr_t) janet_fiber_mask_flags);
+    size_t check = cg_jump_start(c, CC_ALWAYS);
+    size_t loop = c->count;
+    cg_op_rm(c, CG_LEA, length, length, -1);
+    cg_op_rx(c, CG_MOVZX_LOAD8, RCX, mask, length, 0);
+    cg_op_rx(c, CG_MOV_LOAD, RCX, meanings, RCX, 2);
+    cg_op_rr(c, CG_TEST, RCX, RCX);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_OR, RCX, flags);
+    cg_jump_here(c, check);
+    cg_op_rr(c, CG_TEST, length, length);
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), loop);
+    cg_jump_here(c, no_mask);
+    cg_op_rr(c, CG_XOR, env, env);
+    cg_cmp_imm(c, flags, JANET_FIBER_ENV_INHERIT);
+    size_t no_env = cg_jump_start(c, CC_L);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, env, CG_FIBER, CG_FIELD(JanetFiber, env));
+    cg_op_rr(c, CG_W | CG_TEST, env, env);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_SUB, flags);
+    cg_emit4(c, JANET_FIBER_ENV_INHERIT);
+    cg_cmp_imm(c, flags, JANET_FIBER_ENV_INHERIT);
+    cg_slow_if(c, &use_c, CC_GE); /* JANET_FIBER_ENV_PROTO */
+    cg_jump_here(c, no_env);
+
+    const Reg def = RCX, top = R10, stack = R9, fiber = R11, collection = RAX, zero = RDX, nil = RDX;
+    const int32_t size_class = CG_SIZE_CLASS(sizeof(JanetFiber));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, def, func, CG_FIELD(JanetFunction, def));
+    cg_cmp_mem_imm(c, def, CG_FIELD(JanetFuncDef, min_arity), 1);
+    cg_slow_if(c, &use_c, CC_G);
+    cg_op_rm(c, CG_TEST_IMM, 0, def, CG_FIELD(JanetFuncDef, flags));
+    cg_emit4(c, JANET_FUNCDEF_FLAG_VARARG);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rm(c, CG_MOV_LOAD, top, def, CG_FIELD(JanetFuncDef, slotcount));
+    cg_op_rm(c, CG_LEA, top, top, 2 * JANET_FRAME_SIZE);
+    cg_cmp_imm(c, top, JANET_GC_STACK_CAPACITY);
+    cg_slow_if(c, &use_c, CC_G);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, collection, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_LEA, collection, collection,
+             (int32_t) sizeof(JanetFiber) + JANET_GC_STACK_CAPACITY * (int32_t) sizeof(Janet));
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, collection, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    cg_slow_if(c, &use_c, CC_AE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, stack, CG_VM, CG_FIELD(JanetVM, gc_stacks));
+    cg_op_rr(c, CG_W | CG_TEST, stack, stack);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, fiber, CG_VM, CG_FREE_LIST(size_class));
+    cg_op_rr(c, CG_W | CG_TEST, fiber, fiber);
+    cg_slow_if(c, &use_c, CC_E);
+
+    cg_op_rm(c, CG_W | CG_MOV_STORE, collection, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_track_block(c, fiber, JANET_MEMORY_FIBER, size_class, 0);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, stack, 0);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RAX, CG_VM, CG_FIELD(JanetVM, gc_stacks));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, stack, fiber, CG_FIELD(JanetFiber, data));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, env, fiber, CG_FIELD(JanetFiber, env));
+    cg_op_rm(c, CG_MOV_STORE, flags, fiber, CG_FIELD(JanetFiber, flags));
+    cg_op_rm(c, CG_MOV_STORE, top, fiber, CG_FIELD(JanetFiber, stackstart));
+    cg_op_rm(c, CG_MOV_STORE, top, fiber, CG_FIELD(JanetFiber, stacktop));
+
+    /* Two at once. The last one can be in the frame, which is only set up afterwards. */
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, nil, fiber, CG_FIELD(JanetFiber, last_value));
+    loop = c->count;
+    cg_op_rx(c, CG_W | CG_MOV_STORE, nil, stack, top, 3);
+    c->code[c->count - 1] = (uint8_t) -8;
+    cg_op_rx(c, CG_W | CG_MOV_STORE, nil, stack, top, 3);
+    c->code[c->count - 1] = (uint8_t) -16;
+    cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, top);
+    cg_emit1(c, 2);
+    cg_cmp_imm(c, top, JANET_FRAME_SIZE);
+    cg_jump_patch(c, cg_jump_start(c, CC_G), loop);
+
+    cg_op_rr(c, CG_XOR, zero, zero);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, def, CG_FIELD(JanetFuncDef, bytecode));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RAX, stack, head + CG_FRAME(pc));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, func, stack, head + CG_FRAME(func));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, stack, head + CG_FRAME(env));
+    cg_op_rm(c, CG_MOV_STORE, zero, stack, head + CG_FRAME(prevframe));
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, stack, head + CG_FRAME(flags));
+    cg_emit4(c, JANET_STACKFRAME_ENTRANCE);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, fiber, CG_FIELD(JanetFiber, frame));
+    cg_emit4(c, JANET_FRAME_SIZE);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, fiber, CG_FIELD(JanetFiber, capacity));
+    cg_emit4(c, JANET_GC_STACK_CAPACITY);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, fiber, CG_FIELD(JanetFiber, maxstack));
+    cg_emit4(c, JANET_STACK_MAX);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, child));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, parent));
+#ifdef JANET_EV
+    cg_op_rm(c, CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, sched_id));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, ev_callback));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, ev_stream));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, ev_state));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, zero, fiber, CG_FIELD(JanetFiber, supervisor_channel));
+#endif
+    cg_op_rr(c, CG_W | CG_MOV_STORE, fiber, RAX);
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_FIBER));
+    cg_native_stub_end(c, &use_c);
+}
+
 /* Slice an array or tuple as described at cg_native_stub, if it is small enough */
 static void cg_stub_slice(Codegen *c) {
     static const uint8_t save[] = { 0x50 };                     /* push rax */
@@ -4852,6 +4987,8 @@ static int cg_ensure_stubs(void) {
     cg_stub_string(&c);
     size_t array_push_offset = c.count;
     cg_stub_array_push(&c);
+    size_t new_fiber_offset = c.count;
+    cg_stub_new_fiber(&c);
     size_t collect_offset = c.count;
     cg_stub_transfer(&c, janet_vm_op_collect);
     size_t find_get_offset = c.count;
@@ -4902,6 +5039,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_slice = code + slice_offset;
     janet_vm.codegen_string = code + string_offset;
     janet_vm.codegen_array_push = code + array_push_offset;
+    janet_vm.codegen_new_fiber = code + new_fiber_offset;
     for (int i = 0; i < JANET_PUSH_COUNT; i++) janet_vm.codegen_push[i] = code + push_offsets[i];
     janet_vm.codegen_collect = code + collect_offset;
     janet_vm.codegen_find_get = code + find_get_offset;

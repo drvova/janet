@@ -65,6 +65,12 @@
 /* Not on gc header */
 #define JANET_FIBER_EV_FLAG_IN_FLIGHT 0x1
 
+/* Meaning of the characters in the mask of fiber/new, as bits of the flags of a fiber. The two that
+ * select its environment have a bit of their own that no fiber has. 0 for invalid characters. */
+#define JANET_FIBER_ENV_INHERIT 0x10000000
+#define JANET_FIBER_ENV_PROTO   0x20000000
+extern const int32_t janet_fiber_mask_flags[256];
+
 #define janet_fiber_set_status(f, s) do {\
     (f)->flags &= ~JANET_FIBER_STATUS_MASK;\
     (f)->flags |= (s) << JANET_FIBER_STATUS_OFFSET;\

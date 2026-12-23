@@ -160,6 +160,9 @@ extern const JanetCFunction janet_push_functions[JANET_PUSH_COUNT];
 /* The function that adds its arguments to an array, from array.c */
 extern const JanetCFunction janet_array_push_function;
 
+/* The function that creates a fiber, from fiber.c */
+extern const JanetCFunction janet_fiber_new_function;
+
 #endif
 
 /* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the
