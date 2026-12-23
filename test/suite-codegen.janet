@@ -1406,7 +1406,7 @@
   [0 (/ -1 math/inf) 1 -2.5 1e300 5e-324 math/inf math/nan nil true false "" "text" 'symbol :keyword
    [] [1 2] '[] '[1 2] [[nil] '[true]] {} {:a 1} @[1] @{:a 1} @"buffer" (int/s64 7) (int/u64 7) print inc
    (fiber/new (fn [] 1)) stdout])
-(def tuple-sizes [0 1 2 3 4 5 11 12 13 14 15 20])
+(def tuple-sizes [0 1 2 3 4 5 11 12 13 14 15 16 17 18 19 24])
 (defn names [n] (seq [i :range [0 n]] (symbol "p" i)))
 (defn same-tuple? [a b]
   (and (= (type a) (type b)) (= (length a) (length b)) (= (hash a) (hash b)) (= (tuple/type a) (tuple/type b))
@@ -1454,7 +1454,7 @@
 
 # Arrays that are allocated in machine code, together with their values
 (defn same-items? [a b] (same-tuple? (tuple ;a) (tuple ;b)))
-(each size [0 1 2 3 4 5 14 15 16 17 18 20]
+(each size [0 1 2 3 4 5 14 15 16 17 18 20 21 22 25]
   (def params (names size))
   (def make (array ;params))
   (each form [~(fn caller ,(tuple/brackets ;params) ,make)
@@ -1490,12 +1490,85 @@
                    result))
     (assert (deep= ;results) (string/format "%n with %d" form n))))
 
+# Structs and tables with constant keys that are created in machine code
+(defn same-pairs? [a b]
+  (def [ks other-ks] [(keys a) (keys b)])
+  (and (= (type a) (type b)) (= (length a) (length b))
+       (or (table? a) (= (hash a) (hash b)))
+       # In the order of their slots
+       (same-tuple? (tuple ;ks) (tuple ;other-ks))
+       (same-tuple? (tuple ;(map |(in a $) ks)) (tuple ;(map |(in b $) other-ks)))
+       (= (string/format "%j" (tuple ;ks)) (string/format "%j" (tuple ;other-ks)))))
+(def key-sets
+  [[] [:a] [:a :b] [:b :a] [:x :y :z] [:w :x :y :z] [:z :y :x :w] [:one :two :three :four :five]
+   [0] [1 2] [0 1 2 3] [8 16 24 32] [-1 1.5 1e10 0] [true false] ["a" "b" "text"] [''a :a "a"] [[1 2] '[1 2]]
+   [{:a 1} {:a 2}] [:a :a] [:a :b :a] [1 2 1 2] [0 -0] [nil] [:a nil :b] [math/nan] [:a math/nan] [:a 1 "b" [3]]])
+(each ks key-sets
+  (def params (names (length ks)))
+  (def pairs (mapcat |[['quote $0] $1] ks params))
+  (each kind [table struct]
+    (def make (kind ;pairs))
+    # The reader ignores some keys, so also create the call
+    (each make [make ~(,kind ,;pairs)]
+      (each form [~(fn caller ,(tuple/brackets ;params) ,make)
+                  ~(fn caller ,(tuple/brackets ;params) (def f (fn ,(tuple/brackets ;params) ,make)) (f ,;params))
+                  ~(fn caller ,(tuple/brackets ;params) (var r nil) (for i 0 3 (set r ,make)) r)]
+        (def [plain compiled] (pair form))
+        (each offset (range (length tuple-items))
+          (def items (seq [i :range [0 (length ks)]] (in tuple-items (% (+ offset (* i 7)) (length tuple-items)))))
+          (def [want got other] [(plain ;items) (compiled ;items) (compiled ;items)])
+          (assert (same-pairs? want got) (string/format "%n %n: %n" form items got))
+          (if (struct? want)
+            (assert (or (some |(not= $ $) items) (= want got other (in {want got} other))) (string/format "%n as a key" got))
+            (do
+              (each t [want got] (put t :a nil) (for i 0 6 (put t i i)) (put t :new 1))
+              (assert (same-pairs? want got) (string/format "%n %n, changed: %n" form items got))
+              (assert (same-pairs? (plain ;items) other) "tables do not share slots"))))))))
+# Keys that are not the ones it expects
+(each form
+  '[(fn caller [c x] {(if c :a :b) x :c 1})
+    (fn caller [c x] @{:k (if c x 1) (if c :a :k) x})
+    (fn caller [c x] (var k :a) (def r @[]) (for i 0 4 (array/push r {k x :z i}) (set k (if c i :b))) r)
+    (fn caller [c x] (defn f [k v] {k v :other 1}) [(f :a x) (f c x) (f :b x)])
+    (fn caller [c x] {:a {:b x :c @{:d x}} :e (if c {:f x} @{:g x})})
+    (fn caller [c x] [(struct ;(if c [:a x] []) :b x) (table :c x ;(if c [:a x :b x] [:c 1 :d 2]))])]
+  (def [plain compiled] (pair form))
+  (each c [true false]
+    (each x tuple-items
+      (when (= x x)
+        (assert (deep= (plain c x) (compiled c x)) (string/format "%n %n %n" form c x))))))
+# A branch that skips some of the pushes, whose values are still on the stack from last time
+(each make '[mkstu mktab]
+  (def [plain compiled]
+    (seq [_ :range [0 2]]
+      (asm ~{:arity 2 :slotcount 5 :constants [:a :b]
+             :bytecode [(ldc 2 0) (ldc 3 1) (push2 2 1) (jmpno 0 2) (push2 3 1) (,make 4) (ret 4)]})))
+  (codegen/compile compiled)
+  (def run (fn [f] (def all (f true 5)) (def some (f false 5)) [all some]))
+  (assert (all same-pairs? (run plain) (run compiled)) (string make " with other pushes")))
+(each form
+  '[(fn caller [n] (seq [i :range [0 n]] {:a i :b {:c i} :d @{:e i :f [i]}}))
+    (fn caller [n] (seq [i :range [0 n]] @{:a @{:x i} :b @{1 i 2 i 3 i} :c @{} :d {1 i 2 i 3 i 4 i}}))
+    (fn caller [n] (defn point [x y] {:x x :y y}) (defn add [a b] (point (+ (a :x) (b :x)) (+ (a :y) (b :y))))
+      (var p (point 0 0)) (for i 0 n (set p (add p (point i 1)))) p)]
+  (def [plain compiled] (pair form))
+  (each n [0 1 30 1000]
+    (def results (seq [f :in [plain compiled]]
+                   (def before (gcinterval))
+                   (gcsetinterval 5000)
+                   (def result (f n))
+                   (gcsetinterval before)
+                   result))
+    (assert (deep= ;results) (string/format "%n with %d" form n))))
+
 # Garbage is collected at the same time as without machine code
 (each form
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last '[]) (set last [i]) (set last [i i i i i i i i i i i i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)
-    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last @[]) (set last @[i i]) (set last @[i i i i i i i]) (++ i)) i)]
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last @[]) (set last @[i i]) (set last @[i i i i i i i]) (++ i)) i)
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last {:a i :b i}) (set last {:a 1 :b 2 :c i}) (++ i)) i)
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last @{:a i}) (set last @{:a 1 :b 2 :c i}) (++ i)) i)]
   (def before (gcinterval))
   (def results
     (seq [f :in (pair form)]

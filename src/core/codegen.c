@@ -63,8 +63,8 @@
  * Other C functions can look at frames, or never return. Inlined code creates all frames
  * that would exist before it calls one, and removes them again afterwards.
  *
- * Closures, small tuples and small arrays take their memory from the lists of free blocks
- * in the VM. C code takes over when a list is empty or it is time to collect garbage, so
+ * Closures, small tuples and arrays, and small structs and tables with constant keys take
+ * their memory from the lists of free blocks in the VM. C code takes over when a list is empty or it is time to collect garbage, so
  * that this happens at the same time as without machine code.
  *
  * The garbage collector does not know about values in inlined code. It never runs
@@ -296,6 +296,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_SUB_LOAD (0x2B)
 #define CG_CMP_LOAD (0x3B)
 #define CG_TEST (0x85)
+#define CG_ADD (0x01)
 #define CG_XOR (0x31)
 #define CG_AND (0x21)
 #define CG_OR (0x09)
@@ -1587,28 +1588,44 @@ static void cg_get_index(Codegen *c, int32_t pc) {
 /* The largest block from a list of free blocks */
 #define CG_BLOCK_MAX ((JANET_GC_POOL_CLASSES - 1) * JANET_GC_POOL_UNIT)
 
-/* Allocate a block with a constant size of at most CG_BLOCK_MAX, as janet_gcalloc. Runs the
- * instruction in C if there is no free block, or when it would be time to collect garbage
- * afterwards. Clobbers rdx. */
-static void cg_allocate(Codegen *c, int32_t pc, Reg block, enum JanetMemoryType type, int32_t size) {
-    int32_t size_class = (size + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT;
-    int32_t list = CG_FIELD(JanetVM, gc_free) + size_class * (int32_t) sizeof(JanetGCObject *);
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
-    cg_op_rm(c, CG_W | CG_LEA, RDX, RDX, size);
-    cg_op_rm(c, CG_W | CG_CMP_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+/* The size class of a block */
+#define CG_SIZE_CLASS(size) (((int32_t)(size) + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT)
+#define CG_FREE_LIST(size_class) \
+    (CG_FIELD(JanetVM, gc_free) + (size_class) * (int32_t) sizeof(JanetGCObject *))
+
+/* Run the instruction in C if it would be time to collect garbage after allocating size bytes.
+ * Otherwise reg is the new value of next_collection. */
+static void cg_check_threshold(Codegen *c, int32_t pc, Reg reg, int32_t size) {
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, reg, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_LEA, reg, reg, size);
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, reg, CG_VM, CG_FIELD(JanetVM, gc_threshold));
     cg_jump_slow(c, CC_AE, pc);
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, block, CG_VM, list);
-    cg_op_rr(c, CG_W | CG_TEST, block, block);
-    cg_jump_slow(c, CC_E, pc);
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
+}
+
+/* Remove the first block from its list of free blocks, and add it to those the garbage
+ * collector knows. Clobbers rdx. */
+static void cg_track_block(Codegen *c, Reg block, enum JanetMemoryType type, int32_t size_class, int32_t flags) {
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, block, CG_FIELD(JanetGCObject, data.next));
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, list);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, CG_FREE_LIST(size_class));
     cg_op_rm(c, CG_MOV_STORE_IMM, 0, block, CG_FIELD(JanetGCObject, flags));
-    cg_emit4(c, (int32_t) type | size_class << JANET_MEM_CLASS_SHIFT);
+    cg_emit4(c, (int32_t) type | size_class << JANET_MEM_CLASS_SHIFT | flags);
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, blocks));
     cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, block, CG_FIELD(JanetGCObject, data.next));
     cg_op_rm(c, CG_W | CG_MOV_STORE, block, CG_VM, CG_FIELD(JanetVM, blocks));
     cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
+}
+
+/* Allocate a block with a constant size of at most CG_BLOCK_MAX, as janet_gcalloc. Runs the
+ * instruction in C if there is no free block, or when it would be time to collect garbage
+ * afterwards. Clobbers rdx. */
+static void cg_allocate(Codegen *c, int32_t pc, Reg block, enum JanetMemoryType type, int32_t size) {
+    int32_t size_class = CG_SIZE_CLASS(size);
+    cg_check_threshold(c, pc, RDX, size);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, block, CG_VM, CG_FREE_LIST(size_class));
+    cg_op_rr(c, CG_W | CG_TEST, block, block);
+    cg_jump_slow(c, CC_E, pc);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_track_block(c, block, type, size_class, 0);
 }
 
 /* Tag the pointer in rax, and store it in a slot */
@@ -1692,6 +1709,260 @@ static void cg_make(Codegen *c, int32_t pc, uint32_t opcode, uint32_t slot) {
         cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
     }
     cg_store_pointer(c, slot, is_array ? JANET_ARRAY : JANET_TUPLE);
+}
+
+/* The most pairs and slots of tables and structs that are created in machine code */
+#define CG_PAIRS_MAX 4
+#define CG_PAIR_SLOTS_MAX (2 * CG_PAIRS_MAX)
+
+/* A new table or struct whose keys are known in advance */
+typedef struct {
+    int32_t count;
+    int32_t capacity;
+    Janet keys[CG_PAIRS_MAX];
+    int32_t pairs[CG_PAIR_SLOTS_MAX]; /* Index of the pair in each slot, or -1 */
+} PairLayout;
+
+/* Find the constant that is probably in a slot before the instruction at pc. This ignores
+ * control flow, so machine code has to check the slot. */
+static int cg_guess_constant(const Codegen *c, int32_t pc, int32_t slot, Janet *value) {
+    const JanetFuncDef *def = c->def;
+    while (--pc >= 0) {
+        uint32_t instr = def->bytecode[pc];
+        Effects effects = cg_effects(def, instr);
+        if (effects.written != slot) continue;
+        switch (CG_OPCODE(instr)) {
+            default:
+                return 0;
+            case JOP_MOVE_NEAR:
+            case JOP_MOVE_FAR:
+                slot = effects.moved;
+                break;
+            case JOP_LOAD_INTEGER:
+                *value = janet_wrap_integer(CG_IES(instr));
+                return 1;
+            case JOP_LOAD_TRUE:
+                *value = janet_wrap_true();
+                return 1;
+            case JOP_LOAD_FALSE:
+                *value = janet_wrap_false();
+                return 1;
+            case JOP_LOAD_CONSTANT:
+                if ((int32_t) CG_IE(instr) >= def->constants_length) return 0;
+                *value = def->constants[CG_IE(instr)];
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Guess the keys that are pushed for the instruction at pc, in the same way */
+static int cg_guess_pushed_keys(const Codegen *c, int32_t pc, PairLayout *layout) {
+    int32_t slots[2 * CG_PAIRS_MAX], pushes[2 * CG_PAIRS_MAX];
+    int32_t count = 0;
+    while (--pc >= 0) {
+        uint32_t instr = c->def->bytecode[pc];
+        int32_t pushed[3];
+        int n = 0;
+        switch (CG_OPCODE(instr)) {
+            default:
+                continue;
+            case JOP_PUSH:
+                pushed[n++] = (int32_t) CG_ID(instr);
+                break;
+            case JOP_PUSH_2:
+                pushed[n++] = (int32_t) CG_IA(instr);
+                pushed[n++] = (int32_t) CG_IE(instr);
+                break;
+            case JOP_PUSH_3:
+                pushed[n++] = (int32_t) CG_IA(instr);
+                pushed[n++] = (int32_t) CG_IB(instr);
+                pushed[n++] = (int32_t) CG_IC(instr);
+                break;
+            case JOP_PUSH_ARRAY:
+                return 0;
+            case JOP_CALL:
+            case JOP_TAILCALL:
+            case JOP_MAKE_ARRAY:
+            case JOP_MAKE_BUFFER:
+            case JOP_MAKE_STRING:
+            case JOP_MAKE_STRUCT:
+            case JOP_MAKE_TABLE:
+            case JOP_MAKE_TUPLE:
+            case JOP_MAKE_BRACKET_TUPLE:
+                pc = 0;
+                break;
+        }
+        while (n > 0) {
+            if (count == 2 * CG_PAIRS_MAX) return 0;
+            slots[count] = pushed[--n];
+            pushes[count++] = pc;
+        }
+    }
+    if (count & 1) return 0;
+    layout->count = count / 2;
+    for (int32_t i = 0; i < layout->count; i++) {
+        int32_t push = count - 1 - 2 * i;
+        if (!cg_guess_constant(c, pushes[push], slots[push], layout->keys + i)) return 0;
+    }
+    return 1;
+}
+
+/* Find out where the pairs go by creating the same table or struct with C code, with the
+ * indices of the pairs as values. Fails if keys are ignored or equal. */
+static int cg_find_layout(PairLayout *layout, uint32_t opcode) {
+    int32_t count = layout->count;
+    const JanetKV *slots;
+    layout->capacity = janet_dict_capacity(count);
+    if (layout->capacity > CG_PAIR_SLOTS_MAX) return 0;
+    for (int32_t i = 0; i < count; i++)
+        if (janet_checktype(layout->keys[i], JANET_ABSTRACT)) return 0;
+    if (opcode == JOP_MAKE_STRUCT) {
+        JanetKV *st = janet_struct_begin(count);
+        for (int32_t i = 0; i < count; i++)
+            janet_struct_put(st, layout->keys[i], janet_wrap_integer(i));
+        slots = st;
+    } else {
+        JanetTable *table = janet_table(count);
+        for (int32_t i = 0; i < count; i++)
+            janet_table_put(table, layout->keys[i], janet_wrap_integer(i));
+        janet_assert(table->capacity == layout->capacity, "unexpected capacity of a table");
+        slots = table->data;
+    }
+    int32_t found = 0;
+    for (int32_t i = 0; i < layout->capacity; i++) {
+        int is_empty = janet_checktype(slots[i].key, JANET_NIL);
+        layout->pairs[i] = is_empty ? -1 : janet_unwrap_integer(slots[i].value);
+        found += !is_empty;
+    }
+    return found == count;
+}
+
+/* Hash the bits of rsi to edi, as janet_hash_u64 */
+static void cg_hash_bits(Codegen *c) {
+    static const uint64_t factors[] = { 0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL };
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RSI, RDI);
+    for (int i = 0;; i++) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, RDX);
+        cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDX, 33);
+        cg_op_rr(c, CG_W | CG_XOR, RDX, RDI);
+        if (i == 2) break;
+        cg_mov_imm64(c, RDX, factors[i]);
+        cg_op_rr(c, CG_W | CG_IMUL, RDI, RDX);
+    }
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDI, 32);
+}
+
+/* Compute janet_array_calchash of the slots of a struct to edi. The pairs start at values,
+ * offset by disp. Clobbers rax, rdx, rsi, r9 and r10. */
+static void cg_hash_pairs(Codegen *c, int32_t pc, const PairLayout *layout, Reg values, int32_t disp) {
+    const uint64_t factors[] = { 0xc2b2ae3d27d4eb4fULL, 0x9e3779b185ebca87ULL };
+    const Reg hash = R10, factor = R9;
+    cg_mov_imm64(c, factor, factors[1]);
+    cg_mov_imm64(c, hash, factors[0] * (uint64_t)(2 * layout->capacity + 1));
+    for (int32_t i = 0; i < 2 * layout->capacity; i++) {
+        int32_t pair = layout->pairs[i / 2];
+        if (pair >= 0 && (i & 1)) {
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, RSI, values, disp + CG_SLOT(2 * pair + 1));
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_hash));
+            cg_jump_slow(c, CC_B, pc);
+            cg_mov_imm64(c, RAX, factors[0]);
+            cg_op_rr(c, CG_W | CG_IMUL, RAX, RDI);
+            cg_op_rr(c, CG_W | CG_ADD, RAX, hash);
+        } else if (pair >= 0) {
+            cg_mov_imm64(c, RAX, factors[0] * (uint32_t) janet_hash(layout->keys[pair]));
+            cg_op_rr(c, CG_W | CG_ADD, RAX, hash);
+        }
+        /* The hash of nil is 0 */
+        cg_shift_imm(c, CG_W, CG_SHIFT_ROL, hash, 31);
+        cg_op_rr(c, CG_W | CG_IMUL, hash, factor);
+    }
+    cg_op_rr(c, CG_W | CG_MOV_STORE, hash, RSI);
+    cg_hash_bits(c);
+}
+
+/* Allocate a table in rax with the block of its slots in rsi. Clobbers rdx and rdi. */
+static void cg_allocate_table(Codegen *c, int32_t pc, int32_t capacity) {
+    const int32_t size = (int32_t) sizeof(JanetTable), data_size = capacity * (int32_t) sizeof(JanetKV);
+    const int32_t size_class = CG_SIZE_CLASS(size);
+    const int32_t data_class = CG_SIZE_CLASS((int32_t) sizeof(JanetGCValues) + data_size);
+    const Reg table = RAX, data = RSI, collection = RDI;
+    cg_check_threshold(c, pc, collection, size + data_size);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_VM, CG_FREE_LIST(data_class));
+    cg_op_rr(c, CG_W | CG_TEST, data, data);
+    cg_jump_slow(c, CC_E, pc);
+    /* Both blocks can be from the same list. Nothing changes until there are two. */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, data, CG_FIELD(JanetGCObject, data.next));
+    if (data_class == size_class)
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RDX, table);
+    else
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, table, CG_VM, CG_FREE_LIST(size_class));
+    cg_op_rr(c, CG_W | CG_TEST, table, table);
+    cg_jump_slow(c, CC_E, pc);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, CG_FREE_LIST(data_class));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, collection, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_track_block(c, table, JANET_MEMORY_TABLE, size_class, JANET_MEM_POOLED_VALUES);
+    cg_op_rm(c, CG_W | CG_ALU_IMM, 0, CG_VM, CG_FIELD(JanetVM, gc_pool_values)); /* add */
+    cg_emit4(c, data_class * JANET_GC_POOL_UNIT);
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, data, CG_FIELD(JanetGCValues, flags));
+    cg_emit4(c, JANET_GC_VALUES_MARK | data_class << JANET_MEM_CLASS_SHIFT);
+}
+
+/* Store a new table or struct in a slot, as janet_vm_make. The pairs start at values, offset
+ * by disp. Other keys than expected and nil as a value need C code, which can end up with a
+ * different layout. */
+static void cg_make_pairs(Codegen *c, int32_t pc, uint32_t opcode, const PairLayout *layout, uint32_t slot,
+                          Reg values, int32_t disp) {
+    const int is_struct = opcode == JOP_MAKE_STRUCT;
+    const Reg nil = R11, object = RAX, slots = RSI;
+    for (int32_t i = 0; i < layout->count; i++) {
+        cg_mov_imm64(c, RAX, layout->keys[i].u64);
+        cg_op_rm(c, CG_W | CG_CMP_LOAD, RAX, values, disp + CG_SLOT(2 * i));
+        cg_jump_slow(c, CC_NE, pc);
+    }
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
+    for (int32_t i = 0; i < layout->count; i++) {
+        cg_op_rm(c, CG_W | CG_CMP_LOAD, nil, values, disp + CG_SLOT(2 * i + 1));
+        cg_jump_slow(c, CC_E, pc);
+    }
+
+    cg_op_rr(c, CG_XOR, RCX, RCX);
+    if (is_struct) {
+        const int32_t head = (int32_t) sizeof(JanetStructHead);
+        cg_hash_pairs(c, pc, layout, values, disp);
+        cg_allocate(c, pc, object, JANET_MEMORY_STRUCT, head + layout->capacity * (int32_t) sizeof(JanetKV));
+        cg_op_rm(c, CG_W | CG_LEA, object, object, head);
+        cg_op_rm(c, CG_MOV_STORE, RDI, object, CG_STRUCT_FIELD(hash));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, object, CG_STRUCT_FIELD(proto));
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, object, CG_STRUCT_FIELD(length));
+        cg_emit4(c, layout->count);
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, object, CG_STRUCT_FIELD(capacity));
+        cg_emit4(c, layout->capacity);
+        cg_op_rr(c, CG_W | CG_MOV_STORE, object, slots);
+    } else {
+        cg_allocate_table(c, pc, layout->capacity);
+        cg_op_rm(c, CG_W | CG_LEA, slots, slots, (int32_t) sizeof(JanetGCValues));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, slots, object, CG_FIELD(JanetTable, data));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, object, CG_FIELD(JanetTable, proto));
+        cg_op_rm(c, CG_MOV_STORE, RCX, object, CG_FIELD(JanetTable, deleted));
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, object, CG_FIELD(JanetTable, count));
+        cg_emit4(c, layout->count);
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, object, CG_FIELD(JanetTable, capacity));
+        cg_emit4(c, layout->capacity);
+    }
+    for (int32_t i = 0; i < layout->capacity; i++) {
+        int32_t pair = layout->pairs[i];
+        Reg key = nil, value = nil;
+        if (pair >= 0) {
+            key = RDX;
+            value = RCX;
+            cg_mov_imm64(c, key, layout->keys[pair].u64);
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, value, values, disp + CG_SLOT(2 * pair + 1));
+        }
+        cg_op_rm(c, CG_W | CG_MOV_STORE, key, slots, CG_SLOT(2 * i));
+        cg_op_rm(c, CG_W | CG_MOV_STORE, value, slots, CG_SLOT(2 * i + 1));
+    }
+    cg_store_pointer(c, slot, is_struct ? JANET_STRUCT : JANET_TABLE);
 }
 
 static void cg_length(Codegen *c, int32_t pc) {
@@ -2092,9 +2363,37 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
                 cg_op_rm(c, CG_W | CG_LEA, R8, CG_STACK, CG_SLOT(CG_IB(instr)));
                 cg_mov_imm64(c, RCX, CG_IC(instr));
                 cg_make(c, pc, type, CG_IA(instr));
+            } else if (type == JOP_MAKE_STRUCT || type == JOP_MAKE_TABLE) {
+                PairLayout layout;
+                int is_known = CG_IC(instr) <= 2 * CG_PAIRS_MAX;
+                layout.count = (int32_t) CG_IC(instr) / 2;
+                for (int32_t i = 0; is_known && i < layout.count; i++)
+                    is_known = cg_guess_constant(c, pc, (int32_t) CG_IB(instr) + 2 * i, layout.keys + i);
+                if (is_known && cg_find_layout(&layout, type))
+                    cg_make_pairs(c, pc, type, &layout, CG_IA(instr), CG_STACK, CG_SLOT(CG_IB(instr)));
+                else
+                    cg_jump_slow(c, CC_ALWAYS, pc);
             } else {
                 cg_jump_slow(c, CC_ALWAYS, pc);
             }
+            break;
+        }
+        case JOP_MAKE_STRUCT:
+        case JOP_MAKE_TABLE: {
+            PairLayout layout;
+            if (!cg_guess_pushed_keys(c, pc, &layout) || !cg_find_layout(&layout, CG_OPCODE(instr))) {
+                cg_jump_slow(c, CC_ALWAYS, pc);
+                break;
+            }
+            cg_op_rm(c, CG_MOVSXD_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+            cg_op_rm(c, CG_LEA, RDX, RAX, 2 * layout.count);
+            cg_op_rm(c, CG_CMP_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+            cg_jump_slow(c, CC_NE, pc);
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, R8, CG_FIBER, CG_FIELD(JanetFiber, data));
+            cg_op_rx(c, CG_W | CG_LEA, R8, R8, RAX, 3);
+            cg_make_pairs(c, pc, CG_OPCODE(instr), &layout, CG_ID(instr), R8, 0);
+            cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+            cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
             break;
         }
         case JOP_CLOSURE:
@@ -2587,21 +2886,6 @@ typedef enum {
 #define CG_STRING_FIELD(field) \
     ((int32_t) offsetof(JanetStringHead, field) - (int32_t) offsetof(JanetStringHead, data))
 
-/* Hash the bits of rsi to edi, as janet_hash_u64 */
-static void cg_hash_bits(Codegen *c) {
-    static const uint64_t factors[] = { 0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL };
-    cg_op_rr(c, CG_W | CG_MOV_STORE, RSI, RDI);
-    for (int i = 0;; i++) {
-        cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, RDX);
-        cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDX, 33);
-        cg_op_rr(c, CG_W | CG_XOR, RDX, RDI);
-        if (i == 2) break;
-        cg_mov_imm64(c, RDX, factors[i]);
-        cg_op_rr(c, CG_W | CG_IMUL, RDI, RDX);
-    }
-    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RDI, 32);
-}
-
 /* Return from a stub. The carry flag tells the caller to use C code. */
 static void cg_find_return(Codegen *c, MatchKind match, int use_c) {
     static const uint8_t restore[] = { 0x41, 0x5F, 0x41, 0x5C, 0x5D, 0x5B }; /* pop r15, r12, rbp, rbx */
@@ -3005,6 +3289,15 @@ static void cg_hash_value(Codegen *c, SlowJumps *use_c) {
     cg_slow_here(c, &done);
 }
 
+/* cg_hash_value as a normal call. Sets the carry flag if C code needs to do it. */
+static void cg_stub_hash(Codegen *c) {
+    SlowJumps use_c = { {0}, 0 };
+    cg_hash_value(c, &use_c);
+    cg_find_return(c, MATCH_BITS, 0);
+    cg_slow_here(c, &use_c);
+    cg_find_return(c, MATCH_BITS, 1);
+}
+
 /* Create a tuple of the ecx values that start at r8, as janet_tuple_n, and return its
  * contents in rax. This is a normal call. Sets the carry flag, without any change, if C code
  * needs to handle the case instead: larger tuples, values with other hash functions, when there
@@ -3065,7 +3358,7 @@ static void cg_stub_tuple(Codegen *c) {
     cg_emit4(c, -1);
     cg_shift_imm(c, 0, CG_SHIFT_SHL, count, 3);
     cg_op_rm(c, CG_W | CG_LEA, RDX, count, head);
-    cg_op_rm(c, CG_W | 0x01, RDX, CG_VM, CG_FIELD(JanetVM, next_collection)); /* add */
+    cg_op_rm(c, CG_W | CG_ADD, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
     cg_op_rm(c, CG_LEA, RAX, count, head + JANET_GC_POOL_UNIT - 1);
     cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, 4);
     cg_op_rm(c, CG_W | CG_LEA, RDX, CG_VM, CG_FIELD(JanetVM, gc_free));
@@ -3131,7 +3424,7 @@ static void cg_stub_array(Codegen *c) {
     cg_op_rm(c, CG_W | CG_MOV_STORE, array, CG_VM, CG_FIELD(JanetVM, blocks));
     cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
     cg_shift_imm(c, 0, CG_SHIFT_SHL, units, 4);
-    cg_op_rm(c, CG_W | 0x01, units, CG_VM, CG_FIELD(JanetVM, gc_pool_values)); /* add */
+    cg_op_rm(c, CG_W | CG_ADD, units, CG_VM, CG_FIELD(JanetVM, gc_pool_values));
     cg_shift_imm(c, 0, CG_SHIFT_SHL, units, JANET_MEM_CLASS_SHIFT - 4);
     cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, units);
     cg_emit4(c, JANET_GC_VALUES_MARK);
@@ -3213,6 +3506,8 @@ static int cg_ensure_stubs(void) {
     cg_stub_tuple(&c);
     size_t array_offset = c.count;
     cg_stub_array(&c);
+    size_t hash_offset = c.count;
+    cg_stub_hash(&c);
     size_t sample_offset = c.count;
     cg_stub_transfer(&c, cg_sample_call);
 
@@ -3235,6 +3530,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_length = code + length_offset;
     janet_vm.codegen_tuple = code + tuple_offset;
     janet_vm.codegen_array = code + array_offset;
+    janet_vm.codegen_hash = code + hash_offset;
     janet_vm.codegen_sample = code + sample_offset;
     return 1;
 }
