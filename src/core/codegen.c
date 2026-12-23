@@ -136,6 +136,11 @@ typedef struct {
 
 #define CG_NO_OFFSET UINT32_MAX
 
+/* Specialized code keeps pointers to arrays in these. They are 0 if the slot contains
+ * anything else. */
+#define CG_ARRAY_COUNT 2
+static const Reg cg_array_registers[CG_ARRAY_COUNT] = { RBP, R15 };
+
 /* Slots that can be kept in registers. Higher slots are only for far moves. */
 #define CG_TRACKED_SLOTS 256
 
@@ -205,7 +210,8 @@ typedef struct {
 typedef struct {
     int32_t pc;
     int specialize;
-    size_t other;   /* Jump for another type, with the pointer in rax and the tag in rcx */
+    size_t other;   /* Jump for another type, with the pointer in rax and the tag in rcx,
+                     * unless the slot has an array register */
     SlowJumps none; /* Jumps for an index outside of the array */
     size_t items;   /* Where to go on with other items, as cg_load_items leaves them */
     size_t done;    /* Where to go on with the result */
@@ -250,6 +256,9 @@ typedef struct {
     uint8_t *loop_depth;             /* Per pc, or NULL without any loop to specialize */
     SlotSet *numbers;                /* Per pc, what guards ensure before the instruction */
     uint8_t registers[CG_TRACKED_SLOTS]; /* xmm register for each slot, or 0 */
+    int32_t arrays[CG_ARRAY_COUNT];  /* Slots whose arrays are in cg_array_registers, or -1 */
+    int needs_space;                 /* If guards have to check for CG_HAS_SPACE */
+    int is_hidden;                   /* If only a register needs the number that an instruction stores */
 } Codegen;
 
 static void *cg_grow(void *mem, size_t *capacity, size_t needed, size_t itemsize) {
@@ -343,6 +352,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_BSF (0x0FBC)
 #define CG_BT (0x0FA3)
 #define CG_CMOVAE_LOAD (0x0F43)
+#define CG_CMOVNE_LOAD (0x0F45)
 #define CG_TEST_IMM (0xF7)
 #define CG_MOVZX_LOAD8 (0x0FB6)
 #define CG_MOVZX_LOAD16 (0x0FB7)
@@ -632,6 +642,7 @@ static int cg_operand(Codegen *c, int32_t pc, uint32_t slot, int scratch) {
 static void cg_store_number(Codegen *c, uint32_t slot, int xmm) {
     int own = cg_slot_register(c, slot);
     if (own && own != xmm) cg_op_rr(c, CG_MOVAPS, own, xmm);
+    if (c->is_hidden) return;
     cg_op_rm(c, CG_MOVSD_STORE, xmm, CG_STACK, CG_SLOT(slot));
 }
 
@@ -741,21 +752,67 @@ static Detour *cg_add_detour(Codegen *c, int32_t pc) {
     return detour;
 }
 
-/* Load the array in a slot to rax, with a detour for any other type */
-static Detour *cg_load_array(Codegen *c, int32_t pc, uint32_t slot) {
-    Detour *detour = cg_add_detour(c, pc);
-    cg_load_slot(c, RAX, slot);
-    cg_split_pointer(c, RAX, RCX);
-    cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
-    detour->other = cg_jump_start(c, CC_NE);
-    return detour;
+/* Get the register with the array in a slot, or -1 */
+static int cg_array_register(const Codegen *c, int32_t slot) {
+    for (int i = 0; c->specialize && i < CG_ARRAY_COUNT; i++)
+        if (c->arrays[i] == slot) return (int) cg_array_registers[i];
+    return -1;
 }
 
-/* cg_load_items for the value in a slot. The detour is only valid until the next one. */
-static Detour *cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot) {
-    Detour *detour = cg_load_array(c, pc, slot);
-    cg_op_rm(c, CG_MOV_LOAD, RDX, RAX, CG_FIELD(JanetArray, count));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetArray, data));
+/* Load such a register from its slot. Clobbers rax and rcx. */
+static void cg_load_array_register(Codegen *c, int i) {
+    Reg reg = cg_array_registers[i];
+    cg_load_slot(c, reg, (uint32_t) c->arrays[i]);
+    cg_split_pointer(c, reg, RCX);
+    cg_mov_imm64(c, RAX, 0);
+    cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
+    cg_op_rr(c, CG_W | CG_CMOVNE_LOAD, reg, RAX);
+}
+
+/* The slot that an instruction expects to contain an array, or -1 */
+static int32_t cg_array_slot(uint32_t instr) {
+    switch (CG_OPCODE(instr)) {
+        default:
+            return -1;
+        case JOP_PUT:
+        case JOP_PUT_INDEX:
+            return (int32_t) CG_IA(instr);
+        case JOP_LENGTH:
+            return (int32_t) CG_IE(instr);
+        case JOP_IN:
+        case JOP_GET:
+        case JOP_GET_INDEX:
+        case JOP_NEXT:
+        case CG_LOOKUP:
+            return (int32_t) CG_IB(instr);
+    }
+}
+
+/* Get a register with the array of such an instruction, which is rax or an array
+ * register, with a detour for any other type */
+static Reg cg_load_array(Codegen *c, int32_t pc, Detour **detour) {
+    int32_t slot = cg_array_slot(c->def->bytecode[pc]);
+    int reg = cg_array_register(c, slot);
+    *detour = cg_add_detour(c, pc);
+    if (reg >= 0) {
+        cg_op_rr(c, CG_W | CG_TEST, reg, reg);
+        (*detour)->other = cg_jump_start(c, CC_E);
+        return (Reg) reg;
+    }
+    cg_load_slot(c, RAX, (uint32_t) slot);
+    cg_split_pointer(c, RAX, RCX);
+    cg_cmp_imm(c, RCX, CG_TAG(JANET_ARRAY));
+    (*detour)->other = cg_jump_start(c, CC_NE);
+    return RAX;
+}
+
+/* cg_load_items for the cg_array_slot of an instruction. The detour is only valid until the
+ * next one. */
+static Detour *cg_load_sequence(Codegen *c, int32_t pc) {
+    Detour *detour;
+    Reg array = cg_load_array(c, pc, &detour);
+    cg_op_rm(c, CG_MOV_LOAD, RDX, array, CG_FIELD(JanetArray, count));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, array, CG_FIELD(JanetArray, data));
     detour->items = c->count;
     return detour;
 }
@@ -765,6 +822,11 @@ static Detour *cg_load_sequence(Codegen *c, int32_t pc, uint32_t slot) {
  * which is above every length in an unsigned comparison. */
 static int cg_load_integer_index(Codegen *c, int32_t pc, Reg reg, uint32_t slot) {
     if (!cg_set_has(&c->facts[pc].integers, (int32_t) slot)) return 0;
+    uint32_t previous = pc > 0 && !c->is_target[pc] ? c->def->bytecode[pc - 1] : JOP_NOOP;
+    if (CG_OPCODE(previous) == JOP_LOAD_INTEGER && CG_IA(previous) == slot) {
+        cg_mov_imm64(c, reg, (uint32_t) CG_IES(previous));
+        return 1;
+    }
     if (cg_is_number(c, pc, slot) && cg_slot_register(c, slot)) {
         cg_op_rr(c, CG_CVTTSD2SI, reg, cg_slot_register(c, slot));
     } else {
@@ -1040,13 +1102,23 @@ static void cg_type(Codegen *c, int32_t pc) {
     cg_store_slot(c, CG_IA(instr), RAX);
 }
 
+/* Load where the first argument for a call goes, relative to the stack of the fiber */
+static void cg_load_argument_position(Codegen *c) {
+    cg_op_rm(c, CG_MOV_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+    cg_op_rm(c, CG_LEA, RAX, RAX, c->source->slotcount + JANET_FRAME_SIZE);
+}
+
 /* Leave a call to the regular one unless there is space for its argument, which must be
  * the only one. Inlined functions have checked that already. Clobbers rax. */
 static void cg_check_argument(Codegen *c, int32_t pc) {
     int stack = c->facts[pc].stack;
+    if (c->specialize) {
+        /* Checked by cg_compile_guard */
+        c->needs_space |= cg_is_replacement(c, pc) && !(stack & CG_HAS_SPACE);
+        stack |= CG_HAS_SPACE;
+    }
     if (!cg_is_replacement(c, pc) || stack == (CG_NOTHING_PUSHED | CG_HAS_SPACE)) return;
-    cg_op_rm(c, CG_MOV_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, frame));
-    cg_op_rm(c, CG_LEA, RAX, RAX, c->source->slotcount + JANET_FRAME_SIZE);
+    cg_load_argument_position(c);
     if (!(stack & CG_NOTHING_PUSHED)) {
         cg_op_rm(c, CG_CMP_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
         cg_jump_slow(c, CC_NE, pc);
@@ -1152,8 +1224,9 @@ static void cg_move(Codegen *c, int32_t pc, uint32_t dest, uint32_t source) {
 
 /* Store a constant that might be a number */
 static void cg_store_constant_number(Codegen *c, uint32_t slot, Janet value) {
-    cg_store_constant(c, slot, value);
     int xmm = cg_slot_register(c, slot);
+    if (c->is_hidden) cg_mov_imm64(c, RAX, value.u64);
+    else cg_store_constant(c, slot, value);
     if (xmm) cg_op_rr(c, CG_MOVQ_XMM_REG, xmm, RAX);
 }
 
@@ -1909,7 +1982,7 @@ static void cg_find(Codegen *c, int32_t pc, int32_t stub) {
 
 static void cg_get(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
-    Detour *detour = cg_load_sequence(c, pc, CG_IB(instr));
+    Detour *detour = cg_load_sequence(c, pc);
     if (CG_OPCODE(instr) == JOP_GET) {
         if (!cg_load_integer_index(c, pc, RCX, CG_IC(instr)))
             cg_convert_int(c, &detour->none, RCX, cg_operand(c, pc, CG_IC(instr), 0));
@@ -1926,7 +1999,7 @@ static void cg_get(Codegen *c, int32_t pc) {
 static void cg_get_index(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
     int32_t index = (int32_t) CG_IC(instr);
-    Detour *detour = cg_load_sequence(c, pc, CG_IB(instr));
+    Detour *detour = cg_load_sequence(c, pc);
     cg_cmp_imm(c, RDX, index);
     cg_slow_if(c, &detour->none, CC_LE);
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, RAX, CG_SLOT(index));
@@ -2333,7 +2406,7 @@ static void cg_make_pairs(Codegen *c, int32_t pc, uint32_t opcode, const PairLay
 
 static void cg_length(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
-    Detour *detour = cg_load_sequence(c, pc, CG_IE(instr));
+    Detour *detour = cg_load_sequence(c, pc);
     detour->done = detour->items;
     cg_store_int(c, CG_IA(instr), RDX);
 }
@@ -2341,7 +2414,7 @@ static void cg_length(Codegen *c, int32_t pc) {
 /* The key after another key, or nil */
 static void cg_next(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
-    Detour *detour = cg_load_sequence(c, pc, CG_IB(instr));
+    Detour *detour = cg_load_sequence(c, pc);
     cg_load_slot(c, RSI, CG_IC(instr));
     cg_mov_imm64(c, RDI, janet_wrap_nil().u64);
     cg_mov_imm64(c, RCX, 0);
@@ -2361,7 +2434,9 @@ static void cg_next(Codegen *c, int32_t pc) {
 static void cg_put(Codegen *c, int32_t pc) {
     uint32_t instr = c->def->bytecode[pc];
     int is_constant = CG_OPCODE(instr) == JOP_PUT_INDEX;
-    Detour *detour = cg_load_array(c, pc, CG_IA(instr));
+    Detour *detour;
+    Reg array = cg_load_array(c, pc, &detour);
+    if (array != RAX) cg_op_rr(c, CG_W | CG_MOV_STORE, array, RAX);
     if (is_constant) cg_mov_imm64(c, RCX, CG_IC(instr));
     else if (!cg_load_integer_index(c, pc, RCX, CG_IB(instr))) cg_load_int(c, pc, RCX, CG_IB(instr));
     cg_op_rm(c, CG_CMP_LOAD, RCX, RAX, CG_FIELD(JanetArray, count));
@@ -2405,6 +2480,10 @@ static void cg_compile_detour(Codegen *c, const Detour *detour) {
     uint32_t opcode = CG_OPCODE(instr);
     c->specialize = detour->specialize;
     cg_jump_here(c, detour->other);
+    if (cg_array_register(c, cg_array_slot(instr)) >= 0) {
+        cg_load_slot(c, RAX, (uint32_t) cg_array_slot(instr));
+        cg_split_pointer(c, RAX, RCX);
+    }
     if (opcode == JOP_PUT || opcode == JOP_PUT_INDEX) {
         cg_detour_put(c, detour);
         return;
@@ -5038,9 +5117,9 @@ static int cg_ensure_stubs(void) {
     memset(&c, 0, sizeof(c));
 
     /* Enter, as EnterStub. Calls need the machine stack aligned to 16 bytes,
-     * and the return address and five words make for 48. */
+     * and the return address and seven words make for 64. */
     static const uint8_t save[] = {
-        0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, /* push rbx, r12, r13, r14 */
+        0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, /* push rbx, rbp, r12, r13, r14, r15 */
         0x50 /* push rax, for alignment */
     };
     cg_emit_bytes(&c, save, sizeof(save));
@@ -5054,7 +5133,7 @@ static int cg_ensure_stubs(void) {
     size_t exit_offset = c.count;
     static const uint8_t restore[] = {
         0x59, /* pop rcx */
-        0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, /* pop r14, r13, r12, rbx */
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, /* pop r15, r14, r13, r12, rbp, rbx */
         0xC3 /* ret */
     };
     cg_emit_bytes(&c, restore, sizeof(restore));
@@ -5504,6 +5583,67 @@ static int cg_allocate_registers(Codegen *c) {
     return xmm > CG_XMM_FIRST;
 }
 
+/* Get the pc after a regular call that starts at pc and has a replacement in front of it,
+ * or pc itself. It hardly ever runs, and only jumps lead there. */
+static int32_t cg_skip_regular(const Codegen *c, int32_t pc) {
+    if (pc < 1 || pc >= c->def->bytecode_length || cg_find_regular(c, pc - 1) != pc) return pc;
+    while (CG_OPCODE(c->def->bytecode[pc]) != JOP_CALL) pc++;
+    return pc + 1;
+}
+
+#define CG_ARRAY_GAIN 5 /* Instructions that an array register replaces */
+#define CG_ARRAY_LOAD 8 /* Instructions of cg_load_array_register */
+
+/* Choose the slots to keep in cg_array_registers, if that takes fewer instructions. Every
+ * change of such a slot and every guard loads its register. Inlined code never
+ * changes captured variables, so a guard follows whatever does. */
+static void cg_allocate_arrays(Codegen *c) {
+    const JanetFuncDef *def = c->def;
+    int64_t gains[CG_TRACKED_SLOTS] = {0};
+    int64_t guards = 0;
+    SlotSet excluded = { {0} };
+    for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
+        pc = cg_skip_regular(c, pc);
+        if (pc >= def->bytecode_length) break;
+        if (!cg_in_loop(c, pc)) continue;
+        uint32_t instr = def->bytecode[pc];
+        int32_t written = cg_effects(def, instr).written;
+        int32_t slot = cg_array_slot(instr);
+        int64_t weight = (int64_t) 1 << (3 * (c->loop_depth[pc] < 6 ? c->loop_depth[pc] : 6));
+        if (slot >= 0 && slot < CG_TRACKED_SLOTS) gains[slot] += CG_ARRAY_GAIN * weight;
+        switch (CG_OPCODE(instr)) {
+            default:
+                /* This includes comparisons, which can already jump before a load */
+                cg_set_add(&excluded, written);
+                break;
+            case JOP_CALL:
+            case JOP_RESUME:
+            case JOP_SIGNAL:
+            case CG_NATIVE:
+                guards += CG_ARRAY_LOAD * weight;
+                break;
+            case JOP_IN:
+            case JOP_GET:
+            case JOP_GET_INDEX:
+            case JOP_LOAD_CONSTANT:
+            case JOP_LOAD_UPVALUE:
+            case JOP_MOVE_NEAR:
+            case JOP_MOVE_FAR:
+            case CG_LOOKUP:
+                if (written < CG_TRACKED_SLOTS) gains[written] -= CG_ARRAY_LOAD * weight;
+                break;
+        }
+    }
+    for (int i = 0; i < CG_ARRAY_COUNT; i++) {
+        int32_t best = -1;
+        for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++)
+            if (!cg_set_has(&excluded, slot) && gains[slot] > guards && (best < 0 || gains[slot] > gains[best]))
+                best = slot;
+        c->arrays[i] = best;
+        cg_set_add(&excluded, best);
+    }
+}
+
 static void cg_free_loops(Codegen *c) {
     janet_free(c->loop_depth);
     janet_free(c->numbers);
@@ -5523,7 +5663,10 @@ static void cg_analyze_loops(Codegen *c) {
             JANET_OUT_OF_MEMORY;
         }
         cg_infer_numbers(c);
-        if (cg_allocate_registers(c)) return;
+        if (cg_allocate_registers(c)) {
+            cg_allocate_arrays(c);
+            return;
+        }
     }
     cg_free_loops(c);
 }
@@ -5535,12 +5678,62 @@ static void cg_fall_through(Codegen *c, int32_t pc) {
     if (count && next[count - 1] == pc + 1) cg_jump_to_instruction(c, CC_ALWAYS, pc, pc + 1);
 }
 
-/* Get the pc after a regular call that starts at pc and has a replacement in front of it,
- * or pc itself. It hardly ever runs, and only jumps lead there. */
-static int32_t cg_skip_regular(const Codegen *c, int32_t pc) {
-    if (pc < 1 || pc >= c->def->bytecode_length || cg_find_regular(c, pc - 1) != pc) return pc;
-    while (CG_OPCODE(c->def->bytecode[pc]) != JOP_CALL) pc++;
-    return pc + 1;
+/* If a slot gets another value before anything besides specialized code could read the one
+ * from the instruction at pc: no slow path, call, interrupt, or jump in between */
+static int cg_is_store_hidden(const Codegen *c, int32_t pc) {
+    const JanetFuncDef *def = c->def;
+    int32_t slot = cg_effects(def, def->bytecode[pc]).written;
+    if (slot < 0 || !cg_slot_register(c, (uint32_t) slot)) return 0;
+    while (++pc < def->bytecode_length && cg_in_loop(c, pc)) {
+        uint32_t instr = def->bytecode[pc];
+        Effects e = cg_effects(def, instr);
+        switch (CG_OPCODE(instr)) {
+            default:
+                return 0;
+            case JOP_ADD:
+            case JOP_SUBTRACT:
+            case JOP_MULTIPLY:
+            case JOP_DIVIDE:
+                if (!cg_is_number(c, pc, CG_IC(instr))) return 0;
+            /* fallthrough */
+            case JOP_ADD_IMMEDIATE:
+            case JOP_SUBTRACT_IMMEDIATE:
+            case JOP_MULTIPLY_IMMEDIATE:
+            case JOP_DIVIDE_IMMEDIATE:
+                if (!cg_is_number(c, pc, CG_IB(instr))) return 0;
+                break;
+            case JOP_MOVE_NEAR:
+            case JOP_MOVE_FAR:
+                if (e.moved == slot && !cg_is_number(c, pc, (uint32_t) slot)) return 0;
+                break;
+            case JOP_LOAD_CONSTANT:
+                if ((int32_t) CG_IE(instr) >= def->constants_length) return 0;
+                break;
+            case JOP_LOAD_INTEGER:
+            case JOP_LOAD_NIL:
+            case JOP_LOAD_TRUE:
+            case JOP_LOAD_FALSE:
+                break;
+        }
+        if (e.written == slot) return 1;
+    }
+    return 0;
+}
+
+/* Emit an instruction, and keep the registers for its slots up to date if that is
+ * within specialized code */
+static void cg_compile_specialized(Codegen *c, int32_t pc) {
+    uint32_t instr = c->def->bytecode[pc];
+    if (c->specialize) c->is_hidden = cg_is_store_hidden(c, pc);
+    cg_compile_instruction(c, pc);
+    c->is_hidden = 0;
+    /* Calls return through a guard */
+    if (!c->specialize || CG_OPCODE(instr) == JOP_CALL) return;
+    int32_t written = cg_effects(c->def, instr).written;
+    const SlotSet *cleared = CG_OPCODE(instr) == CG_ENTER ? &c->inlined[c->sites[pc] - 1].nil_before : NULL;
+    for (int i = 0; i < CG_ARRAY_COUNT; i++)
+        if (c->arrays[i] >= 0 && (c->arrays[i] == written || (cleared && cg_set_has(cleared, c->arrays[i]))))
+            cg_load_array_register(c, i);
 }
 
 /* Emit all instructions, or those within loops to specialize them */
@@ -5562,7 +5755,7 @@ static void cg_compile_instructions(Codegen *c, int specialize) {
         /* Most replacements end with a jump to what comes next anyway */
         if (skips && CG_OPCODE(instr) == JOP_JUMP && pc + CG_IDS(instr) == after && after < length &&
                 (!specialize || cg_in_loop(c, after))) continue;
-        cg_compile_instruction(c, pc);
+        cg_compile_specialized(c, pc);
         if (specialize && !skips && last + 1 < length && !cg_in_loop(c, last + 1)) cg_fall_through(c, last);
     }
 
@@ -5571,7 +5764,7 @@ static void cg_compile_instructions(Codegen *c, int specialize) {
     for (int32_t pc = 0; pc < length; pc++) {
         if (offsets[pc] != CG_NO_OFFSET || (specialize && !cg_in_loop(c, pc))) continue;
         offsets[pc] = (uint32_t) c->count;
-        cg_compile_instruction(c, pc);
+        cg_compile_specialized(c, pc);
         cg_fall_through(c, pc);
     }
     c->specialize = 0;
@@ -5743,6 +5936,14 @@ static void cg_compile_guard(Codegen *c, int32_t pc) {
         cg_op_rr(c, CG_UCOMISD, xmm, xmm);
         cg_jump_to(c, CC_P, TO_INSTRUCTION, pc);
     }
+    if (c->needs_space) {
+        /* Only what enters through a guard again can change the maximum size of the stack */
+        cg_load_argument_position(c);
+        cg_op_rm(c, CG_CMP_LOAD, RAX, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
+        cg_jump_to(c, CC_GE, TO_INSTRUCTION, pc);
+    }
+    for (int i = 0; i < CG_ARRAY_COUNT; i++)
+        if (c->arrays[i] >= 0) cg_load_array_register(c, i);
     cg_jump_to(c, CC_ALWAYS, TO_LOOP, pc);
 }
 

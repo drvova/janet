@@ -2704,6 +2704,82 @@
     (def results (seq [g :in [bytecode compiled]] (def fib (fiber/new (fn [] (g f [2])) :e)) [(resume fib) (fiber/status fib)]))
     (assert (deep= ;results) (string/format "maximum size of the stack: %q" results))))
 
+# Loops keep arrays in registers, whatever else a variable contains before or after that
+(defn outcome-with-stack
+  "Like outcome, and with the slots of all frames after an error"
+  [f args]
+  (def fib (fiber/new (fn [] (f ;args)) :a))
+  (def value (resume fib))
+  (def slots (if (= :error (fiber/status fib)) (map (fn [frame] (map (fn [x] (if (function? x) :function x)) (get frame :slots []))) (debug/stack fib))))
+  (mask-addresses (string/format "%q %q %q" (fiber/status fib) value slots)))
+(defn check-stack [form & arglists]
+  (def [bytecode compiled] (pair form))
+  (each args arglists
+    (def results (seq [f :in [bytecode compiled]] (outcome-with-stack f (map (fn [x] (case (type x) :array (array/slice x) :table (table/clone x) :buffer (buffer x) x)) args))))
+    (assert (= ;results) (string/format "%q with %q: %q" form args results))))
+(def array-args
+  (seq [x :in [@[1 2 3] [1 2 3] @[@[1 2] [3 4] @{0 5 1 6}] {0 1 1 2 2 3} @{0 1 1 2 2 3} "abc" @"abc" nil 1 @[]]
+        y :in [@[4 5 6] [4 5 6] {0 1} nil]]
+    [x y]))
+(each form
+  '[(fn [x y] (var s 0) (for i 0 3 (+= s (+ (in x i) (get x i) (x i) (length x)))) s)
+    (fn [x y] (var s 0) (for i 0 3 (+= s (x i)) (+= s (x 0)) (put x i s) (put x 0 1)) [s x])
+    (fn [x y] (var s 0) (for i 0 6 (put x i s) (put x (+ i 1) i) (+= s (x i)) (+= s (length x))) [s x])
+    (fn [x y] (var a x) (var s 0) (for i 0 3 (+= s (a 0)) (+= s (a 1)) (+= s (a 2)) (if (= i 1) (set a y))) [s a])
+    (fn [x y] (var a x) (var s 0) (for i 0 3 (+= s (a 0)) (+= s (a 1)) (+= s (a 2)) (if (= i 1) (set a nil))) [s a])
+    (fn [x y] (var a x) (var s 0) (for i 0 3 (+= s (a 0)) (+= s (a 1)) (+= s (a 2)) (if (= i 1) (set a (< i s)))) [s a])
+    (fn [x y] (var a x) (def f (fn [] (set a y))) (var s 0) (for i 0 3 (+= s (a 0)) (+= s (a 1)) (+= s (a 2)) (if (= i 1) (f))) [s a])
+    (fn [x y] (var s 0) (for i 0 3 (def row (x i)) (for j 0 2 (+= s (row j)) (+= s (row 0)) (+= s (row 1)) (+= s (length row)))) s)
+    (fn [x y] (var s 0) (for i 0 3 (for j 0 3 (def row (if (= j 1) y x)) (+= s (row j)) (+= s (row 0)) (+= s (row 1)) (+= s (length row)))) s)
+    (fn [x y] (var s 0) (for i 0 3 (each v x (+= s (y i)) (+= s (y 0)) (+= s v))) s)
+    (fn [x y] (var s 0) (for i 0 3 (+= s (x 0)) (+= s (y 0)) (+= s (x 1)) (+= s (y 1)) (def z y) (+= s (z 2)) (+= s (z 0)) (+= s (z 1))) s)
+    (fn [x y] (var s 0) (for i 0 3 (+= s (x 0)) (array/push x 7) (+= s (x 1)) (array/clear x) (+= s (get x 0 1)) (+= s (get x 1 1)) (array/push x 8 9)) [s x])
+    (fn [x y] (var s 0) (for i 0 3 (def [a b] (if (= i 1) y x)) (+= s (* a b))) s)
+    (fn [x y] (var s 0) (for i 0 3 (+= s (get x i 1)) (+= s (get x :a 1)) (+= s (get x 0.5 1)) (+= s (get x nil 1))) s)
+    (fn [x y] (var s 0) (for i 0 3 (+= s (x i)) (+= s (in x :a)) (+= s (in x 0.5))) s)]
+  (check-stack form ;array-args))
+(defn array-sum [xs n] (var s 0) (for i 0 n (+= s (xs i)) (+= s (xs 0)) (+= s (xs 1))) s)
+(defn array-first [xs i] (var y nil) (if (> i 1) (set y xs)) (+ (xs 0) (get y 0 0) (get y 1 0) (get y 2 0) (xs 1)))
+(check-stack ~(fn [x y] (var s 0) (for i 0 3 (+= s (,array-first x i)) (+= s (,array-first y i)) (+= s (x 0))) s) ;array-args)
+(check-stack ~(fn [x y] (var s 0) (for i 0 3 (+= s (,array-sum x 2)) (+= s (x 0)) (+= s (x 1)) (+= s (,array-sum y 3))) s) ;array-args)
+
+# Numbers that nothing can see are not stored, but those in front of an error are
+(each form
+  '[(fn [x y] (var s 0) (for i 0 3 (+= s (+ (* 2 i) (* 3 i) (* 4 s))) (+= s (x (+ 1 (* 2 i))))) s)
+    (fn [x y] (var s 0) (for i 0 3 (def a (* 2 i)) (def b (+ 1 a)) (def c (+ 2 a)) (+= s (+ (* a b) (* b c) (* 2 c))) (error [a b c s])) s)
+    (fn [x y] (var s 0) (for i 0 3 (set s 1) (set s 2) (set s (+ s i)) (set s (+ s 1)) (set s (+ s (x i)))) s)
+    (fn [x y] (var s 0) (for i 0 3 (set s 1) (set s 2) (set s (+ s i)) (if (> s 2) (set s nil)) (set s (+ s 1))) s)
+    (fn [x y] (var s 0) (for i 0 3 (set s (* i 2)) (set s y) (set s i) (def t s) (set s (+ t 1)) (yield [s t])) s)
+    (fn [x y] (var s 0) (for i 0 3 (set s (* i 2)) (def t s) (set s nil) (if (= t 2) (y t)) (set s 5) (set s true)) s)
+    (fn [x y] (var s 0) (var t 0) (while (< s 9) (set t s) (set s (+ 1 s)) (set s (+ 1 s))) [s t])
+    (fn [x y] (var s 0) (var t 0) (while (< s 9) (set t (/ s 2)) (set t (/ 1 t)) (set s (+ 1 s)) (set t (- t 1))) (x [s t]))]
+  (check-stack form ;array-args))
+
+# The registers belong to C functions that call compiled ones
+(def sort-keys (codegen/compile (fn [x] (var s 0) (for i 0 3 (+= s (x 0)) (+= s (x 1)) (+= s (length x))) s)))
+(assert (deep= (sort-by sort-keys @[@[3 1] @[2 1] [1 1] @[0 0]]) @[@[0 0] [1 1] @[2 1] @[3 1]]) "sort by compiled function")
+(assert (deep= (map sort-keys @[@[3 1] @[2 1] [1 1]]) @[18 15 12]) "map with compiled function")
+(assert (= "18 15" (string ((peg/match ~(cmt (* (quote "1") (quote "1")) ,(fn [a b] (sort-keys @[3 1]))) "11") 0) " " (sort-keys @[2 1]))) "called by a pattern")
+
+# The maximum size of the stack changes within a loop
+(def limit-form
+  '(fn [f x] (var s 0) (for i 0 6 (+= s (x 0)) (+= s (x 1)) (f i) (+= s (x 0)) (+= s (x 1))) s))
+(each at [0 1 3 5 9]
+  (def results
+    (seq [f :in (pair limit-form)]
+      (def fib (fiber/new (fn [] (f (fn [i] (if (= i at) (fiber/setmaxstack (fiber/current) 1))) @[1 2])) :e))
+      [(resume fib) (fiber/status fib)]))
+  (assert (deep= ;results) (string/format "maximum size of the stack in a loop: %q" results)))
+(do
+  (def [bytecode compiled] (pair limit-form))
+  (repeat 3000 (compiled identity @[1 2]))
+  (each at [0 1 3 5 9]
+    (def results
+      (seq [f :in [bytecode compiled]]
+        (def fib (fiber/new (fn [] (f (fn [i] (if (= i at) (fiber/setmaxstack (fiber/current) 1))) @[1 2])) :e))
+        [(resume fib) (fiber/status fib)]))
+    (assert (deep= ;results) (string/format "maximum size of the stack in a warm loop: %q" results))))
+
 # Items next to the end of an array, with and without space left
 (each capacity [2 3 4 20]
   (each index [-1 0 1 2 3]
@@ -2756,6 +2832,30 @@
 (check-assembly '[(jmpno 1 2) (push 1) (push 1) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
 (check-assembly '[(ldi 3 1) (push 3) (ldc 2 0) (call 4 2) (jmpno 1 2) (push 1) (push 3) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
 (check-assembly '[(ldi 3 1) (push 3) (push 3) (mktup 4) (push 3) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
+
+# Values that registers have or do not have within loops
+(check-assembly '[(ldi 2 0) (jmpno 1 2) (ldi 2 1) (get 3 0 2) (ret 3)] assembly-args)
+(check-assembly '[(ldi 2 0) (ldi 3 3) (mulim 4 2 2) (movn 5 4) (ldn 4) (addim 4 2 1) (add 6 4 4) (addim 2 2 1) (lt 7 2 3) (jmpif 7 -7) (ret 5)]
+                assembly-args)
+(check-assembly '[(ldi 2 0) (ldi 3 3) (addim 4 2 7) (add 6 4 4) (get 5 0 4) (get 5 4 0) (ldi 4 1) (addim 2 2 1) (lt 7 2 3) (jmpif 7 -7) (ret 5)]
+                assembly-args)
+(check-assembly '[(ldi 2 0) (ldi 3 3) (addim 7 2 0) (movn 4 0) (get 5 4 2) (get 5 4 7) (get 5 4 2) (get 5 4 7) (get 6 4 2) (lt 4 2 3) (jmpif 4 2)
+                  (ret 5) (get 5 4 2) (push 5) (addim 2 2 1) (lt 6 2 3) (jmpif 6 -14) (mktup 5) (ret 5)] assembly-args)
+
+# The same once the functions that a loop calls are part of it
+(def unset-variable (asm {:arity 2 :slotcount 5 :bytecode '[(eqim 3 1 1) (jmpno 3 2) (movn 2 0) (get 3 2 0) (get 4 2 1) (add 3 3 4) (get 4 2 2) (ret 4)]}))
+(def unset-variable-quiet (asm {:arity 2 :slotcount 5 :bytecode '[(eqim 3 1 1) (jmpno 3 2) (movn 2 0) (get 3 2 0) (get 4 2 1) (get 3 2 1) (get 4 2 1) (ret 4)]}))
+(each form
+  ~[(fn [x y] (def out @[]) (for i 0 4 (array/push out (,unset-variable-quiet x i) (+ i 1))) out)
+    (fn [x y] (def out @[]) (for i 0 4 (array/push out (,unset-variable x i) (+ i 1))) out)
+    (fn [x y] (var last nil) (var n 0) (for i 0 4 (set last [last (,unset-variable-quiet x i)]) (+= n i)) last)
+    (fn [x y] (var a x) (defn change [z] (set a z)) (var s 0) (for i 0 4 (+= s (a 0)) (+= s (a 1)) (+= s (a 2)) (+= s (a 0)) (if (= i 1) (change y) (change a))) [s a])
+    (fn [x y] (var s 0) (defn at [z i] (z i)) (for i 0 3 (+= s (at x i)) (+= s (at x 0)) (+= s (x 0)) (+= s (at y i))) s)]
+  (def [bytecode compiled] (pair form))
+  (repeat 3000 (protect (compiled @[1 2 3] @[4 5 6])))
+  (each args array-args
+    (def results (seq [f :in [bytecode compiled]] (outcome-with-stack f args)))
+    (assert (= ;results) (string/format "warm %q with %q: %q" form args results))))
 
 # Calls that are replaced still respect the maximum size of the stack, also after it changes
 (each form
