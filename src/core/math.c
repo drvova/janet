@@ -299,7 +299,7 @@ JANET_DEFINE_MATHOP(round, "Returns the integer nearest to x.")
 JANET_DEFINE_NAMED_MATHOP("abs", fabs, "Return the absolute value of x.")
 
 #ifdef JANET_CODEGEN
-const JanetCFunction janet_math_functions[JANET_MATH_COUNT] = {
+const JanetCFunction janet_math_functions[JANET_INTRINSIC_TYPE] = {
     NULL,
     janet_fabs,
     janet_sqrt,

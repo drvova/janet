@@ -114,20 +114,24 @@ void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects gar
  * return its value */
 uint64_t janet_vm_op_native(JanetFiber *fiber, uint32_t slot);
 
-/* Functions of one number that take only a few machine instructions */
+/* Functions of one argument that take only a few machine instructions. All of them
+ * take a number, except for the type of a value. */
 typedef enum {
-    JANET_MATH_NONE,
-    JANET_MATH_ABS,
-    JANET_MATH_SQRT,
-    JANET_MATH_FLOOR,
-    JANET_MATH_CEIL,
-    JANET_MATH_TRUNC,
-    JANET_MATH_ROUND,
-    JANET_MATH_COUNT
-} JanetMathOperation;
+    JANET_INTRINSIC_NONE,
+    JANET_INTRINSIC_ABS,
+    JANET_INTRINSIC_SQRT,
+    JANET_INTRINSIC_FLOOR,
+    JANET_INTRINSIC_CEIL,
+    JANET_INTRINSIC_TRUNC,
+    JANET_INTRINSIC_ROUND,
+    JANET_INTRINSIC_TYPE,
+    JANET_INTRINSIC_COUNT
+} JanetIntrinsic;
 
-/* The C functions that compute these, implemented in math.c. Starts with NULL. */
-extern const JanetCFunction janet_math_functions[JANET_MATH_COUNT];
+/* The C functions for numbers, implemented in math.c. Starts with NULL. */
+extern const JanetCFunction janet_math_functions[JANET_INTRINSIC_TYPE];
+/* The one for types, implemented in corelib.c */
+extern const JanetCFunction janet_type_function;
 
 #endif
 

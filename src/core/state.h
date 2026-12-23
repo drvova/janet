@@ -139,6 +139,9 @@ struct JanetVM {
      * We need this to look up the constructors when unmarshalling. */
     JanetTable *abstract_registry;
 
+    /* What (type x) returns for each JanetType besides JANET_ABSTRACT. These are roots. */
+    Janet type_keywords[JANET_COUNT_TYPES];
+
     /* Immutable value cache */
     const uint8_t **cache;
     uint32_t cache_capacity;

@@ -666,6 +666,63 @@
     (defn wrap [call f] (fn [xs] (def r (call f xs)) r))
     (assert (deep= (run (wrap (eval caller) (make)) xs) (run (wrap call g) xs)) (string/format "inlined %n with %n" bytecode xs))))
 
+# Types of values, and comparisons with keywords
+(def typed-values
+  [nil true false 0 -7.5 math/nan (- math/nan) math/inf math/-inf "a" 'a :a :number :table [1] '[2] @[] {:a 1} @{} @"b"
+   (fn [x] x) type (fiber/new (fn [])) (int/s64 3) (int/u64 3) (math/rng 1) (peg/compile 1) (ev/chan) stdout
+   ;(if (dyn 'ffi/malloc) [((in (dyn 'ffi/malloc) :value) 0)] [])])
+(def type-keywords
+  [:number :nil :boolean :fiber :string :symbol :keyword :array :tuple :table :struct :buffer :function :cfunction :pointer
+   :abstract :core/s64 :core/rng])
+(def type-callers
+  ~[(fn caller [xs] (def out @[]) (for i 0 (length xs) (array/push out (type (in xs i)))) out)
+    (fn caller [xs] (def f (fn [x] (type x))) (def out @[]) (each x xs (array/push out (f x))) out)
+    (fn caller [xs] (def f (fn [x] (def t (type x)) [t x])) (def out @[]) (each x xs (array/push out (in (f x) 0))) out)
+    (fn caller [xs] (def f (fn [x] (type (type x)))) (def out @[]) (each x xs (array/push out (f x) (type (type x)))) out)
+    (fn caller [xs] (map type xs))
+    (fn caller [xs] (def out @[]) (var s 0.5) (for i 0 (length xs) (set s (+ s i)) (array/push out (type s) (= (type s) :number) (type (in xs i)) s)) out)
+    ,;(seq [k :in type-keywords]
+        ~(fn caller [xs] (def f (fn [x] (= (type x) ,k))) (def g (fn [x] (if (not= ,k (type x)) 1 2))) (def out @[])
+           (each x xs (array/push out (f x) (g x) (= x ,k) (not= ,k x) (if (= (type x) ,k) 1 2) (if (= ,k (type x)) 1 2) (if (not= x ,k) 1 2))) out))
+    (fn caller [xs] (def f (fn [x] (case (type x) :number 1 :string 2 :core/s64 3 :table 4 :nil 5 :tuple 6 7)))
+      (def out @[]) (each x xs (array/push out (f x) (case (type x) :keyword 1 :symbol 2 :function 3 :core/rng 4))) out)
+    # Constants that are compared by their contents, and others that are not
+    (fn caller [xs] (def out @[])
+      (each x xs (array/push out (= x "a") (= x '[1]) (= x '{:a 1}) (= x 'a) (= x ,type) (= x ,(int/s64 3)) (= x ,math/nan) (= x -7.5) (not= x "a") (not= x ,type))) out)
+    (fn caller [xs] (def out @[]) (each x xs (array/push out (number? x) (symbol? x) (tuple? x) (function? x) (table? x) (idempotent? x) (keyword? x))) out)])
+(each form type-callers
+  (def f (eval form))
+  (def g (codegen/compile (eval form)))
+  (repeat 5 (g typed-values))
+  (assert (= (string/format "%n" (f typed-values)) (string/format "%n" (g typed-values))) (string/format "%n" form))
+  # Each type on its own, after code for others
+  (each x typed-values
+    (assert (= (string/format "%n" (f [x x])) (string/format "%n" (g [x x]))) (string/format "%n with %n" form x)))
+  (check-warm form [[[1 2]] [["a" :a]] [[(int/s64 1)]]] [typed-values]))
+(check-warm '(fn caller [x y] (var s 0) (for i 0 5 (set s (type))) s) [[1 2]] [1 2])
+(check-warm '(fn caller [x y] (var s 0) (for i 0 5 (set s (type x y))) s) [[1 2]] [1 2])
+# All of these know the constant in slot 2 only on some paths, or not any more
+(def type-comparisons
+  '[[@[(push 0) (ldc 1 0) (call 1 1) (ldc 2 1) (eq 1 1 2) (ret 1)] 0]
+    [@[(ldc 2 1) (push 0) (ldc 1 0) (call 1 1) (eq 1 2 1) (ret 1)] 0]
+    [@[(ldc 2 3) (jmpif 0 2) (ldc 2 1) (eq 1 0 2) (ret 1)] "k"] # Jumps to the comparison
+    [@[(ldc 2 3) (jmpif 0 2) (ldc 2 1) (eq 1 2 0) (jmpif 1 2) (ret 0) (ret 2)] "k"]
+    [@[(ldc 2 3) (jmpif 0 2) (ldc 2 1) (ldc 1 0) (eq 1 0 2) (ret 1)] "k"]
+    [@[(ldc 2 1) (ldc 2 3) (eq 1 0 2) (ret 1)] "k"]           # Replaces the constant
+    [@[(ldc 1 1) (ldc 2 3) (movn 1 2) (eq 1 1 0) (ret 1)] "k"]
+    [@[(ldc 2 1) (push 0) (ldc 1 0) (call 2 1) (eq 1 2 0) (ret 1)] :nil]
+    [@[(ldc 2 1) (push 0) (ldc 1 4) (call 2 1) (ldc 1 5) (eq 1 2 1) (ret 1)] -0.5]
+    [@[(ldc 2 1) (eq 2 2 2) (ret 2)] 0]
+    [@[(ldc 2 1) (neq 0 0 2) (ret 0)] :number]])
+(each [bytecode other] type-comparisons
+  (defn make [] (asm {:arity 1 :slotcount 3 :constants [type :number :nil "k" math/trunc 0] :bytecode bytecode}))
+  (def callers (seq [compiled :in [false true]]
+                 (def f (make))
+                 (def caller (eval '(fn caller [f xs] (def out @[]) (for i 0 (length xs) (array/push out (f (in xs i)))) out)))
+                 (when compiled (codegen/compile f) (codegen/compile caller) (repeat 3 (caller f (range 2000))))
+                 (fn [xs] (seq [x :in xs] [(outcome caller [f [x]]) (outcome f [x])]))))
+  (def xs [nil 1 other (string "k" "") (string/slice "kk" 1) :nil :number "number"])
+  (assert (deep= ;(map |($ xs) callers)) (string/format "%n" bytecode)))
 # C functions as arguments
 (def native-argument-callers
   '[(fn caller [f n & rest] (def out @[]) (for i 0 n (array/push out (f i ;rest))) out)

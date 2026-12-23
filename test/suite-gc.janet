@@ -186,4 +186,13 @@
       (ev/give results (all |(= ($ 1) (string ($ 0))) live))))
   (repeat 4 (assert (ev/take results) "objects of a thread")))
 
+# The names of types are not collected, even if nothing else uses them
+(when-let [malloc (dyn 'ffi/malloc)]
+  (def pointer ((malloc :value) 8))
+  (each f [type (fn [x] (type x))]
+    (gccollect)
+    (repeat 100 (keyword "type-name" (gensym)))
+    (assert (= (string (f pointer)) (string "poi" "nter")) "name of a type after a collection"))
+  (((dyn 'ffi/free) :value) pointer))
+
 (end-suite)

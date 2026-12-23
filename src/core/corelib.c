@@ -24,6 +24,7 @@
 #include "features.h"
 #include <janet.h>
 #include <math.h>
+#include "codegen.h"
 #include "compile.h"
 #include "state.h"
 #include "util.h"
@@ -574,9 +575,13 @@ JANET_CORE_FN(janet_core_type,
     if (t == JANET_ABSTRACT) {
         return janet_ckeywordv(janet_abstract_type(janet_unwrap_abstract(argv[0]))->name);
     } else {
-        return janet_ckeywordv(janet_type_names[t]);
+        return janet_vm.type_keywords[t];
     }
 }
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_type_function = janet_core_type;
+#endif
 
 JANET_CORE_FN(janet_core_hash,
               "(hash value)",
