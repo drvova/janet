@@ -160,6 +160,12 @@ struct JanetVM {
     /* Garbage collection */
     void *blocks;
     void *weak_blocks;
+    void *permanent_blocks; /* See janet_gc_make_permanent */
+    size_t gc_permanent_bytes; /* Live bytes of permanent blocks, without those that have changed */
+    size_t gc_permanent_pool; /* Bytes in chunks used by permanent blocks */
+    JanetGCObject **gc_changed; /* Blocks to mark in each collection */
+    size_t gc_changed_count;
+    size_t gc_changed_capacity;
     size_t gc_interval;
     size_t gc_threshold;
     size_t gc_live_bytes;

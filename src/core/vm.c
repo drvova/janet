@@ -2042,6 +2042,12 @@ int janet_init(void) {
     /* Garbage collection */
     janet_vm.blocks = NULL;
     janet_vm.weak_blocks = NULL;
+    janet_vm.permanent_blocks = NULL;
+    janet_vm.gc_permanent_bytes = 0;
+    janet_vm.gc_permanent_pool = 0;
+    janet_vm.gc_changed = NULL;
+    janet_vm.gc_changed_count = 0;
+    janet_vm.gc_changed_capacity = 0;
     janet_vm.next_collection = 0;
     janet_vm.gc_interval = 0x400000;
     janet_vm.gc_threshold = janet_vm.gc_interval;

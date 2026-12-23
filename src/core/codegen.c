@@ -3681,7 +3681,12 @@ static void cg_find_key(Codegen *c, FindKind kind, MatchKind match) {
     if (cg_finds_value(kind)) cg_mov_imm64(c, depth, JANET_MAX_PROTO_DEPTH);
     size_t next_proto = c->count;
     cg_load_entries(c, kind);
-    if (kind == FIND_PUT) cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, table);
+    if (kind == FIND_PUT) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, table);
+        cg_op_rm(c, CG_TEST_IMM, 0, table, CG_FIELD(JanetTable, gc.flags));
+        cg_emit4(c, JANET_MEM_UNCHANGED);
+        cg_slow_if(c, &use_c, CC_NE);
+    }
 
     cg_mov_imm64(c, nil, janet_wrap_nil().u64);
     cg_op_rr(c, CG_TEST, R8, R8);
@@ -6206,6 +6211,7 @@ static int cg_compile_def(JanetFuncDef *def) {
         return 0;
     }
     janet_vm.next_collection += mc->mapped_size;
+    janet_gc_change(def); /* The profiles refer to callees */
     def->machine_code = mc;
     return 1;
 }

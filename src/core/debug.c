@@ -59,6 +59,7 @@ void janet_debug_find(
     const uint8_t *source, int32_t sourceLine, int32_t sourceColumn) {
     /* Scan the heap for right func def */
     JanetGCObject *current = janet_vm.blocks;
+    JanetGCObject *rest = janet_vm.permanent_blocks;
     /* Keep track of the best source mapping we have seen so far */
     int32_t besti = -1;
     int32_t best_line = -1;
@@ -90,6 +91,10 @@ void janet_debug_find(
             }
         }
         current = current->data.next;
+        if (NULL == current) {
+            current = rest;
+            rest = NULL;
+        }
     }
     if (best_def) {
         *def_out = best_def;

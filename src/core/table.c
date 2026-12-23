@@ -107,8 +107,14 @@ JanetTable *janet_table_weakkv(int32_t capacity) {
 
 /* Find the bucket that contains the given key. Will also return
  * bucket where key should go if not in the table. */
-JanetKV *janet_table_find(JanetTable *t, Janet key) {
+static JanetKV *janet_table_bucket(JanetTable *t, Janet key) {
     return (JanetKV *) janet_dict_find(t->data, t->capacity, key);
+}
+
+/* The caller can change the bucket */
+JanetKV *janet_table_find(JanetTable *t, Janet key) {
+    janet_gc_change(t);
+    return janet_table_bucket(t, key);
 }
 
 /* Resize the dictionary table. */
@@ -123,7 +129,7 @@ static void janet_table_rehash(JanetTable *t, int32_t size) {
     for (int32_t i = 0; i < oldcapacity; i++) {
         JanetKV *kv = olddata + i;
         if (!janet_checktype(kv->key, JANET_NIL)) {
-            JanetKV *newkv = janet_table_find(t, kv->key);
+            JanetKV *newkv = janet_table_bucket(t, kv->key);
             *newkv = *kv;
         }
     }
@@ -133,7 +139,7 @@ static void janet_table_rehash(JanetTable *t, int32_t size) {
 /* Get a value out of the table */
 Janet janet_table_get(JanetTable *t, Janet key) {
     for (int i = JANET_MAX_PROTO_DEPTH; t && i; t = t->proto, --i) {
-        JanetKV *bucket = janet_table_find(t, key);
+        JanetKV *bucket = janet_table_bucket(t, key);
         if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL))
             return bucket->value;
     }
@@ -154,7 +160,7 @@ Janet janet_table_get_keyword(JanetTable *t, const char *keyword) {
 /* Get a value out of the table, and record which prototype it was from. */
 Janet janet_table_get_ex(JanetTable *t, Janet key, JanetTable **which) {
     for (int i = JANET_MAX_PROTO_DEPTH; t && i; t = t->proto, --i) {
-        JanetKV *bucket = janet_table_find(t, key);
+        JanetKV *bucket = janet_table_bucket(t, key);
         if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL)) {
             *which = t;
             return bucket->value;
@@ -165,7 +171,7 @@ Janet janet_table_get_ex(JanetTable *t, Janet key, JanetTable **which) {
 
 /* Get a value out of the table. Don't check prototype tables. */
 Janet janet_table_rawget(JanetTable *t, Janet key) {
-    JanetKV *bucket = janet_table_find(t, key);
+    JanetKV *bucket = janet_table_bucket(t, key);
     if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL))
         return bucket->value;
     else
@@ -175,7 +181,7 @@ Janet janet_table_rawget(JanetTable *t, Janet key) {
 /* Remove an entry from the dictionary. Return the value that
  * was removed. */
 Janet janet_table_remove(JanetTable *t, Janet key) {
-    JanetKV *bucket = janet_table_find(t, key);
+    JanetKV *bucket = janet_table_bucket(t, key);
     if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL)) {
         Janet ret = bucket->value;
         t->count--;
@@ -195,13 +201,14 @@ void janet_table_put(JanetTable *t, Janet key, Janet value) {
     if (janet_checktype(value, JANET_NIL)) {
         janet_table_remove(t, key);
     } else {
-        JanetKV *bucket = janet_table_find(t, key);
+        janet_gc_change(t);
+        JanetKV *bucket = janet_table_bucket(t, key);
         if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL)) {
             bucket->value = value;
         } else {
             if (NULL == bucket || 2 * (t->count + t->deleted + 1) > t->capacity) {
                 janet_table_rehash(t, janet_tablen(2 * t->count + 2));
-                bucket = janet_table_find(t, key);
+                bucket = janet_table_bucket(t, key);
             }
             if (janet_checktype(bucket->value, JANET_BOOLEAN))
                 --t->deleted;
@@ -215,12 +222,12 @@ void janet_table_put(JanetTable *t, Janet key, Janet value) {
 /* Used internally so don't check arguments
  * Put into a table, but if the key already exists do nothing. */
 static void janet_table_put_no_overwrite(JanetTable *t, Janet key, Janet value) {
-    JanetKV *bucket = janet_table_find(t, key);
+    JanetKV *bucket = janet_table_bucket(t, key);
     if (NULL != bucket && !janet_checktype(bucket->key, JANET_NIL))
         return;
     if (NULL == bucket || 2 * (t->count + t->deleted + 1) > t->capacity) {
         janet_table_rehash(t, janet_tablen(2 * t->count + 2));
-        bucket = janet_table_find(t, key);
+        bucket = janet_table_bucket(t, key);
     }
     if (janet_checktype(bucket->value, JANET_BOOLEAN))
         --t->deleted;
@@ -363,6 +370,7 @@ JANET_CORE_FN(cfun_table_setproto,
     if (!janet_checktype(argv[1], JANET_NIL)) {
         proto = janet_gettable(argv, 1);
     }
+    janet_gc_change(table);
     table->proto = proto;
     return argv[0];
 }

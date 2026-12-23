@@ -195,4 +195,141 @@
     (assert (= (string (f pointer)) (string "poi" "nter")) "name of a type after a collection"))
   (((dyn 'ffi/free) :value) pointer))
 
+# Collections skip the core library, except for what has changed. Each value that is only
+# referred to by the core library after a change has to survive.
+(def compiled? (codegen/supported?))
+(defn churn []
+  (gccollect)
+  (def garbage @[])
+  (for i 0 2000
+    (array/push garbage @[i i i] @{i i} (string "garbage " i) [i i] (fn [] i)))
+  (gccollect))
+(defn contents [n] @{:n n :text (string "text " n) :items @[n [n (string n)]]})
+(def tracked (table/weak-values 16))
+(defn fresh [n] (put tracked n (contents n)) (tracked n))
+(defn check [value n message]
+  (assert (= value (tracked n)) (string message " is not marked"))
+  (assert (deep= (contents n) value) message))
+
+# Values are made in functions that return nil, so that no slot refers to them later.
+# Runs a function as it is, and as machine code
+(defn each-way [make f]
+  (f (make) "")
+  (when compiled?
+    (f (codegen/compile (make)) " in machine code")))
+
+# Entries of the root environment that existed from the start
+(defn core-table [name] (get root-env name))
+
+(each-way (fn [] (fn [t k v] (put t k v) nil))
+  (fn [change how]
+    (def entry (core-table (if (empty? how) 'map 'juxt)))
+    (def original (table/clone entry))
+    (churn)
+    ((fn [] (change entry :gc-new (fresh 1)) nil))
+    (churn)
+    (check (entry :gc-new) 1 (string "new key" how))
+    ((fn [] (change entry :gc-new (fresh 2)) nil))
+    (churn)
+    (check (entry :gc-new) 2 (string "second change" how))
+    ((fn [] (change entry (string "gc-key" how) (fresh 3)) nil))
+    (churn)
+    (check (get entry (string "gc-key" how)) 3 (string "new string key" how))
+    (change entry :gc-new nil)
+    (change entry (string "gc-key" how) nil)
+    (churn)
+    (assert (deep= original entry) (string "removed keys" how))))
+
+# The first change replaces a value
+(each-way (fn [] (fn [t v] (put t :doc v) nil))
+  (fn [change how]
+    (each name (if (empty? how) '[filter keep find-index] '[reduce mapcat take])
+      (def entry (core-table name))
+      (def text (entry :doc))
+      ((fn [] (change entry (fresh 4)) nil))
+      (churn)
+      (check (entry :doc) 4 (string "replaced value of " name how))
+      (put entry :doc text))))
+
+# Other ways to change a table
+(def with-proto (core-table 'keys))
+(table/setproto with-proto (fresh 5))
+(churn)
+(check (table/getproto with-proto) 5 "prototype")
+(table/setproto with-proto nil)
+(def cleared (core-table 'values))
+(def original (table/clone cleared))
+(table/clear cleared)
+(churn)
+(assert (empty? cleared) "cleared")
+(merge-into cleared original {:more (fresh 6)})
+(churn)
+(check (cleared :more) 6 "merged")
+(put cleared :more nil)
+(assert (deep= original cleared) "merged again")
+(def updated (core-table 'pairs))
+(update updated :gc-update (fn [_] (fresh 7)))
+(churn)
+(check (updated :gc-update) 7 "update")
+(put updated :gc-update nil)
+
+# The root environment itself
+(put root-env 'gc-definition @{:value (fresh 8)})
+(churn)
+(check (get-in root-env ['gc-definition :value]) 8 "definition")
+(put root-env 'gc-definition nil)
+(put module/cache "gc-module" @{'x @{:value (fresh 9)}})
+(churn)
+(check (get-in module/cache ["gc-module" 'x :value]) 9 "module")
+(put module/cache "gc-module" nil)
+
+# Arrays can change at any time
+((fn [] (array/push module/paths (fresh 11)) nil))
+(churn)
+(check (last module/paths) 11 "array")
+(array/pop module/paths)
+
+# What a change removed is garbage, but not the block itself
+(def weak (table/weak-values 1))
+((fn [] (def x (fresh 10)) (put weak 1 x) (put (core-table 'map) :gc-weak x)))
+(churn)
+(check (weak 1) 10 "only the core library refers to it")
+(put (core-table 'map) :gc-weak nil)
+(churn)
+(assert (nil? (weak 1)) "removed from the core library")
+(put weak 1 map)
+(churn)
+(assert (= map (weak 1)) "function of the core library in a weak table")
+
+# Changing many blocks at once
+(def bindings (seq [[name binding] :pairs root-env :when (and (symbol? name) (table? binding))] binding))
+(assert (< 500 (length bindings)) "number of bindings")
+(eachp [i binding] bindings (put binding :gc-many (string "many " i)))
+(churn)
+(assert (all identity (seq [[i binding] :pairs bindings] (= (string "many " i) (binding :gc-many)))) "many changes")
+(each binding bindings (put binding :gc-many nil))
+(churn)
+
+# Machine code of functions in the core library remembers which functions they call
+(when compiled?
+  (for round 0 3
+    ((fn []
+       (def f (eval ~(fn [x] (+ x ,round))))
+       (def g (eval ~(fn [a b] (+ a b ,round))))
+       (def [map reduce] [(codegen/compile map) (codegen/compile reduce)])
+       (assert (= (sum (range round (+ round 3000))) (sum (map f (range 3000)))) "map")
+       (assert (= (+ (* round 3000) 4498500) (reduce g 0 (range 3000))) "reduce")))
+    (churn))
+  (assert (deep= @[2 3 4] (map inc [1 2 3])) "map after its callees are gone"))
+
+# Breakpoints find functions of the core library
+(def {:source source :sourcemap sourcemap} (disasm map))
+(def [line column] (first sourcemap))
+(debug/break source line column)
+(def fiber (fiber/new (fn [] (map inc [1 2 3])) :d))
+(resume fiber)
+(assert (= :debug (fiber/status fiber)) "breakpoint")
+(debug/unbreak source line column)
+(assert (deep= @[2 3 4] (resume fiber)) "after the breakpoint")
+
 (end-suite)

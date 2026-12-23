@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
+- Skip the core library in garbage collections, except for tables and functions that have changed.
 - Read decimal numbers of up to 19 characters 1.6 to 6 times as fast, which includes those in source code.
 - `string` of a single string returns that string instead of a copy.
 - Make `type` faster, and with it functions such as `number?`, by keeping its keywords for as long as the VM lives.

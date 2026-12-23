@@ -108,12 +108,41 @@ void janet_mark(Janet x) {
     }
 }
 
+/* Live bytes of a block of a type that can be permanent */
+static inline size_t janet_live_size(const void *mem, enum JanetMemoryType type) {
+    switch (type) {
+        default:
+            return 0;
+        case JANET_MEMORY_STRING:
+        case JANET_MEMORY_SYMBOL:
+            return sizeof(JanetStringHead) + (size_t)((const JanetStringHead *) mem)->length + 1;
+        case JANET_MEMORY_TUPLE:
+            return sizeof(JanetTupleHead) + (size_t)((const JanetTupleHead *) mem)->length * sizeof(Janet);
+        case JANET_MEMORY_STRUCT:
+            return sizeof(JanetStructHead) + (size_t)((const JanetStructHead *) mem)->capacity * sizeof(JanetKV);
+        case JANET_MEMORY_TABLE:
+            return sizeof(JanetTable) + (size_t)((const JanetTable *) mem)->capacity * sizeof(JanetKV);
+        case JANET_MEMORY_FUNCTION: {
+            const JanetFuncDef *def = ((const JanetFunction *) mem)->def;
+            /* A function that is only partially constructed has no definition */
+            return sizeof(JanetFunction) + (def ? (size_t) def->environments_length * sizeof(JanetFuncEnv *) : 0);
+        }
+        case JANET_MEMORY_FUNCDEF: {
+            const JanetFuncDef *def = mem;
+            return sizeof(JanetFuncDef)
+                   + (size_t) def->bytecode_length * sizeof(uint32_t)
+                   + (size_t) def->constants_length * sizeof(Janet)
+                   + (size_t) def->defs_length * sizeof(JanetFuncDef *);
+        }
+    }
+}
+
 static void janet_mark_string(const uint8_t *str) {
     JanetStringHead *head = janet_string_head(str);
     if (janet_gc_reachable(head))
         return;
     janet_gc_mark(head);
-    live_bytes += sizeof(JanetStringHead) + (size_t) head->length + 1;
+    live_bytes += janet_live_size(head, JANET_MEMORY_STRING);
 }
 
 static void janet_mark_buffer(JanetBuffer *buffer) {
@@ -197,7 +226,7 @@ recur: /* Manual tail recursion */
     if (janet_gc_reachable(table))
         return;
     janet_gc_mark(table);
-    live_bytes += sizeof(JanetTable) + (size_t) table->capacity * sizeof(JanetKV);
+    live_bytes += janet_live_size(table, JANET_MEMORY_TABLE);
     enum JanetMemoryType memtype = janet_gc_type(table);
     if (memtype == JANET_MEMORY_TABLE_WEAKK) {
         janet_mark_values(table->data, table->capacity);
@@ -218,7 +247,7 @@ recur:
     if (janet_gc_reachable(janet_struct_head(st)))
         return;
     janet_gc_mark(janet_struct_head(st));
-    live_bytes += sizeof(JanetStructHead) + (size_t) janet_struct_capacity(st) * sizeof(JanetKV);
+    live_bytes += janet_live_size(janet_struct_head(st), JANET_MEMORY_STRUCT);
     janet_mark_kvs(st, janet_struct_capacity(st));
     st = janet_struct_proto(st);
     if (st) goto recur;
@@ -228,7 +257,7 @@ static void janet_mark_tuple(const Janet *tuple) {
     if (janet_gc_reachable(janet_tuple_head(tuple)))
         return;
     janet_gc_mark(janet_tuple_head(tuple));
-    live_bytes += sizeof(JanetTupleHead) + (size_t) janet_tuple_length(tuple) * sizeof(Janet);
+    live_bytes += janet_live_size(janet_tuple_head(tuple), JANET_MEMORY_TUPLE);
     janet_mark_many(tuple, janet_tuple_length(tuple));
 }
 
@@ -257,10 +286,7 @@ static void janet_mark_funcdef(JanetFuncDef *def) {
     if (janet_gc_reachable(def))
         return;
     janet_gc_mark(def);
-    live_bytes += sizeof(JanetFuncDef)
-                  + (size_t) def->bytecode_length * sizeof(uint32_t)
-                  + (size_t) def->constants_length * sizeof(Janet)
-                  + (size_t) def->defs_length * sizeof(JanetFuncDef *);
+    live_bytes += janet_live_size(def, JANET_MEMORY_FUNCDEF);
     janet_mark_many(def->constants, def->constants_length);
     for (i = 0; i < def->defs_length; ++i) {
         janet_mark_funcdef(def->defs[i]);
@@ -287,11 +313,10 @@ static void janet_mark_function(JanetFunction *func) {
     if (janet_gc_reachable(func))
         return;
     janet_gc_mark(func);
-    live_bytes += sizeof(JanetFunction);
+    live_bytes += janet_live_size(func, JANET_MEMORY_FUNCTION);
     if (NULL != func->def) {
         /* this should always be true, except if function is only partially constructed */
         numenvs = func->def->environments_length;
-        live_bytes += (size_t) numenvs * sizeof(JanetFuncEnv *);
         for (i = 0; i < numenvs; ++i) {
             janet_mark_funcenv(func->envs[i]);
         }
@@ -348,6 +373,95 @@ recur:
         fiber = fiber->child;
         goto recur;
     }
+}
+
+static void janet_mark_block(JanetGCObject *mem) {
+    switch (janet_gc_type(mem)) {
+        default:
+            break;
+        case JANET_MEMORY_ARRAY:
+        case JANET_MEMORY_ARRAY_WEAK:
+            janet_mark_array((JanetArray *) mem);
+            break;
+        case JANET_MEMORY_TABLE:
+        case JANET_MEMORY_TABLE_WEAKK:
+        case JANET_MEMORY_TABLE_WEAKV:
+        case JANET_MEMORY_TABLE_WEAKKV:
+            janet_mark_table((JanetTable *) mem);
+            break;
+        case JANET_MEMORY_FIBER:
+            janet_mark_fiber((JanetFiber *) mem);
+            break;
+        case JANET_MEMORY_BUFFER:
+            janet_mark_buffer((JanetBuffer *) mem);
+            break;
+        case JANET_MEMORY_ABSTRACT:
+            janet_mark_abstract(((JanetAbstractHead *) mem)->data);
+            break;
+        case JANET_MEMORY_FUNCENV:
+            janet_mark_funcenv((JanetFuncEnv *) mem);
+            break;
+        case JANET_MEMORY_FUNCDEF:
+            janet_mark_funcdef((JanetFuncDef *) mem);
+            break;
+    }
+}
+
+/* Mark a block in each collection from now on */
+static void janet_gc_always_mark(JanetGCObject *mem) {
+    if (janet_vm.gc_changed_count == janet_vm.gc_changed_capacity) {
+        size_t capacity = 2 * janet_vm.gc_changed_capacity + 16;
+        janet_vm.gc_changed = janet_realloc(janet_vm.gc_changed, capacity * sizeof(JanetGCObject *));
+        if (NULL == janet_vm.gc_changed) {
+            JANET_OUT_OF_MEMORY;
+        }
+        janet_vm.gc_changed_capacity = capacity;
+    }
+    janet_vm.gc_changed[janet_vm.gc_changed_count++] = mem;
+}
+
+void janet_gc_change_block(JanetGCObject *mem) {
+    mem->flags &= ~JANET_MEM_UNCHANGED;
+    janet_vm.gc_permanent_bytes -= janet_live_size(mem, janet_gc_type(mem));
+    janet_gc_always_mark(mem);
+}
+
+/* All of these have a size in janet_live_size. The other types either change without notice, or
+ * are rare in the core library. */
+#define JANET_GC_PERMANENT_TYPES \
+    ((1u << JANET_MEMORY_STRING) | (1u << JANET_MEMORY_SYMBOL) | (1u << JANET_MEMORY_TUPLE) | \
+     (1u << JANET_MEMORY_STRUCT) | (1u << JANET_MEMORY_TABLE) | (1u << JANET_MEMORY_FUNCTION) | \
+     (1u << JANET_MEMORY_FUNCDEF))
+
+void janet_gc_make_permanent(const void *previous) {
+    JanetGCObject *kept = NULL;
+    JanetGCObject *permanent = NULL;
+    JanetGCObject **kept_link = &kept;
+    JanetGCObject **permanent_link = &permanent;
+    int is_new = 1;
+    janet_assert(NULL == janet_vm.permanent_blocks, "there already are permanent blocks");
+    for (JanetGCObject *mem = janet_vm.blocks; NULL != mem; mem = mem->data.next) {
+        enum JanetMemoryType type = janet_gc_type(mem);
+        if (mem == previous) is_new = 0;
+        if (is_new ? (JANET_GC_PERMANENT_TYPES >> type) & 1 : type == JANET_MEMORY_SYMBOL) {
+            janet_gc_mark(mem);
+            if (type == JANET_MEMORY_TABLE || type == JANET_MEMORY_FUNCDEF) mem->flags |= JANET_MEM_UNCHANGED;
+            janet_vm.gc_permanent_bytes += janet_live_size(mem, type);
+            janet_vm.gc_permanent_pool += janet_gc_class(mem) * JANET_GC_POOL_UNIT;
+            *permanent_link = mem;
+            permanent_link = &mem->data.next;
+        } else {
+            if (is_new) janet_gc_always_mark(mem);
+            *kept_link = mem;
+            kept_link = &mem->data.next;
+        }
+    }
+    *kept_link = NULL;
+    *permanent_link = NULL;
+    janet_vm.blocks = kept;
+    janet_vm.permanent_blocks = permanent;
+    for (JanetGCObject *mem = janet_vm.weak_blocks; NULL != mem; mem = mem->data.next)
+        janet_gc_always_mark(mem);
 }
 
 /* Deinitialize a block of memory */
@@ -634,7 +748,7 @@ void janet_sweep() {
     /* Free blocks */
     janet_vm.gc_pool_live = janet_sweep_list(&janet_vm.weak_blocks);
     janet_vm.gc_pool_live += janet_sweep_list(&janet_vm.blocks);
-    janet_vm.gc_pool_live += janet_vm.gc_pool_values;
+    janet_vm.gc_pool_live += janet_vm.gc_pool_values + janet_vm.gc_permanent_pool;
 
 #ifdef JANET_EV
     /* Sweep threaded abstract types for references to decrement */
@@ -807,8 +921,14 @@ void janet_collect(void) {
     if (janet_vm.gc_suspend) return;
     depth = JANET_RECURSION_GUARD;
     janet_vm.gc_mark_phase = 1;
-    live_bytes = 0;
+    live_bytes = janet_vm.gc_permanent_bytes;
     orig_rootcount = janet_vm.root_count;
+    /* These come first, as anything that is already marked would be marked twice. Sweeping does
+     * not reset the mark of permanent blocks. */
+    for (size_t k = 0; k < janet_vm.gc_changed_count; k++)
+        janet_vm.gc_changed[k]->flags &= ~JANET_MEM_REACHABLE;
+    for (size_t k = 0; k < janet_vm.gc_changed_count; k++)
+        janet_mark_block(janet_vm.gc_changed[k]);
 #ifdef JANET_EV
     janet_ev_mark();
 #endif
@@ -930,6 +1050,11 @@ void janet_clear_memory(void) {
 #endif
     janet_clear_list(&janet_vm.weak_blocks);
     janet_clear_list(&janet_vm.blocks);
+    janet_clear_list(&janet_vm.permanent_blocks);
+    janet_free(janet_vm.gc_changed);
+    janet_vm.gc_changed = NULL;
+    janet_vm.gc_changed_count = 0;
+    janet_vm.gc_changed_capacity = 0;
     while (NULL != janet_vm.gc_chunks) {
         JanetGCChunk *next = janet_vm.gc_chunks->next;
         janet_free(janet_vm.gc_chunks);

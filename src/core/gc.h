@@ -47,6 +47,9 @@
 /* Set for arrays, tables and function environments whose contents are in a chunk as well */
 #define JANET_MEM_POOLED_VALUES 0x4000
 
+/* Set for tables and function definitions of the core library until they change */
+#define JANET_MEM_UNCHANGED 0x8000
+
 /* Tables that are not garbage collected. The memory of the first kind is scratch memory. The
  * second kind can outlive the chunks of the garbage collector, and only uses janet_malloc. */
 #define JANET_TABLE_FLAG_STACK 0x10000
@@ -119,6 +122,19 @@ typedef struct {
 void *janet_gcalloc_values(JanetGCObject *owner, size_t item_size, int32_t count);
 Janet *janet_gcrealloc_values(JanetGCObject *owner, Janet *values, int32_t old_count, int32_t count);
 void janet_gcfree_values(JanetGCObject *owner, void *values);
+
+/* Never free what was allocated since previous was the first of janet_vm.blocks, and skip it in
+ * each collection. That needs no check when marking, as these blocks stay marked as reachable.
+ * They can only refer to each other, to roots, and to symbols and keywords of any age.
+ *
+ * Blocks of a type that can change without notice are not permanent, but are always marked.
+ * Tables and function definitions are as well from their first change on, so call
+ * janet_gc_change before one can refer to something else. */
+void janet_gc_make_permanent(const void *previous);
+void janet_gc_change_block(JanetGCObject *mem);
+#define janet_gc_change(m) do { \
+        if (janet_gc_header(m)->flags & JANET_MEM_UNCHANGED) janet_gc_change_block(janet_gc_header(m)); \
+    } while (0)
 
 /* Recompute allocation threshold for next collection */
 void janet_gc_update_threshold(void);
