@@ -679,6 +679,45 @@ static int write_fraction(uint8_t *out, double x, int precision, const char *poi
 
 #endif
 
+int janet_write_fixed(uint8_t *out, double x, int precision) {
+#ifdef __SIZEOF_INT128__
+    if (precision > 19) return 0;
+    uint64_t power = 1;
+    for (int i = 0; i < precision; i++) power *= 10;
+    /* All digits have to fit in 64 bits */
+    if (!(x * (double) power < 1e19)) return 0;
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    /* As in write_fraction, x * 10^precision is a 117 bit integer divided by a power of 2 */
+    int shift = 52 + 1023 - (int)(bits >> 52);
+    unsigned __int128 scaled = (unsigned __int128)((bits & 0xFFFFFFFFFFFFFULL) | 0x10000000000000ULL) * power;
+    uint64_t digits;
+    if (shift <= 0) {
+        digits = (uint64_t)(scaled << -shift);
+    } else if (shift > 118) {
+        digits = 0; /* Less than one half */
+    } else {
+        unsigned __int128 half = (unsigned __int128) 1 << (shift - 1);
+        unsigned __int128 rest = scaled & (2 * half - 1);
+        digits = (uint64_t)(scaled >> shift);
+        if (rest > half || (rest == half && (digits & 1))) digits++;
+    }
+    int whole = janet_write_uint64(out, digits / power);
+    if (!precision) return whole;
+    const char *point = localeconv()->decimal_point;
+    size_t point_length = strlen(point);
+    memcpy(out + whole, point, point_length);
+    int count = whole + (int) point_length + precision;
+    write_digits(out + count, digits % power, precision);
+    return count;
+#else
+    (void) out;
+    (void) x;
+    (void) precision;
+    return 0;
+#endif
+}
+
 int janet_write_number(uint8_t *out, size_t size, double x, int precision, const char *point) {
     if (x == floor(x) && x <= JANET_INTMAX_DOUBLE && x >= JANET_INTMIN_DOUBLE) {
         if (x == 0 && signbit(x)) {

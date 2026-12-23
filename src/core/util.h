@@ -173,6 +173,11 @@ int janet_write_uint64(uint8_t *out, uint64_t x);
 int janet_write_int64(uint8_t *out, int64_t x);
 int janet_write_number(uint8_t *out, size_t size, double x, int precision, const char *point);
 
+/* Write a number that is not negative like "%.*f", which takes at most JANET_FIXED_TEXT bytes.
+ * Returns 0 if the number or precision is too large for that. */
+#define JANET_FIXED_TEXT 64
+int janet_write_fixed(uint8_t *out, double x, int precision);
+
 /* Write the same text for a number, boolean or nil as janet_to_string_b, and return its length.
  * Returns -1 for all other values. */
 #define JANET_SHORT_TEXT 64

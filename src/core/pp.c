@@ -1062,6 +1062,100 @@ void janet_formatbv(JanetBuffer *b, const char *format, va_list args) {
     }
 }
 
+/* Handle the most common conversions of numbers without the C library, for speed. The result is the same.
+ * Returns the rest of the format, or NULL if it did nothing because snprintf is needed. */
+static const char *format_number(JanetBuffer *b, const char *spec, const Janet *argv, int32_t arg) {
+    int left = 0, zeros = 0, width = 0, precision = -1;
+    uint8_t sign = 0;
+    const char *c = spec;
+    for (;; c++) {
+        if (*c == '-') left = 1;
+        else if (*c == '0') zeros = 1;
+        else if (*c == '+') sign = '+';
+        else if (*c == ' ') sign = sign ? sign : ' ';
+        else break;
+    }
+    if ((size_t)(c - spec) >= sizeof(FMT_FLAGS)) return NULL;
+    for (int i = 0; i < 2 && isdigit((int) *c); i++) width = 10 * width + (*c++ - '0');
+    if (*c == '.') {
+        c++;
+        precision = 0;
+        for (int i = 0; i < 2 && isdigit((int) *c); i++) precision = 10 * precision + (*c++ - '0');
+    }
+
+    uint8_t text[JANET_FIXED_TEXT];
+    int length;
+    switch (*c) {
+        default:
+            return NULL;
+        case 'D':
+        case 'I':
+        case 'd':
+        case 'i': {
+            if (precision >= 0) return NULL;
+            int64_t n = janet_getinteger64(argv, arg);
+            if (n < 0) sign = '-';
+            length = janet_write_uint64(text, n < 0 ? 0 - (uint64_t) n : (uint64_t) n);
+            break;
+        }
+        case 'u':
+        case 'x':
+        case 'X': {
+            if (precision >= 0 || sign) return NULL;
+            uint64_t n = janet_getuinteger64(argv, arg);
+            if (*c == 'u') {
+                length = janet_write_uint64(text, n);
+            } else {
+                const char *digits = *c == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+                length = 1;
+                for (uint64_t rest = n >> 4; rest; rest >>= 4) length++;
+                for (int i = length - 1; i >= 0; i--, n >>= 4) text[i] = (uint8_t) digits[n & 0xF];
+            }
+            break;
+        }
+        case 'f':
+        case 'g': {
+            double x = janet_getnumber(argv, arg);
+            double magnitude = fabs(x);
+            if (precision < 0) precision = 6;
+            if (*c == 'f') {
+                length = janet_write_fixed(text, magnitude, precision);
+                if (!length) return NULL;
+            } else {
+                if (precision == 0) precision = 1;
+                if (precision > 17 || !isfinite(x)) return NULL;
+                length = janet_write_number(text, sizeof(text), magnitude, precision, NULL);
+                /* An integer with more digits than that needs an exponent */
+                if (magnitude == floor(magnitude) && length > precision) return NULL;
+            }
+            if (signbit(x)) sign = '-';
+            break;
+        }
+    }
+
+    int padding = width - length - (sign != 0);
+    if (padding < 0) padding = 0;
+    janet_buffer_extra(b, length + padding + 1);
+    uint8_t *out = b->data + b->count;
+    if (!left && !zeros) {
+        memset(out, ' ', padding);
+        out += padding;
+    }
+    if (sign) *out++ = sign;
+    if (!left && zeros) {
+        memset(out, '0', padding);
+        out += padding;
+    }
+    memcpy(out, text, length);
+    out += length;
+    if (left) {
+        memset(out, ' ', padding);
+        out += padding;
+    }
+    b->count = (int32_t)(out - b->data);
+    return c + 1;
+}
+
 /* Helper function for formatting strings. Useful for generating error messages and the like.
  * Similar to printf, but specialized for operating with janet. */
 const uint8_t *janet_formatc(const char *format, ...) {
@@ -1122,7 +1216,11 @@ void janet_buffer_format(
 #endif
                 if (++arg >= argc)
                     janet_panic("not enough values for format");
-            const char *spec = strfrmt;
+            const char *rest = format_number(b, strfrmt, argv, arg);
+            if (NULL != rest) {
+                strfrmt = rest;
+                continue;
+            }
             strfrmt = scanformat(strfrmt, form, width, precision);
             switch (*strfrmt++) {
 #ifdef JANET_PLAN9
@@ -1139,8 +1237,7 @@ void janet_buffer_format(
                 case 'd':
                 case 'i': {
                     int64_t n = janet_getinteger64(argv, arg);
-                    if (strfrmt == spec + 1) nb = janet_write_int64((uint8_t *) item, n);
-                    else nb = snprintf(item, MAX_ITEM, form, n);
+                    nb = snprintf(item, MAX_ITEM, form, n);
                     break;
                 }
                 case 'x':
