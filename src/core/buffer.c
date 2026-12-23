@@ -598,8 +598,8 @@ JANET_CORE_FN(cfun_buffer_format,
               "buffer `buf`. Returns buf.") {
     janet_arity(argc, 2, -1);
     JanetBuffer *buffer = janet_getbuffer(argv, 0);
-    const char *strfrmt = (const char *) janet_getstring(argv, 1);
-    janet_buffer_format(buffer, strfrmt, 1, argc, argv);
+    JanetString format = janet_getstring(argv, 1);
+    janet_buffer_format(buffer, format, 1, argc, argv);
     return argv[0];
 }
 
@@ -616,8 +616,8 @@ JANET_CORE_FN(cfun_buffer_format_at,
     if (at > buffer->count || at < 0) janet_panicf("expected index at to be in range [0, %d), got %d", buffer->count, at);
     int32_t oldcount = buffer->count;
     buffer->count = at;
-    const char *strfrmt = (const char *) janet_getstring(argv, 2);
-    janet_buffer_format(buffer, strfrmt, 2, argc, argv);
+    JanetString format = janet_getstring(argv, 2);
+    janet_buffer_format(buffer, format, 2, argc, argv);
     if (buffer->count < oldcount) {
         buffer->count = oldcount;
     }

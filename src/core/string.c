@@ -682,8 +682,8 @@ JANET_CORE_FN(cfun_string_format,
               "* `n`, `N` - pretty format on one line without truncation") {
     janet_arity(argc, 1, -1);
     int32_t start;
-    const char *strfrmt = (const char *) janet_getstring(argv, 0);
-    janet_buffer_format(janet_scratch_begin(&start), strfrmt, 0, argc, argv);
+    JanetString format = janet_getstring(argv, 0);
+    janet_buffer_format(janet_scratch_begin(&start), format, 0, argc, argv);
     return janet_scratch_end(start, JANET_STRING);
 }
 

@@ -96,6 +96,32 @@ typedef struct {
  * follow the header. A free block has 0 as flags, and is in the free list of its class. */
 typedef struct JanetGCChunk JanetGCChunk;
 
+/* A piece of a format for string/format: text, and maybe the conversion of an argument after it */
+typedef struct {
+    int32_t text; /* Offsets in the format */
+    int32_t text_length;
+    int32_t spec; /* After the % */
+    uint8_t conversion; /* 0 for none */
+    uint8_t flags; /* JANET_FORMAT_* */
+    uint8_t width;
+    int8_t precision; /* -1 for none */
+} JanetFormatPiece;
+
+#define JANET_FORMAT_LEFT 1
+#define JANET_FORMAT_ZEROS 2
+#define JANET_FORMAT_PLUS 4
+#define JANET_FORMAT_SPACE 8
+
+/* The start of a format that was used before. See find_format. */
+#define JANET_FORMAT_CACHE_SIZE 16
+#define JANET_FORMAT_PIECES 8
+typedef struct {
+    JanetString format; /* NULL if the entry is not in use */
+    int32_t rest; /* Offset of what the pieces do not cover */
+    int32_t count;
+    JanetFormatPiece pieces[JANET_FORMAT_PIECES];
+} JanetFormatCacheEntry;
+
 /* Patterns that were compiled for a call. See peg_find_compiled. */
 #define JANET_PEG_CACHE_SETS 16
 #define JANET_PEG_CACHE_WAYS 4
@@ -214,6 +240,7 @@ struct JanetVM {
     JanetBuffer string_scratch;
 
     /* Reused patterns */
+    JanetFormatCacheEntry format_cache[JANET_FORMAT_CACHE_SIZE];
     JanetPegCacheEntry peg_cache[JANET_PEG_CACHE_SETS * JANET_PEG_CACHE_WAYS];
 
     /* Sandbox flags */

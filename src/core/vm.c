@@ -2212,6 +2212,7 @@ int janet_init(void) {
     janet_vm.gc_mark_phase = 0;
 
     janet_symcache_init();
+    janet_forget_formats();
 
     /* Initialize gc roots */
     janet_vm.roots = NULL;

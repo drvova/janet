@@ -608,7 +608,7 @@ JANET_CORE_FN(cfun_io_xprin,
 static Janet cfun_io_printf_impl_x(int32_t argc, Janet *argv, int newline,
                                    FILE *dflt_file, int32_t offset, Janet x) {
     FILE *f;
-    const char *fmt = janet_getcstring(argv, offset);
+    JanetString fmt = (JanetString) janet_getcstring(argv, offset);
     switch (janet_type(x)) {
         default:
             janet_panicf("cannot print to %v", x);

@@ -195,9 +195,12 @@ const void *janet_strbinsearch(
     size_t itemsize,
     const uint8_t *key);
 
+/* Has to be called before strings are freed, as another format could get the same address */
+void janet_forget_formats(void);
+
 void janet_buffer_format(
     JanetBuffer *b,
-    const char *strfrmt,
+    JanetString format,
     int32_t argstart,
     int32_t argc,
     Janet *argv);

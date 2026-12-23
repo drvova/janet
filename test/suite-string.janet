@@ -336,5 +336,40 @@
   (assert (= "123" (string (buffer/format (pointer-buffer memory 4 0) "%d" 123))) "small buffer from elsewhere")
   ((get-in root-env ['ffi/free :value]) memory))
 
+# Formats that are used again
+(defn format-again [fmt & args]
+  (def first-time (string/format fmt ;args))
+  (assert (= first-time (string/format fmt ;args) (string/format (string fmt) ;args) (string (buffer/format @"" fmt ;args)))
+          (string/format "format %q again" fmt))
+  (def buf @"")
+  (xprintf buf fmt ;args)
+  (assert (= (string first-time "\n") (string buf)) (string/format "xprintf %q" fmt))
+  first-time)
+(each [expected fmt & args]
+  [["" ""] ["%" "%%"] ["%%" "%%%%"] ["a%b" "a%%b"] ["%1" "%%%d" 1] ["1%" "%d%%" 1] ["%d" "%%d"] ["1%2" "%d%%%d" 1 2]
+   ["a 1 b 2.50 c" "a %d b %.2f c" 1 2.5] ["1(2 3)4" "%d%q%d" 1 '(2 3) 4] ["\"a\" 4" "%v %d" "a" 4]
+   ["1 2 3 4 5 6 7 8" "%d %d %d %d %d %d %d %d" 1 2 3 4 5 6 7 8] ["1 2 3 4 5 6 7 8 9 x" "%d %d %d %d %d %d %d %d %d %s" 1 2 3 4 5 6 7 8 9 "x"]
+   ["1 2 3 4 5 6 7 8." "%d %d %d %d %d %d %d %d." 1 2 3 4 5 6 7 8] ["% % % % % % % % % %" "%% %% %% %% %% %% %% %% %% %%"]
+   ["x 1.500000e+00 y 2 z" "x %e y %d z" 1.5 2] ["a|b |  c" "%s|%-2s|%3s" "a" @"b" :c] ["1e+20 7" "%g %d" 1e20 7]
+   ["   +5|+5   |+0005|    5" "%+5d|%-+5d|%+05d|% 5d" 5 5 5 5] ["-0.50|-0.50 |-00.50" "%5.2f|%-6.2f|%06.2f" -0.5 -0.5 -0.5]]
+  (assert (= expected (format-again fmt ;args)) (string/format "format %q" fmt)))
+(each [message fmt & args]
+  [["not enough values for format" "%d %d" 1] ["not enough values for format" "a %s"] ["not enough values for format" "%d %v" 1]]
+  (repeat 2 (assert (= message (last (protect (string/format fmt ;args)))) message)))
+(each fmt ["%d %" "%d %z" "%d %123d" "%d %-----+d" "%5%"]
+  (repeat 2 (assert (not (first (protect (string/format fmt 1 2)))) (string/format "invalid format %q" fmt))))
+(let [buf @"" fmt "ab%dcd%d"]
+  (repeat 2 (protect (buffer/format buf fmt 1 "x")))
+  (assert (= "ab1cdab1cd" (string buf)) "text before an error"))
+# After a garbage collection, other formats can have the same addresses. Use few of them, as the others
+# would replace what is remembered.
+(for round 0 300
+  (def size (% round 8))
+  (def [before after] [(string/repeat "a" size) (string/repeat "b" (- 8 size))])
+  (def formats (seq [i :range [0 50]] (string before "%d" after (+ 10 i))))
+  (each i [0 (% round 50) 25 49]
+    (assert (= (string before round after (+ 10 i)) (string/format (in formats i) round)) "format made for one call"))
+  (gccollect))
+
 (end-suite)
 

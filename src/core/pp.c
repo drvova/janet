@@ -853,6 +853,7 @@ static void pushtypes(JanetBuffer *buffer, int types) {
 #define MAX_ITEM  256
 #define FMT_FLAGS "-+ #0"
 #define FMT_REPLACE_INTTYPES "diouxX"
+#define FMT_COMMON "sDIdiuxXfg" /* What write_common knows */
 #define MAX_FORMAT 32
 
 struct FmtMapping {
@@ -1062,48 +1063,59 @@ void janet_formatbv(JanetBuffer *b, const char *format, va_list args) {
     }
 }
 
-/* Handle the most common conversions of numbers and strings without the C library, for speed. The result is the same.
- * Returns the rest of the format, or NULL if it did nothing because snprintf is needed. */
-static const char *format_common(JanetBuffer *b, const char *spec, const Janet *argv, int32_t arg) {
-    int left = 0, zeros = 0, width = 0, precision = -1;
-    uint8_t sign = 0;
+/* Read a conversion after its %, and return the rest of the format. Returns NULL if it is not valid. */
+static const char *read_common(const char *spec, JanetFormatPiece *piece) {
     const char *c = spec;
+    piece->flags = 0;
     for (;; c++) {
-        if (*c == '-') left = 1;
-        else if (*c == '0') zeros = 1;
-        else if (*c == '+') sign = '+';
-        else if (*c == ' ') sign = sign ? sign : ' ';
+        if (*c == '-') piece->flags |= JANET_FORMAT_LEFT;
+        else if (*c == '0') piece->flags |= JANET_FORMAT_ZEROS;
+        else if (*c == '+') piece->flags |= JANET_FORMAT_PLUS;
+        else if (*c == ' ') piece->flags |= JANET_FORMAT_SPACE;
         else break;
     }
     if ((size_t)(c - spec) >= sizeof(FMT_FLAGS)) return NULL;
+    int width = 0, precision = -1;
     for (int i = 0; i < 2 && isdigit((int) *c); i++) width = 10 * width + (*c++ - '0');
     if (*c == '.') {
         c++;
         precision = 0;
         for (int i = 0; i < 2 && isdigit((int) *c); i++) precision = 10 * precision + (*c++ - '0');
     }
+    if (*c == '\0') return NULL;
+    piece->conversion = (uint8_t) *c;
+    piece->width = (uint8_t) width;
+    piece->precision = (int8_t) precision;
+    return c + 1;
+}
 
+/* Handle the most common conversions of numbers and strings without the C library, for speed. The result is the same.
+ * Returns 0 if it did nothing because snprintf is needed. This cannot run other code or collect garbage. */
+static int write_common(JanetBuffer *b, const JanetFormatPiece *piece, const Janet *argv, int32_t arg) {
+    int left = piece->flags & JANET_FORMAT_LEFT, zeros = piece->flags & JANET_FORMAT_ZEROS;
+    int width = piece->width, precision = piece->precision;
+    uint8_t sign = piece->flags & JANET_FORMAT_PLUS ? '+' : piece->flags & JANET_FORMAT_SPACE ? ' ' : 0;
     uint8_t digits[JANET_FIXED_TEXT];
     const uint8_t *text = digits;
     int length;
-    switch (*c) {
+    switch (piece->conversion) {
         default:
-            return NULL;
+            return 0;
         case 's': {
             /* Anything else needs a check for zeros, or can move while the buffer grows */
-            if (zeros || sign || !janet_checktypes(argv[arg], JANET_TFLAG_STRING | JANET_TFLAG_SYMBOL | JANET_TFLAG_KEYWORD)) return NULL;
+            if (zeros || sign || !janet_checktypes(argv[arg], JANET_TFLAG_STRING | JANET_TFLAG_SYMBOL | JANET_TFLAG_KEYWORD)) return 0;
             text = janet_unwrap_string(argv[arg]);
             length = janet_string_length(text);
-            if (strlen((const char *) text) != (size_t) length) return NULL;
+            if (strlen((const char *) text) != (size_t) length) return 0;
             if (precision >= 0 && length > precision) length = precision;
-            if (c != spec && length >= MAX_ITEM) return NULL;
+            if ((piece->flags || width || precision >= 0) && length >= MAX_ITEM) return 0;
             break;
         }
         case 'D':
         case 'I':
         case 'd':
         case 'i': {
-            if (precision >= 0) return NULL;
+            if (precision >= 0) return 0;
             int64_t n = janet_getinteger64(argv, arg);
             if (n < 0) sign = '-';
             length = janet_write_uint64(digits, n < 0 ? 0 - (uint64_t) n : (uint64_t) n);
@@ -1112,12 +1124,12 @@ static const char *format_common(JanetBuffer *b, const char *spec, const Janet *
         case 'u':
         case 'x':
         case 'X': {
-            if (precision >= 0 || sign) return NULL;
+            if (precision >= 0 || sign) return 0;
             uint64_t n = janet_getuinteger64(argv, arg);
-            if (*c == 'u') {
+            if (piece->conversion == 'u') {
                 length = janet_write_uint64(digits, n);
             } else {
-                const char *hex = *c == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+                const char *hex = piece->conversion == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
                 length = 1;
                 for (uint64_t rest = n >> 4; rest; rest >>= 4) length++;
                 for (int i = length - 1; i >= 0; i--, n >>= 4) digits[i] = (uint8_t) hex[n & 0xF];
@@ -1129,15 +1141,15 @@ static const char *format_common(JanetBuffer *b, const char *spec, const Janet *
             double x = janet_getnumber(argv, arg);
             double magnitude = fabs(x);
             if (precision < 0) precision = 6;
-            if (*c == 'f') {
+            if (piece->conversion == 'f') {
                 length = janet_write_fixed(digits, magnitude, precision);
-                if (!length) return NULL;
+                if (!length) return 0;
             } else {
                 if (precision == 0) precision = 1;
-                if (precision > 17 || !isfinite(x)) return NULL;
+                if (precision > 17 || !isfinite(x)) return 0;
                 length = janet_write_number(digits, sizeof(digits), magnitude, precision, NULL);
                 /* An integer with more digits than that needs an exponent */
-                if (magnitude == floor(magnitude) && length > precision) return NULL;
+                if (magnitude == floor(magnitude) && length > precision) return 0;
             }
             if (signbit(x)) sign = '-';
             break;
@@ -1148,23 +1160,55 @@ static const char *format_common(JanetBuffer *b, const char *spec, const Janet *
     if (padding < 0) padding = 0;
     janet_buffer_extra(b, length + padding + 1);
     uint8_t *out = b->data + b->count;
-    if (!left && !zeros) {
-        memset(out, ' ', padding);
-        out += padding;
-    }
-    if (sign) *out++ = sign;
-    if (!left && zeros) {
-        memset(out, '0', padding);
-        out += padding;
+    b->count += length + padding + (sign != 0);
+    if (sign && (left || zeros || !padding)) *out++ = sign;
+    if (padding) {
+        memset(left ? out + length : out, zeros && !left ? '0' : ' ', padding);
+        if (!left) {
+            out += padding;
+            if (sign && !zeros) *out++ = sign;
+        }
     }
     memcpy(out, text, length);
-    out += length;
-    if (left) {
-        memset(out, ' ', padding);
-        out += padding;
+    return 1;
+}
+
+void janet_forget_formats(void) {
+    for (int i = 0; i < JANET_FORMAT_CACHE_SIZE; i++) janet_vm.format_cache[i].format = NULL;
+}
+
+/* Most formats are constants, so remember the pieces of those that were used last. The entry stays the same
+ * until other code runs or garbage is collected. */
+static const JanetFormatCacheEntry *find_format(JanetString format) {
+    uintptr_t address = (uintptr_t) format;
+    JanetFormatCacheEntry *entry = janet_vm.format_cache + ((address >> 4 ^ address >> 9) % JANET_FORMAT_CACHE_SIZE);
+    if (entry->format == format) return entry;
+    const char *start = (const char *) format, *c = start;
+    entry->count = 0;
+    while (*c && entry->count < JANET_FORMAT_PIECES) {
+        JanetFormatPiece *piece = entry->pieces + entry->count;
+        const char *text = c;
+        while (*c && *c != '%') c++;
+        int is_percent = *c && c[1] == '%'; /* The text ends with the first one of %% */
+        piece->text = (int32_t)(text - start);
+        piece->text_length = (int32_t)(c - text) + is_percent;
+        piece->conversion = 0;
+        if (is_percent) {
+            c += 2;
+        } else if (*c) {
+            piece->spec = (int32_t)(c + 1 - start);
+            const char *rest = read_common(c + 1, piece);
+            if (NULL == rest || !strchr(FMT_COMMON, piece->conversion)) {
+                c = text;
+                break;
+            }
+            c = rest;
+        }
+        entry->count++;
     }
-    b->count = (int32_t)(out - b->data);
-    return c + 1;
+    entry->rest = (int32_t)(c - start);
+    entry->format = format;
+    return entry;
 }
 
 /* Helper function for formatting strings. Useful for generating error messages and the like.
@@ -1198,25 +1242,43 @@ JanetBuffer *janet_formatb(JanetBuffer *buffer, const char *format, ...) {
     return buffer;
 }
 
+static void push_format_text(JanetBuffer *b, const char *text, int32_t length) {
+    if (length == 1)
+        janet_buffer_push_u8(b, (uint8_t) *text); /* Often between columns, and faster than a copy */
+    else if (length)
+        janet_buffer_push_bytes(b, (const uint8_t *) text, length);
+}
+
 /* Shared implementation between string/format and
- * buffer/format */
+ * buffer/format. The arguments come after argstart. */
 void janet_buffer_format(
     JanetBuffer *b,
-    const char *strfrmt,
+    JanetString format,
     int32_t argstart,
     int32_t argc,
     Janet *argv) {
-    size_t sfl = strlen(strfrmt);
-    const char *strfrmt_end = strfrmt + sfl;
     int32_t arg = argstart;
     int32_t startlen = b->count;
+    const JanetFormatCacheEntry *entry = find_format(format);
+    const char *strfrmt = (const char *) format + entry->rest;
+    for (int32_t i = 0; i < entry->count; i++) {
+        const JanetFormatPiece *piece = entry->pieces + i;
+        push_format_text(b, (const char *) format + piece->text, piece->text_length);
+        if (!piece->conversion) continue;
+        if (arg + 1 >= argc || !write_common(b, piece, argv, arg + 1)) {
+            /* Continue below with this conversion, also for the error */
+            strfrmt = (const char *) format + piece->spec - 1;
+            break;
+        }
+        arg++;
+    }
+    if (!*strfrmt) return;
+    const char *strfrmt_end = strfrmt + strlen(strfrmt);
     while (strfrmt < strfrmt_end) {
         const char *text = strfrmt;
         while (strfrmt < strfrmt_end && *strfrmt != '%') strfrmt++;
-        if (strfrmt - text == 1)
-            janet_buffer_push_u8(b, (uint8_t) *text); /* Often between columns, and faster than a copy */
-        else if (strfrmt != text)
-            janet_buffer_push_bytes(b, (const uint8_t *) text, (int32_t)(strfrmt - text));
+        if (strfrmt != text)
+            push_format_text(b, text, (int32_t)(strfrmt - text));
         else if (*++strfrmt == '%')
             janet_buffer_push_u8(b, (uint8_t) * strfrmt++); /* %% */
         else { /* format item */
@@ -1231,8 +1293,9 @@ void janet_buffer_format(
 #endif
                 if (++arg >= argc)
                     janet_panic("not enough values for format");
-            const char *rest = format_common(b, strfrmt, argv, arg);
-            if (NULL != rest) {
+            JanetFormatPiece piece;
+            const char *rest = read_common(strfrmt, &piece);
+            if (NULL != rest && write_common(b, &piece, argv, arg)) {
                 strfrmt = rest;
                 continue;
             }

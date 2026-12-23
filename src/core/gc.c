@@ -968,6 +968,7 @@ void janet_collect(void) {
         janet_mark(x);
     }
     janet_vm.gc_mark_phase = 0;
+    janet_forget_formats();
     janet_sweep();
     janet_vm.gc_live_bytes = live_bytes;
     janet_gc_update_threshold();

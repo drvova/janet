@@ -7,8 +7,9 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
-- Make `string/format` faster, above all for `%s` with a width or precision and text between the values, and
-  let `string/ascii-upper` and `string/ascii-lower` convert 8 bytes at a time.
+- Make `string/format` faster, above all for `%s` with a width or precision and text between the values.
+  Formats that were used recently are not read again.
+- Let `string/ascii-upper` and `string/ascii-lower` convert 8 bytes at a time.
 - Create fibers in machine code, which makes `try`, `defer` and `coro` cheaper.
 - Switch directly between fibers instead of starting another interpreter loop for each `resume`,
   which makes loops over generators more than twice as fast in machine code.
