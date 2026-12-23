@@ -1109,4 +1109,34 @@
   (assert (deep= @[10 20]
                  (seq [v :in xs] (array/pop xs) v)) "seq shortened collection"))
 
+# Sorting by a key only gets the key of each item once, but gives the same order as comparing with
+# the function, also for items with equal keys
+(def key-functions
+  [identity type (fn [x] 0) - |(% $ 3) |(if (< $ 5) math/nan $) |(string $) |[(% $ 2) (- $)]])
+(def rng (math/rng 41))
+(for size 0 60
+  (def items (seq [_ :range [0 size]] (math/rng-int rng 20)))
+  (eachp [i f] key-functions
+    (def name (string/format " of %n with function %d" items i))
+    (def seen @[])
+    (def expected (sort (array/slice items) (fn [x y] (< (f x) (f y)))))
+    (def result (sorted-by (fn [x] (array/push seen x) (f x)) items))
+    (assert (= (string/format "%n" expected) (string/format "%n" result)) (string "sorted-by" name))
+    (assert (deep= (if (< size 2) @[] items) seen) (string "calls in order" name))
+    (def in-place (array/slice items))
+    (assert (= in-place (sort-by f in-place)) (string "sort-by returns its argument" name))
+    (assert (= (string/format "%n" expected) (string/format "%n" in-place)) (string "sort-by" name))))
+(assert (= "dcba" (string (sort-by - @"badc"))) "sort-by with a buffer")
+(assert (deep= @[[2 :a] [1 :b]] (sorted-by |(- (first $)) [[1 :b] [2 :a]])) "sorted-by with a tuple")
+(assert (deep= @[] (sorted-by error [])) "sorted-by without items")
+(assert (deep= @[1] (sort-by error @[1])) "sort-by with one item")
+(def unsorted @[3 1 2])
+(assert-error "error in function" (sort-by |(if (= $ 2) (error "no key") $) unsorted))
+(assert (deep= @[3 1 2] unsorted) "an error leaves the items as they are")
+(def random-order (sort-by (fn [_] (math/rng-uniform rng)) (range 1000)))
+(assert (deep= (range 1000) (sort random-order)) "a function with random results")
+(def resumed (fiber/new (fn [] (sorted-by |(yield $) [5 6 7])) :yi))
+(assert (deep= [5 6 7] (tuple (resume resumed) (resume resumed 3) (resume resumed 2))) "yield in function")
+(assert (deep= @[7 6 5] (resume resumed 1)) "after yield")
+
 (end-suite)

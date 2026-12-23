@@ -1015,11 +1015,12 @@
 ###
 ###
 
+# Evaluates to the one of kx, ky and kz that belongs to the median of x, y and z
 (defmacro- median-of-three
-  [x y z]
+  [x y z kx ky kz]
   ~(if (<= ,x ,y)
-     (if (<= ,y ,z) ,y (if (<= ,z ,x) ,x ,z))
-     (if (<= ,z ,y) ,y (if (<= ,x ,z) ,x ,z))))
+     (if (<= ,y ,z) ,ky (if (<= ,z ,x) ,kx ,kz))
+     (if (<= ,z ,y) ,ky (if (<= ,x ,z) ,kx ,kz))))
 
 (defmacro- sort-partition-template
   [ind before? left right pivot]
@@ -1032,7 +1033,7 @@
     (def [x y z] [(in a lo)
                   (in a (div (+ lo hi) 2))
                   (in a hi)])
-    (def pivot (median-of-three x y z))
+    (def pivot (median-of-three x y z x y z))
     (var left lo)
     (var right hi)
     (while true
@@ -1066,16 +1067,46 @@
   (default before? <)
   (sort-help x 0 (- (length x) 1) before?))
 
+# The same as sort-help, but compares keys, which move along with the items of a. The pivot
+# still depends on the items, which decides the order of items with equal keys.
+(defn- sort-by-help [a sort-keys lo hi]
+  (def mid (div (+ lo hi) 2))
+  (def [x y z] [(in a lo) (in a mid) (in a hi)])
+  (def pivot (median-of-three x y z (in sort-keys lo) (in sort-keys mid) (in sort-keys hi)))
+  (var left lo)
+  (var right hi)
+  (while true
+    (sort-partition-template sort-keys < left right pivot)
+    (when (<= left right)
+      (def tmp (in a left))
+      (set (a left) (in a right))
+      (set (a right) tmp)
+      (def tmp-key (in sort-keys left))
+      (set (sort-keys left) (in sort-keys right))
+      (set (sort-keys right) tmp-key)
+      (++ left)
+      (-- right))
+    (if (>= left right) (break)))
+  (if (< lo right)
+    (sort-by-help a sort-keys lo right))
+  (if (< left hi)
+    (sort-by-help a sort-keys left hi)))
+
 (defn sort-by
   ``
-  Sorts `x` in-place by calling a function `f` on each element and
+  Sorts `x` in-place by calling a function `f` once on each element and
   comparing the results with `<`.
 
   `x` can be a buffer, array, or abstract type with suitable `get`,
   `put`, and `length` methods.
   ``
   [f x]
-  (sort x (fn :sort-by-comp [i j] (< (f i) (f j)))))
+  (def n (length x))
+  (when (> n 1)
+    (def sort-keys (array/new n))
+    (for i 0 n (put sort-keys i (f (in x i))))
+    (sort-by-help x sort-keys 0 (- n 1)))
+  x)
 
 (defn sorted
   ``
@@ -1089,11 +1120,11 @@
 (defn sorted-by
   ``
   Returns a new sorted array based on an indexed type `ind`.
-  Comparison is done by invoking a function `f` on each element and
+  Comparison is done by invoking a function `f` once on each element and
   comparing the results with `<`.
   ``
   [f ind]
-  (sorted ind (fn :sorted-by-comp [x y] (< (f x) (f y)))))
+  (sort-by f (array/slice ind)))
 
 (defn reduce
   ``
