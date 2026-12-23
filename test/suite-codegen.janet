@@ -943,6 +943,79 @@
                        [(fiber/status fib) result (map |($ :pc) (debug/stack fib))])) caller)]
   (assert (deep= ;results) "stack limit with data"))
 
+# Data structures that are constants are looked up in from the start
+(def constant-data
+  [[4 5 6] '[4 [5] nil] @[4 5 6] [] @[] {0 1 1 2 2.5 3 :a 4} @{0 1 1 2 "b" 3} {} @{} (table/setproto @{0 1} @{1 :proto 2 3})
+   (struct/with-proto {1 :proto} 0 1)])
+(def constant-keys [0 1 2 3 -1 2.5 math/nan math/inf nil true :a "b" [1] @[] @{}])
+(def constant-callers
+  '[(fn caller [k] (data k))
+    (fn caller [k] (def v (data k)) [v k])
+    (fn caller [k] (var v k) (for i 0 3 (set v (data k))) [v k])
+    (fn caller [k] (var s 0) (for i 0 3 (def v (data i)) (if (number? v) (+= s v))) [s (data k)])
+    (fn caller [k] (var s 0.5) (for i 0 3 (+= s (or (data i) 1) (data k))) s)
+    (fn caller [k] (def g (fn [k] (data k))) (var s nil) (for i 0 3 (set s [(g k) (g 0)])) s)
+    (fn caller [k] (def g (fn [k] (def v (data k)) (if v [v] k))) (def h (fn [k] [(g k) k])) (var s nil) (for i 0 3 (set s (h k))) s)
+    (fn caller [k] [(data ;[k]) k])
+    (fn caller [k] [(data ;[k] 0) k])
+    (fn caller [k] (def f (fn [] (data k))) [(f) (f)])])
+(each form constant-callers
+  (each data constant-data
+    (def [bytecode compiled]
+      (map (fn [compile?]
+             (def f (eval form (table/setproto @{'data @{:value data}} (curenv))))
+             (if compile? (codegen/compile f) f))
+           [false true]))
+    (def frames |(seq [{:pc pc :slots slots} :in (debug/stack $)] [pc slots]))
+    (each k constant-keys
+      (def [want got]
+        (map (fn [f]
+               (def fib (fiber/new (fn [] (def r (f k)) r) :e))
+               (def value (resume fib))
+               (mask-addresses (string/format "%n" [(fiber/status fib) value (frames fib)])))
+             [bytecode compiled]))
+      (assert (= want got) (string/format "%n for %n with %n: %n %n" form data k want got)))))
+(let [table @{:a 1}
+      f (codegen/compile (eval '(fn [k] (var s nil) (for i 0 3 (set s [(data k) s])) s) (table/setproto @{'data @{:value table}} (curenv))))]
+  (f :a)
+  (put table :a 2)
+  (assert (deep= [2 [2 [2 nil]]] (f :a)) "constant table that changes"))
+(def constant-calls
+  '[@[(push 0) (ldc 1 0) (call 2 1) (ret 2)]
+    @[(push 0) (ldc 1 0) (call 1 1) (ret 1)]
+    @[(push 0) (ldc 1 0) (call 0 1) (ret 0)]
+    @[(push 0) (ldc 0 0) (call 1 0) (ret 1)]       # The callee overwrites the key
+    @[(push 0) (ldc 1 0) (tcall 1)]
+    @[(push 0) (noop) (push 0) (ldc 1 0) (call 2 1) (ret 2)] # Two arguments
+    @[(push 0) (push 0) (ldc 1 0) (call 2 1) (ret 2)]
+    @[(ldc 1 0) (jmpno 0 2) (push 0) (ldc 1 0) (call 2 1) (ret 2)] # Jumps into the call
+    @[(ldc 1 0) (push 0) (jmpno 0 2) (ldc 1 0) (call 2 1) (ret 2)]
+    @[(push 0) (jmpno 0 2) (ldc 1 1) (call 2 1) (ret 2)]
+    @[(ldc 1 2) (push 0) (ldc 1 0) (call 1 1) (ret 1)]]) # Something else to look up in is still there
+(each bytecode constant-calls
+  (each data constant-data
+    (def make (fn [] (asm {:arity 1 :slotcount 3 :constants [data 'symbol @{0 :other}] :bytecode bytecode})))
+    (defn run [f k limit]
+      (def caller (fiber/new (fn [] (def r (f k)) [r]) :e))
+      (if limit (fiber/setmaxstack caller limit))
+      (def value (resume caller))
+      (mask-addresses (string/format "%n %n %n" (fiber/status caller) value (map |[($ :pc) ($ :slots)] (debug/stack caller)))))
+    (def f (make))
+    (def g (codegen/compile (make)))
+    (each k constant-keys
+      (assert (= (run f k nil) (run g k nil)) (string/format "%n of %n with %n" bytecode data k)))
+    (loop [limit :range [5 25]]
+      (assert (= (run f 0 limit) (run g 0 limit)) (string/format "%n with a stack limit of %d" bytecode limit)))))
+# Callees that have only been data so far
+(each form '[(fn caller [f k n] (var s nil) (for i 0 n (set s [(f k) s 1]) (set s (s 0))) s)
+             (fn caller [f k n] (var a 0.5) (for i 0 n (def x (f k)) (if (number? x) (+= a x))) a)
+             (fn caller [f k n] (var s nil) (for i 0 n (set s (f (f k)))) s)]
+  (each before constant-data
+    (check-warm form
+                (seq [f :in [;constant-data inc type string "text" @"buffer" :length 'symbol nil 1 (fn [] 1) (fn [x] [x])] k :in [0 1 3 :a]] [f k 3])
+                [before 0 2000] [before 1 2000]))
+  (check-warm form (seq [f :in [[1 0 1] inc "text"]] [f 1 3000]) [[1 0 1] 1 3000]))
+
 # C functions that are called by inlined functions
 (defn describe-frames [stack] (map |(put $ :locals nil) stack)) # Which have generated names
 (defn describe-stack [f] (mask-addresses (string/format "%n" (describe-frames (debug/stack f)))))
