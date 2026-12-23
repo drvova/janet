@@ -128,6 +128,57 @@
   (check-same form [] [1] [1 2] [1 2 3] [:a 1] [:a 1 :b 2] (range 300)))
 (check-same '(fn [& args] (defn takes-one [x] x) (takes-one ;args)) [1] [1 2] [])
 
+# Functions with variable arguments, and arguments from data structures
+(def argument-lists
+  [[] [1] [1 2] [1 2 3] ["a" "b" :c 'd] [nil] [nil nil nil nil] [1.5 -0 math/nan] [@[] [] {} [1 [2]]] [(int/s64 1) 2 (int/u64 3)]
+   [:a 1] [:a 1 :b 2] [1 :a 1 :b 2] ;(map range [16 17 18 19 20 21 22 40 300 5000])])
+(each parameters '[[& r] [a & r] [a b & r] [&opt a & r] [a &opt b & r] [a &opt b c d e f g h & r] [&keys r] [a &keys r] [&named a b] [a &] [a &opt b]]
+  (def names (filter |(not (index-of $ '[& &opt &keys &named])) parameters))
+  (def values ~[,;names])
+  (each [callee caller]
+    ~[[(defn callee ,parameters ,values) (fn [& xs] (def r (callee ;xs)) r)]
+      [(defn callee ,parameters ,values) (fn [& xs] (callee ;xs))]
+      [(defn callee ,parameters ,values) (fn [& xs] (def r (callee ;xs ;xs)) [r (callee 1 ;(array ;xs) 2)])]
+      # More slots than arguments, all of which start as nil
+      [(defn callee ,parameters (def f (fn [] ,values)) (var z nil) (def y [z ;(f)]) (set z 1) [y z (f)]) (fn [& xs] (def r (callee ;xs)) [r r])]
+      # Closures keep their variables after calls and tail calls
+      [(upscope (def kept @[])
+         (defn leaf ,parameters (array/push kept (fn [] ,values)) (length kept))
+         (defn callee [& xs] (var t xs) (array/push kept (fn [] (set t [t]) [t xs])) (leaf ;xs)))
+       (fn [& xs] (array/clear kept) (def r (callee ;xs)) [r (map |($) kept) (map |($) kept)])]
+      [(upscope (defn last-one ,parameters ,values) (defn callee [n & xs] (if (> n 0) (callee (- n 1) ;xs) (last-one ;xs)))) (fn [& xs] (callee 3 ;xs))]]
+    # Only functions inside of the outer one are compiled along with it
+    (check-same ~(fn [& xs] ,callee (,caller ;xs)) ;argument-lists)
+    # Also called from machine code, more than once
+    (check-same ~(fn [lists] ,callee (def caller ,caller) (def out @[]) (each xs lists (array/push out (caller ;xs))) out)
+                [argument-lists] [(filter |(= 1 (length $)) argument-lists)] [(filter |(even? (length $)) argument-lists)])))
+(check-same '(fn [f xs] (def r (f 0 ;xs)) [r (f ;xs 0)])
+            ;(seq [f :in [tuple array string type + max (fn [& r] r) (fn [x] x) {0 1} [5 6] :key]
+                   xs :in [[] [1] @[1 2] "ab" :ab @"ab" nil 5 {:a 1} @{} (int/s64 1) (range 100)]] [f xs]))
+(let [forms '[(fn [xs] (defn callee [a & r] [a r]) (def r (callee ;xs)) r)
+              (fn [xs] (defn callee [a & r] [a r]) (callee ;xs))
+              (fn [xs] (defn callee [a b c d e f & r] [a r]) (callee ;xs 2 3 4 5 6))
+              (fn [xs] (defn callee [a &opt b c d e f g h & r] [a h r]) (def g (fn [] xs)) (callee ;xs))]]
+  (each form forms
+    (def [f g] (pair form))
+    (loop [limit :range [1 60] xs :in [[1] [1 2 3] (range 18) (range 30)]]
+      (defn run [f]
+        (def fib (fiber/new f :e))
+        (fiber/setmaxstack fib limit)
+        (def value (resume fib xs))
+        (mask-addresses (string/format "%n %n" value (map |[($ :name) ($ :pc) ($ :slots)] (debug/stack fib)))))
+      (assert (= (run f) (run g)) (string/format "%n with a stack limit of %d" form limit)))))
+
+# The tuple can be the last thing that fits on the stack, or not fit
+(let [form ~(fn [n]
+              (defn callee [&opt ,;(map |(symbol "p" $) (range 60)) & r] [p0 p1 p59 r])
+              (defn deeper [n] (if (= n 0) (callee 1) [;(deeper (- n 1))]))
+              (deeper n))
+      [f g] (pair form)]
+  (def fibers (seq [depth :range [0 120]] (fiber/new (fn [] (g depth)))))
+  (each fib fibers (assert (= [1 nil nil []] (resume fib)) "tuple at the end of the stack"))
+  (assert (= (f 1) (g 1)) "tuple after missing arguments"))
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])

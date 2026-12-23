@@ -83,6 +83,7 @@ int janet_fiber_funcframe_tail(JanetFiber *fiber, JanetFunction *func);
 void janet_fiber_cframe(JanetFiber *fiber, JanetCFunction cfun);
 void janet_fiber_popframe(JanetFiber *fiber);
 void janet_env_maybe_detach(JanetFuncEnv *env);
+void janet_fiber_detach_env(JanetFiber *fiber);
 int janet_env_valid(JanetFuncEnv *env);
 
 #ifdef JANET_EV

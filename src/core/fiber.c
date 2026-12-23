@@ -329,6 +329,14 @@ void janet_env_maybe_detach(JanetFuncEnv *env) {
     }
 }
 
+/* Give closures their own copy of the variables in the current frame, before it is
+ * reused or removed. Never runs the garbage collector. */
+void janet_fiber_detach_env(JanetFiber *fiber) {
+    JanetStackFrame *frame = janet_fiber_frame(fiber);
+    if (NULL != frame->func) janet_env_detach(frame->env);
+    frame->env = NULL;
+}
+
 /* Create a tail frame for a function */
 int janet_fiber_funcframe_tail(JanetFiber *fiber, JanetFunction *func) {
     int32_t i;
@@ -349,10 +357,7 @@ int janet_fiber_funcframe_tail(JanetFiber *fiber, JanetFunction *func) {
 #endif
     }
 
-    /* Detach old function */
-    if (NULL != janet_fiber_frame(fiber)->func)
-        janet_env_detach(janet_fiber_frame(fiber)->env);
-    janet_fiber_frame(fiber)->env = NULL;
+    janet_fiber_detach_env(fiber);
 
     /* Check varargs */
     if (func->def->flags & JANET_FUNCDEF_FLAG_VARARG) {

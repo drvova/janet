@@ -107,7 +107,6 @@ typedef void (*JanetVMOp)(JanetFiber *fiber, uint32_t *pc);
 extern const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT];
 void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
-void *janet_vm_op_return(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */
 
 /* Call the C function in a slot of the current frame with the pushed arguments, and
