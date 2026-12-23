@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 - Exit faster. The `janet` program and `os/exit` still run the finalizers of all abstract values, but leave
   freeing memory to the operating system. Add `janet_finalize` to the C API for this.
 - Compile about 20% faster.
+- Generate machine code about 15% faster in short programs. The parts of `map`, `mapcat`, `keep`, `count`, `some`
+  and `all` for more than one collection are functions of their own, which are only loaded and compiled if used.
+- Keep pointers to arrays in registers in loops without any numbers, too.
 - Make calls of arrays, tuples and tables such as `(row i)` faster in the interpreter.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.

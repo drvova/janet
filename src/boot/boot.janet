@@ -1225,29 +1225,50 @@
            ~(if (= nil (set ,(symbol 'key k) (next ,(symbol 'ind k) ,(symbol 'key k)))) (break)))
        (map-aggregator ,maptype ,res (,f x ,;(seq [k :range [0 n]] ~(in ,(symbol 'ind k) ,(symbol 'key k))))))))
 
+(defn- next-arguments
+  `Set the items of call-buffer to the next value of each indexed in inds, and those of iter-keys
+  to their keys. Returns false when any of them has no more values.`
+  [inds iter-keys call-buffer]
+  (var more true)
+  (forv i 0 (length inds)
+    (let [ii (in inds i)
+          new-key (next ii (in iter-keys i))]
+      (if (= nil new-key)
+        (do (set more false) (break))
+        (do (set (iter-keys i) new-key) (set (call-buffer i) (in ii new-key))))))
+  more)
+
 (defmacro- map-template
+  `Generates map logic for one or more indexed beyond the first.`
   [maptype res f ind inds]
   ~(do
      (def ninds (length ,inds))
      (case ninds
-       0 (each x ,ind (map-aggregator ,maptype ,res (,f x)))
        1 (map-n 1 ,maptype ,res ,f ,ind ,inds)
        2 (map-n 2 ,maptype ,res ,f ,ind ,inds)
        3 (map-n 3 ,maptype ,res ,f ,ind ,inds)
        (do
          (def iter-keys (array/new-filled ninds))
          (def call-buffer (array/new-filled ninds))
-         (var done false)
          (each x ,ind
-           (forv i 0 ninds
-             (let [old-key (in iter-keys i)
-                   ii (in ,inds i)
-                   new-key (next ii old-key)]
-               (if (= nil new-key)
-                 (do (set done true) (break))
-                 (do (set (iter-keys i) new-key) (set (call-buffer i) (in ii new-key))))))
-           (if done (break))
+           (if (next-arguments ,inds iter-keys call-buffer) nil (break))
            (map-aggregator ,maptype ,res (,f x ;call-buffer)))))))
+
+(defmacro- defmap-more
+  `Defines the part of a map function for more than one indexed. Almost all calls have only
+  one, and as a separate function this part is neither loaded nor compiled to machine code for them.`
+  [name maptype declaration]
+  ~(defn- ,name [f ind inds]
+     ,declaration
+     (map-template ,maptype res f ind inds)
+     res))
+
+(defmap-more map-more :map (def res @[]))
+(defmap-more mapcat-more :mapcat (def res @[]))
+(defmap-more count-more :count (var res 0))
+(defmap-more keep-more :keep (def res @[]))
+(defmap-more all-more :all (var res true))
+(defmap-more some-more :some (var res nil))
 
 (defn map
   ``
@@ -1265,9 +1286,12 @@
   methods.
   ``
   [f x & xs]
-  (def res @[])
-  (map-template :map res f x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (def res @[])
+      (each v x (map-aggregator :map res (f v)))
+      res)
+    (map-more f x xs)))
 
 (defn mapcat
   ``
@@ -1285,9 +1309,12 @@
   methods.
   ``
   [f x & xs]
-  (def res @[])
-  (map-template :mapcat res f x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (def res @[])
+      (each v x (map-aggregator :mapcat res (f v)))
+      res)
+    (mapcat-more f x xs)))
 
 (defn filter
   ``
@@ -1319,9 +1346,12 @@
   methods.
   ``
   [pred x & xs]
-  (var res 0)
-  (map-template :count res pred x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (var res 0)
+      (each v x (map-aggregator :count res (pred v)))
+      res)
+    (count-more pred x xs)))
 
 (defn keep
   ``
@@ -1339,9 +1369,12 @@
   methods.
   ``
   [pred x & xs]
-  (def res @[])
-  (map-template :keep res pred x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (def res @[])
+      (each v x (map-aggregator :keep res (pred v)))
+      res)
+    (keep-more pred x xs)))
 
 (defn find-index
   ``
@@ -2528,9 +2561,12 @@
   methods.
   ``
   [pred x & xs]
-  (var res true)
-  (map-template :all res pred x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (var res true)
+      (each v x (map-aggregator :all res (pred v)))
+      res)
+    (all-more pred x xs)))
 
 (defn some
   ``
@@ -2549,9 +2585,12 @@
   methods.
   ``
   [pred x & xs]
-  (var res nil)
-  (map-template :some res pred x xs)
-  res)
+  (if (= 0 (length xs))
+    (do
+      (var res nil)
+      (each v x (map-aggregator :some res (pred v)))
+      res)
+    (some-more pred x xs)))
 
 (defn freeze
   `Freeze an object (make it immutable) and do a deep copy, making

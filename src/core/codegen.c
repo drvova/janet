@@ -263,7 +263,8 @@ typedef struct {
 
 static void *cg_grow(void *mem, size_t *capacity, size_t needed, size_t itemsize) {
     if (needed <= *capacity) return mem;
-    size_t newcap = 2 * needed;
+    /* Most arrays stay smaller than the minimum */
+    size_t newcap = needed < 32 ? 64 : 2 * needed;
     void *newmem = janet_realloc(mem, newcap * itemsize);
     if (NULL == newmem) {
         JANET_OUT_OF_MEMORY;
@@ -278,13 +279,18 @@ static void *cg_grow(void *mem, size_t *capacity, size_t needed, size_t itemsize
 
 #define CG_CODE_CAPACITY 4096 /* To start with */
 
-/* Get space for the next n bytes. Inlined as it is used several times per instruction. */
+/* Get the address of the next n bytes, without emitting them. Inlined as it is used several
+ * times per instruction. */
+static inline uint8_t *cg_reserve(Codegen *c, size_t n) {
+    if (c->count + n > c->capacity)
+        c->code = cg_grow(c->code, &c->capacity, c->count + n + CG_CODE_CAPACITY / 2, 1);
+    return c->code + c->count;
+}
+
 static inline uint8_t *cg_emit(Codegen *c, size_t n) {
-    size_t start = c->count;
+    uint8_t *bytes = cg_reserve(c, n);
     c->count += n;
-    if (c->count > c->capacity)
-        c->code = cg_grow(c->code, &c->capacity, c->count + CG_CODE_CAPACITY / 2, 1);
-    return c->code + start;
+    return bytes;
 }
 
 static void cg_emit_bytes(Codegen *c, const void *bytes, size_t n) {
@@ -299,58 +305,47 @@ static void cg_emit4(Codegen *c, int32_t x) {
     memcpy(cg_emit(c, 4), &x, 4);
 }
 
-static void cg_emit8(Codegen *c, uint64_t x) {
-    memcpy(cg_emit(c, 8), &x, 8);
-}
-
 /* Opcodes are written as in the processor manuals, such as 0xF20F58 for addsd.
  * CG_W requests a 64 bit operand size. */
 #define CG_W 0x1000000
 
-/* Emit an opcode and up to 4 bytes that follow it, of which the lowest comes first */
-static void cg_emit_opcode(Codegen *c, int op, int reg, int index, int base, uint32_t operand, int operand_size) {
-    uint64_t bytes = 0;
-    int bits = 0;
+/* Emit an opcode and up to 8 bytes that follow it, of which the lowest comes first */
+static void cg_emit_opcode(Codegen *c, int op, int reg, int index, int base, uint64_t operand, int operand_size) {
     int prefix = (op >> 16) & 0xFF;
+    int escape = (op >> 8) & 0xFF;
     int rex = ((op & CG_W) ? 8 : 0) | (reg >> 3 << 2) | (index >> 3 << 1) | (base >> 3);
-    if (prefix) {
-        bytes = (uint64_t) prefix;
-        bits = 8;
-    }
-    if (rex) {
-        bytes |= (uint64_t)(0x40 | rex) << bits;
-        bits += 8;
-    }
-    if (op & 0xFF00) {
-        bytes |= (uint64_t)((op >> 8) & 0xFF) << bits;
-        bits += 8;
-    }
-    bytes |= (uint64_t)(op & 0xFF) << bits;
-    bits += 8;
-    bytes |= (uint64_t) operand << bits;
-    cg_emit8(c, bytes);
-    c->count -= (size_t)(4 - bits / 8 + 4 - operand_size);
+    /* Write everything that could be there, and only go on if it is */
+    uint8_t *start = cg_reserve(c, 12);
+    uint8_t *bytes = start;
+    *bytes = (uint8_t) prefix;
+    bytes += prefix != 0;
+    *bytes = (uint8_t)(0x40 | rex);
+    bytes += rex != 0;
+    *bytes = (uint8_t) escape;
+    bytes += escape != 0;
+    *bytes++ = (uint8_t) op;
+    memcpy(bytes, &operand, 8);
+    c->count += (size_t)(bytes - start + operand_size);
 }
 
 /* op with a register, or an opcode extension, and a second register */
 static void cg_op_rr(Codegen *c, int op, int reg, int rm) {
-    cg_emit_opcode(c, op, reg, 0, rm, (uint32_t)(0xC0 | (reg & 7) << 3 | (rm & 7)), 1);
+    cg_emit_opcode(c, op, reg, 0, rm, (uint64_t)(0xC0 | (reg & 7) << 3 | (rm & 7)), 1);
 }
 
 /* op with a register, or an opcode extension, and memory at base + disp */
 static void cg_op_rm(Codegen *c, int op, int reg, Reg base, int32_t disp) {
     int is_short = disp >= -128 && disp < 128;
-    uint32_t operand = (uint32_t)((is_short ? 0x40 : 0x80) | (reg & 7) << 3 | (base & 7));
+    uint64_t operand = (uint64_t)((is_short ? 0x40 : 0x80) | (reg & 7) << 3 | (base & 7));
     int size = 1;
     if ((base & 7) == RSP) operand |= 0x24 << 8 * size++;
-    if (is_short) operand |= (uint32_t)(disp & 0xFF) << 8 * size++;
-    cg_emit_opcode(c, op, reg, 0, base, operand, size);
-    if (!is_short) cg_emit4(c, disp);
+    operand |= (uint64_t)(uint32_t) disp << 8 * size;
+    cg_emit_opcode(c, op, reg, 0, base, operand, size + (is_short ? 1 : 4));
 }
 
 /* op with a register and memory at base + (index << scale) */
 static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale) {
-    uint32_t modes = (uint32_t)(0x44 | (reg & 7) << 3 | (scale << 6 | (index & 7) << 3 | (base & 7)) << 8);
+    uint64_t modes = (uint64_t)(0x44 | (reg & 7) << 3 | (scale << 6 | (index & 7) << 3 | (base & 7)) << 8);
     cg_emit_opcode(c, op, reg, index, base, modes, 3); /* With a displacement of 0 */
 }
 
@@ -412,20 +407,20 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_MOVQ_REG_XMM (CG_W | 0x660F7E)
 
 static void cg_mov_imm64(Codegen *c, Reg reg, uint64_t value) {
-    if (value <= UINT32_MAX) {
-        if (reg >> 3) cg_emit1(c, 0x41);
-        cg_emit1(c, 0xB8 | (reg & 7));
-        cg_emit4(c, (int32_t)(uint32_t) value);
-    } else {
-        cg_emit1(c, 0x48 | reg >> 3);
-        cg_emit1(c, 0xB8 | (reg & 7));
-        cg_emit8(c, value);
-    }
+    int is_short = value <= UINT32_MAX;
+    int rex = (is_short ? 0 : 8) | reg >> 3;
+    uint8_t *start = cg_reserve(c, 10);
+    uint8_t *bytes = start;
+    *bytes = (uint8_t)(0x40 | rex);
+    bytes += rex != 0;
+    *bytes++ = (uint8_t)(0xB8 | (reg & 7));
+    memcpy(bytes, &value, 8);
+    c->count += (size_t)(bytes - start) + (is_short ? 4 : 8);
 }
 
 static void cg_cmp_imm(Codegen *c, Reg reg, int32_t value) {
-    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_CMP, reg);
-    cg_emit4(c, value);
+    uint64_t operand = (uint64_t)(uint32_t) value << 8 | (uint64_t)(0xC0 | CG_ALU_IMM_CMP << 3 | (reg & 7));
+    cg_emit_opcode(c, CG_ALU_IMM, 0, 0, reg, operand, 5);
 }
 
 static void cg_cmp_mem_imm(Codegen *c, Reg base, int32_t disp, int32_t value) {
@@ -434,19 +429,22 @@ static void cg_cmp_mem_imm(Codegen *c, Reg base, int32_t disp, int32_t value) {
 }
 
 static void cg_shift_imm(Codegen *c, int width, int kind, Reg reg, int amount) {
-    cg_op_rr(c, width | CG_SHIFT_IMM, kind, reg);
-    cg_emit1(c, amount);
+    uint64_t operand = (uint64_t)(amount & 0xFF) << 8 | (uint64_t)(0xC0 | kind << 3 | (reg & 7));
+    cg_emit_opcode(c, width | CG_SHIFT_IMM, 0, 0, reg, operand, 2);
 }
 
 /* Emit a jump with an unresolved displacement, and return its position. */
 static size_t cg_jump_start(Codegen *c, Cond cc) {
+    uint8_t *bytes = cg_reserve(c, 6);
+    memset(bytes, 0, 6);
     if (cc == CC_ALWAYS) {
-        cg_emit1(c, 0xE9);
+        bytes[0] = 0xE9;
+        c->count += 5;
     } else {
-        cg_emit1(c, 0x0F);
-        cg_emit1(c, 0x80 | cc);
+        bytes[0] = 0x0F;
+        bytes[1] = (uint8_t)(0x80 | cc);
+        c->count += 6;
     }
-    cg_emit4(c, 0);
     return c->count - 4;
 }
 
@@ -5700,10 +5698,10 @@ static void cg_analyze_loops(Codegen *c) {
             JANET_OUT_OF_MEMORY;
         }
         cg_infer_numbers(c);
-        if (cg_allocate_registers(c)) {
-            cg_allocate_arrays(c);
-            return;
-        }
+        int has_registers = cg_allocate_registers(c);
+        cg_allocate_arrays(c);
+        /* Loops without any numbers, such as the one in map, gain from the arrays alone */
+        if (has_registers || c->arrays[0] >= 0) return;
     }
     cg_free_loops(c);
 }

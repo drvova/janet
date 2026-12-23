@@ -2960,4 +2960,32 @@
     (gcsetinterval before)
     (assert (= 0 left) (string/format "garbage of %n" form))))
 
+# Loops that only keep arrays in registers, whose contents move while the loop runs
+(defn collect-each [f xs]
+  (def out @[])
+  (each x xs (array/push out (f x)))
+  out)
+(defn swap-each [f xs other]
+  (var ys xs)
+  (def out @[])
+  (each x xs (array/push out (f x)) (array/push out (first ys)) (set ys other))
+  out)
+(each f [collect-each swap-each] (codegen/compile f))
+(repeat 3
+  (def growing @["a" "b"])
+  (defn grow [x]
+    (if (< (length growing) 300) (array/push growing (string x "c")))
+    (gccollect)
+    x)
+  (assert (deep= growing (collect-each grow growing)) "array grows during the loop")
+  (assert (= 300 (length growing)) "all of the new items")
+  (def shrinking (range 100))
+  (defn shrink [x] (array/pop shrinking) (array/trim shrinking) x)
+  (assert (deep= (range 50) (collect-each shrink shrinking)) "array shrinks during the loop")
+  (assert (deep= @[:a :a :b [1]] (swap-each identity @[:a :b] [[1]])) "variable changes to a tuple")
+  (assert (deep= @[:a :a :b 7] (swap-each identity @[:a :b] {:x 7 0 7})) "variable changes to a struct")
+  (assert (deep= @["a" "b"] (sort (collect-each identity {:x "a" :y "b"}))) "struct")
+  (assert (deep= @[104 105] (collect-each identity "hi")) "string")
+  (assert (deep= @[1 2] (collect-each identity (coro (yield 1) (yield 2)))) "fiber"))
+
 (end-suite)

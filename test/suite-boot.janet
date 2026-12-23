@@ -1139,4 +1139,34 @@
 (assert (deep= [5 6 7] (tuple (resume resumed) (resume resumed 3) (resume resumed 2))) "yield in function")
 (assert (deep= @[7 6 5] (resume resumed 1)) "after yield")
 
+# map and similar functions with any number of collections
+(defn rows [cols]
+  (def rows @[])
+  (def shortest (min ;(seq [col :in cols] (length (values col)))))
+  (for i 0 shortest (array/push rows (seq [col :in cols] (in (values col) i))))
+  rows)
+(def columns [[1 2 3 4 5 6] @[6 5 4 3 2] "abcde" {:a 7} [2 4 6 8] @[9 8 7 6 5 4 3]])
+(loop [n :range-to [1 6] offset :range [0 6]]
+  (def cols (seq [i :range [0 n]] (in columns (% (+ i offset) 6))))
+  (def expected (rows cols))
+  (def calls @[])
+  (defn total [& args] (array/push calls args) (+ ;args))
+  (defn check [msg f init result &opt expected-calls]
+    (array/clear calls)
+    (assert (deep= result (f init ;cols)) (string msg " of " n " from " offset))
+    (assert (deep= (map |(tuple ;$) (or expected-calls expected)) calls) (string msg " calls " n " from " offset)))
+  (def sums (seq [row :in expected] (+ ;row)))
+  (check "map" map total sums)
+  (check "mapcat" mapcat |[(total ;$&) 0] (array/concat @[] ;(seq [x :in sums] [x 0])))
+  (check "keep" keep |(let [x (total ;$&)] (if (even? x) x)) (filter even? sums))
+  (check "count" count |(even? (total ;$&)) (length (filter even? sums)))
+  (def first-even (find-index even? sums))
+  (check "some" some |(let [x (total ;$&)] (if (even? x) x)) (if first-even (sums first-even))
+         (if first-even (array/slice expected 0 (inc first-even))))
+  (def first-odd (find-index odd? sums))
+  (check "all" all |(even? (total ;$&)) (not first-odd)
+         (if first-odd (array/slice expected 0 (inc first-odd)))))
+(assert (deep= @[] (map + [1 2] [])) "map with an empty collection")
+(assert (deep= @[@[] @[] @[] 0 nil true] (map |($ + []) [map mapcat keep count some all])) "without any items")
+
 (end-suite)
