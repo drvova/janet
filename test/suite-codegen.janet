@@ -1452,11 +1452,50 @@
                    result))
     (assert (deep= ;results) (string/format "%n with %d" form n))))
 
+# Arrays that are allocated in machine code, together with their values
+(defn same-items? [a b] (same-tuple? (tuple ;a) (tuple ;b)))
+(each size [0 1 2 3 4 5 14 15 16 20]
+  (def params (names size))
+  (def make (array ;params))
+  (each form [~(fn caller ,(tuple/brackets ;params) ,make)
+              ~(fn caller ,(tuple/brackets ;params) (def f (fn ,(tuple/brackets ;params) ,make)) (f ,;params))
+              ~(fn caller ,(tuple/brackets ;params) (var r nil) (for i 0 3 (set r ,make)) r)]
+    (def [plain compiled] (pair form))
+    (each offset (range (length tuple-items))
+      (def items (seq [i :range [0 size]] (in tuple-items (% (+ offset (* i 7)) (length tuple-items)))))
+      (def [want got other] [(plain ;items) (compiled ;items) (compiled ;items)])
+      (assert (and (array? got) (same-items? want got)) (string/format "%n %n: %n" form items got))
+      # Change the size in every way
+      (each change [|(array/push $ :a) |(array/trim $) |(array/insert $ 0 :b :c) |(array/concat $ $)
+                    |(array/remove $ 0 2) |(array/trim $) |(put $ 40 1) |(array/clear $) |(array/trim $) |(array/push $ 1)]
+        (change want)
+        (change got)
+        (assert (same-items? want got) (string/format "%n %n, changed: %n" form items got)))
+      (assert (same-items? items other) "arrays do not share values"))))
+(let [[plain compiled] (pair '(fn caller [xs ys] @[;xs 1 ;ys :a]))]
+  (each n [0 1 5 6 10 13 14 40]
+    (def args [(range n) (map string (range (- 10 (min n 10))))])
+    (assert (same-items? (plain ;args) (compiled ;args)) (string "spliced array " n))))
+(each form
+  '[(fn caller [n] (def out @[]) (for i 0 n (array/push out @[i @[] @[i i] @[i i i] @[i i i i i i]])) out)
+    (fn caller [n] (def out @[]) (defn f [x] @[x (+ x 1)]) (for i 0 n (def a (f i)) (array/push a i i i) (put out (% i 40) a)) out)
+    (fn caller [n] (def out @[]) (for i 0 n (array/push out [@[i] (fn [] @[i n])])) (map (fn [[a f]] [a (f)]) out))]
+  (def [plain compiled] (pair form))
+  (each n [0 1 30 1000]
+    (def results (seq [f :in [plain compiled]]
+                   (def before (gcinterval))
+                   (gcsetinterval 5000)
+                   (def result (f n))
+                   (gcsetinterval before)
+                   result))
+    (assert (deep= ;results) (string/format "%n with %d" form n))))
+
 # Garbage is collected at the same time as without machine code
 (each form
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last '[]) (set last [i]) (set last [i i i i i i i i i i i i]) (++ i)) i)
-    (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)]
+    (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last @[]) (set last @[i i]) (set last @[i i i i i i i]) (++ i)) i)]
   (def before (gcinterval))
   (def results
     (seq [f :in (pair form)]

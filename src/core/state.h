@@ -197,6 +197,7 @@ struct JanetVM {
     void *codegen_find_next;
     void *codegen_length;
     void *codegen_tuple;
+    void *codegen_array;
     void *codegen_sample;
 
     /* Random number generator */

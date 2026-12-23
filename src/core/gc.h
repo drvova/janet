@@ -97,6 +97,16 @@ enum JanetMemoryType {
  * and then call when janet_enablegc when it is initialized and reachable by the gc (on the JANET stack) */
 void *janet_gcalloc(enum JanetMemoryType type, size_t size);
 
+/* Values in chunks follow a header, whose flags have the size class like those of objects.
+ * The other bits tell if other code has replaced the values. */
+typedef struct {
+    int32_t flags;
+    int32_t unused;
+    Janet values[];
+} JanetGCValues;
+
+#define JANET_GC_VALUES_MARK 0x56A100FF
+
 /* Memory for the values of an array or function environment. Few values are in a chunk, which
  * the flags of the owner remember, so only use these functions for them. The functions that
  * allocate return NULL if there is no memory, and then change nothing. */

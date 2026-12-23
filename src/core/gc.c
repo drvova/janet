@@ -731,16 +731,6 @@ void *janet_gcalloc(enum JanetMemoryType type, size_t size) {
     return janet_gc_add_block(vm, mem, type, size, size_class);
 }
 
-/* Values in chunks follow a header, whose flags have the size class like those of objects.
- * The other bits tell if code outside of this file has replaced the values. */
-typedef struct {
-    int32_t flags;
-    int32_t unused;
-    Janet values[];
-} JanetGCValues;
-
-#define JANET_GC_VALUES_MARK 0x56A100FF
-
 /* The most values that are in a chunk */
 #define JANET_GC_VALUES_MAX \
     (JANET_GC_POOL_MAX ? (JANET_GC_POOL_MAX - (int32_t) sizeof(JanetGCValues)) / (int32_t) sizeof(Janet) : -1)

@@ -63,9 +63,9 @@
  * Other C functions can look at frames, or never return. Inlined code creates all frames
  * that would exist before it calls one, and removes them again afterwards.
  *
- * Small tuples and closures take their memory from the lists of free blocks in the VM. C
- * code takes over when a list is empty or it is time to collect garbage, so that this
- * happens at the same time as without machine code.
+ * Closures, small tuples and small arrays take their memory from the lists of free blocks
+ * in the VM. C code takes over when a list is empty or it is time to collect garbage, so
+ * that this happens at the same time as without machine code.
  *
  * The garbage collector does not know about values in inlined code. It never runs
  * there, but only once the outermost inlined function has returned, or while there are
@@ -1664,22 +1664,34 @@ static void cg_closure(Codegen *c, int32_t pc) {
     cg_store_pointer(c, CG_IA(instr), JANET_FUNCTION);
 }
 
-/* The longest tuple with a block from a list of free blocks */
+/* The longest tuple and array whose values are in a block from a list of free blocks */
 #define CG_TUPLE_MAX ((CG_BLOCK_MAX - (int32_t) sizeof(JanetTupleHead)) / (int32_t) sizeof(Janet))
+#define CG_ARRAY_MAX ((CG_BLOCK_MAX - (int32_t) sizeof(JanetGCValues)) / (int32_t) sizeof(Janet))
 
-static int cg_is_tuple(uint32_t opcode) {
-    return opcode == JOP_MAKE_TUPLE || opcode == JOP_MAKE_BRACKET_TUPLE;
+/* The most values with which machine code can run an instruction that makes a value, or -1 */
+static int32_t cg_make_max(uint32_t opcode) {
+    switch (opcode) {
+        default:
+            return -1;
+        case JOP_MAKE_ARRAY:
+            return CG_ARRAY_MAX;
+        case JOP_MAKE_TUPLE:
+        case JOP_MAKE_BRACKET_TUPLE:
+            return CG_TUPLE_MAX;
+    }
 }
 
-/* Store a new tuple in a slot, of the ecx values that start at r8 */
-static void cg_make_tuple(Codegen *c, int32_t pc, uint32_t opcode, uint32_t slot) {
-    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_tuple));
+/* Store a new array or tuple in a slot, of the ecx values that start at r8 */
+static void cg_make(Codegen *c, int32_t pc, uint32_t opcode, uint32_t slot) {
+    int is_array = opcode == JOP_MAKE_ARRAY;
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM,
+             is_array ? CG_FIELD(JanetVM, codegen_array) : CG_FIELD(JanetVM, codegen_tuple));
     cg_jump_slow(c, CC_B, pc);
     if (opcode == JOP_MAKE_BRACKET_TUPLE) {
         cg_op_rm(c, CG_ALU_IMM, CG_ALU_IMM_OR, RAX, CG_TUPLE_FIELD(gc.flags));
         cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
     }
-    cg_store_pointer(c, slot, JANET_TUPLE);
+    cg_store_pointer(c, slot, is_array ? JANET_ARRAY : JANET_TUPLE);
 }
 
 static void cg_length(Codegen *c, int32_t pc) {
@@ -2076,10 +2088,10 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             break;
         case CG_MAKE: {
             uint32_t type = CG_OPCODE(c->inlined[c->sites[pc] - 1].def->bytecode[c->origins[pc]]);
-            if (cg_is_tuple(type) && CG_IC(instr) <= CG_TUPLE_MAX) {
+            if ((int32_t) CG_IC(instr) <= cg_make_max(type)) {
                 cg_op_rm(c, CG_W | CG_LEA, R8, CG_STACK, CG_SLOT(CG_IB(instr)));
                 cg_mov_imm64(c, RCX, CG_IC(instr));
-                cg_make_tuple(c, pc, type, CG_IA(instr));
+                cg_make(c, pc, type, CG_IA(instr));
             } else {
                 cg_jump_slow(c, CC_ALWAYS, pc);
             }
@@ -2088,6 +2100,7 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case JOP_CLOSURE:
             cg_closure(c, pc);
             break;
+        case JOP_MAKE_ARRAY:
         case JOP_MAKE_TUPLE:
         case JOP_MAKE_BRACKET_TUPLE:
             cg_op_rm(c, CG_MOVSXD_LOAD, RDX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
@@ -2095,7 +2108,7 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
             cg_op_rx(c, CG_W | CG_LEA, R8, R8, RDX, 3);
             cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
             cg_op_rm(c, CG_SUB_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
-            cg_make_tuple(c, pc, CG_OPCODE(instr), CG_ID(instr));
+            cg_make(c, pc, CG_OPCODE(instr), CG_ID(instr));
             cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
             cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
             break;
@@ -3074,6 +3087,76 @@ static void cg_stub_tuple(Codegen *c) {
     cg_find_return(c, MATCH_BITS, 1);
 }
 
+/* Create an array of the ecx values that start at r8, as janet_array_n, and return it in rax.
+ * Otherwise like the stub for tuples. */
+static void cg_stub_array(Codegen *c) {
+    const int32_t size = (int32_t) sizeof(JanetArray), head = (int32_t) sizeof(JanetGCValues);
+    const int32_t size_class = (size + JANET_GC_POOL_UNIT - 1) / JANET_GC_POOL_UNIT;
+    const int32_t list = CG_FIELD(JanetVM, gc_free) + size_class * (int32_t) sizeof(JanetGCObject *);
+    const Reg array = RAX, count = RCX, collection = RSI, values = R8, data = R9, units = R10, lists = R11;
+    SlowJumps use_c = { {0}, 0 };
+
+    cg_cmp_imm(c, count, CG_ARRAY_MAX);
+    cg_slow_if(c, &use_c, CC_A);
+
+    /* As in C, only the array itself counts for the next collection */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, collection, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_LEA, collection, collection, size);
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, collection, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    cg_slow_if(c, &use_c, CC_AE);
+
+    /* The array and its values can have the same size, so take one block after the other */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, array, CG_VM, list);
+    cg_op_rr(c, CG_W | CG_TEST, array, array);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, array, CG_FIELD(JanetGCObject, data.next));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, CG_VM, list);
+    cg_op_rr(c, CG_MOV_STORE, count, units);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, units, 3);
+    cg_op_rm(c, CG_LEA, units, units, head + JANET_GC_POOL_UNIT - 1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, units, 4);
+    cg_op_rm(c, CG_W | CG_LEA, lists, CG_VM, CG_FIELD(JanetVM, gc_free));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, data, lists, units, 3);
+    cg_op_rr(c, CG_W | CG_TEST, data, data);
+    size_t no_values = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, data, CG_FIELD(JanetGCObject, data.next));
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, lists, units, 3);
+
+    /* Track both, as janet_gcalloc and janet_gcalloc_values */
+    cg_op_rm(c, CG_W | CG_MOV_STORE, collection, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, array, CG_FIELD(JanetArray, gc.flags));
+    cg_emit4(c, JANET_MEMORY_ARRAY | size_class << JANET_MEM_CLASS_SHIFT | JANET_MEM_POOLED_VALUES);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RDX, array, CG_FIELD(JanetArray, gc.data.next));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, array, CG_VM, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, units, 4);
+    cg_op_rm(c, CG_W | 0x01, units, CG_VM, CG_FIELD(JanetVM, gc_pool_values)); /* add */
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, units, JANET_MEM_CLASS_SHIFT - 4);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, units);
+    cg_emit4(c, JANET_GC_VALUES_MARK);
+    cg_op_rm(c, CG_MOV_STORE, units, data, CG_FIELD(JanetGCValues, flags));
+
+    cg_op_rm(c, CG_W | CG_LEA, data, data, head);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, data, array, CG_FIELD(JanetArray, data));
+    cg_op_rm(c, CG_MOV_STORE, count, array, CG_FIELD(JanetArray, count));
+    cg_op_rm(c, CG_MOV_STORE, count, array, CG_FIELD(JanetArray, capacity));
+    size_t check = cg_jump_start(c, CC_ALWAYS);
+    size_t loop = c->count;
+    cg_op_rm(c, CG_LEA, count, count, -1);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, RDX, values, count, 3);
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, data, count, 3);
+    cg_jump_here(c, check);
+    cg_op_rr(c, CG_TEST, count, count);
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), loop);
+    cg_find_return(c, MATCH_BITS, 0);
+
+    cg_jump_here(c, no_values);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, array, CG_VM, list);
+    cg_slow_here(c, &use_c);
+    cg_find_return(c, MATCH_BITS, 1);
+}
+
 /* Map the code that connects C with compiled functions, and those to each
  * other. Unlike the functions it is never freed while the VM exists. */
 static void *cg_sample_call(JanetFiber *fiber, uint32_t *pc);
@@ -3128,6 +3211,8 @@ static int cg_ensure_stubs(void) {
     cg_stub_length(&c);
     size_t tuple_offset = c.count;
     cg_stub_tuple(&c);
+    size_t array_offset = c.count;
+    cg_stub_array(&c);
     size_t sample_offset = c.count;
     cg_stub_transfer(&c, cg_sample_call);
 
@@ -3149,6 +3234,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_find_next = code + find_next_offset;
     janet_vm.codegen_length = code + length_offset;
     janet_vm.codegen_tuple = code + tuple_offset;
+    janet_vm.codegen_array = code + array_offset;
     janet_vm.codegen_sample = code + sample_offset;
     return 1;
 }
