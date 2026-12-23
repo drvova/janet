@@ -166,5 +166,41 @@
                                "aXbXcX"))
         "string/replace-all callback resizing pattern buffer")
 
+# The search skips what cannot be the start of a match. Compare with a simple search.
+(defn- positions [patt text start]
+  (seq [i :range [start (+ 1 (- (length text) (length patt)))]
+        :when (= patt (string/slice text i (+ i (length patt))))] i))
+(defn- split-at-each [patt text start limit]
+  (def out @[])
+  (var from 0)
+  (each i (positions patt text start)
+    (if (= (length out) (- limit 1)) (break))
+    (when (or (empty? out) (>= i from))
+      (array/push out (string/slice text from i))
+      (set from (+ i (length patt)))))
+  (array/push out (string/slice text from)))
+(each text ["" "," "a" ",," "a,b" ",a," "a,,b" "abc" "\0" "a\0b\0" "\xff,\xff" (string/repeat "," 40)
+            (string/repeat "0123456789," 30) (string (string/repeat "x" 100) ",") (string "," (string/repeat "x" 100))
+            "aaab" "aabaab" "a a ab a" "abababac" "xxab" "xxa" (string (string/repeat "ab " 20) "aab") (string (string/repeat "aac" 20) "aab")]
+  (each patt ["," "a" "\0" "\xff" "x" "ab" "aab" "a," "x," "\0b" "89," "aaab" "abac"]
+    (each start [0 1 2 3 40 101 1000]
+      (def expected (positions patt text start))
+      (def name (string/format " of %q in %q from %d" patt text start))
+      (assert (= (get expected 0) (string/find patt text start)) (string "string/find" name))
+      (assert (deep= expected (string/find-all patt text start)) (string "string/find-all" name))
+      (when (<= start (length text))
+        (assert (= (string/join (split-at-each patt text start math/inf) "<>") (string/replace-all patt "<>" text start))
+                (string "string/replace-all" name))
+        (assert (= (string/join (split-at-each patt text start 2) "<>") (string/replace patt "<>" text start))
+                (string "string/replace" name)))
+      (each limit [1 2 3 100]
+        (assert (deep= (split-at-each patt text start limit) (string/split patt text start limit))
+                (string "string/split" name))))))
+(assert (deep= @["a" "b" ""] (string/split "," @"a,b,")) "string/split of a buffer")
+(assert (deep= @[""] (string/split "," @"")) "string/split of an empty buffer")
+(let [full (buffer/new-filled 64 97)]
+  (put full 62 120)
+  (assert (deep= @[62] (string/find-all "x" full)) "string/find-all in a buffer without space"))
+
 (end-suite)
 

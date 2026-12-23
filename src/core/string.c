@@ -160,8 +160,12 @@ static int32_t kmp_next(struct kmp_state *state) {
         } else {
             if (j > 0) {
                 j = lookup[j - 1];
-            } else {
-                i++;
+            } else if (++i < textlen && text[i] != pat[0]) {
+                /* Skip everything that cannot be the start of a match. Calling memchr
+                 * only pays off if this is more than one byte. */
+                const uint8_t *start = memchr(text + i, pat[0], (size_t)(textlen - i));
+                if (NULL == start) return -1;
+                i = (int32_t)(start - text);
             }
         }
     }
