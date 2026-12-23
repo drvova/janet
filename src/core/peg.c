@@ -919,6 +919,8 @@ typedef struct {
     int depth;
     uint32_t nexttag;
     int has_backref;
+    int is_mutable; /* Depends on the contents of a table or buffer, besides default_grammar */
+    Janet *lookups; /* Each keyword that was found in default_grammar, followed by its value */
 } Builder;
 
 /* Forward declaration to allow recursion */
@@ -931,6 +933,7 @@ static uint32_t peg_compile1(Builder *b, Janet peg);
 static void builder_cleanup(Builder *b) {
     janet_v_free(b->constants);
     janet_v_free(b->bytecode);
+    janet_v_free(b->lookups);
 }
 
 JANET_NO_RETURN static void peg_panic(Builder *b, const char *msg) {
@@ -985,6 +988,17 @@ static int32_t peg_getnat(Builder *b, Janet x) {
     if (i < 0)
         peg_panicf(b, "expected non-negative integer, got %v", x);
     return i;
+}
+
+/* Look up a keyword in the default grammar */
+static Janet peg_default_rule(Builder *b, Janet key) {
+    if (NULL == b->default_grammar) return janet_wrap_nil();
+    for (int32_t i = 0; i < janet_v_count(b->lookups); i += 2)
+        if (janet_bitwise_same(b->lookups[i], key)) return b->lookups[i + 1];
+    Janet value = janet_table_get(b->default_grammar, key);
+    janet_v_push(b->lookups, key);
+    janet_v_push(b->lookups, value);
+    return value;
 }
 
 /*
@@ -1507,9 +1521,7 @@ static uint32_t peg_compile1(Builder *b, Janet peg) {
     for (; i > 0 && janet_checktype(peg, JANET_KEYWORD); --i) {
         Janet nextPeg = janet_table_get_ex(grammar, peg, &grammar);
         if (!grammar || janet_checktype(nextPeg, JANET_NIL)) {
-            nextPeg = (b->default_grammar == NULL)
-                      ? janet_wrap_nil()
-                      : janet_table_get(b->default_grammar, peg);
+            nextPeg = peg_default_rule(b, peg);
             if (janet_checktype(nextPeg, JANET_NIL)) {
                 peg_panic(b, "unknown rule");
             }
@@ -1588,12 +1600,14 @@ static uint32_t peg_compile1(Builder *b, Janet peg) {
         }
         case JANET_BUFFER: {
             const JanetBuffer *buf = janet_unwrap_buffer(peg);
+            b->is_mutable = 1;
             emit_bytes(b, RULE_LITERAL, buf->count, buf->data);
             break;
         }
         case JANET_TABLE: {
             /* Build grammar table */
             JanetTable *tab = janet_unwrap_table(peg);
+            b->is_mutable = 1;
             JanetTable *new_grammar = janet_table(tab->count);
             for (int32_t i = 0; i < tab->capacity; i++) {
                 if (janet_checktype(tab->data[i].key, JANET_KEYWORD)) {
@@ -1973,8 +1987,9 @@ static JanetPeg *make_peg(Builder *b) {
     return peg;
 }
 
-/* Compiler entry point */
-static JanetPeg *compile_peg(Janet x) {
+/* Compiler entry point. Stores what the result depends on besides x to entry, if there is one,
+ * unless that can change without notice. */
+static JanetPeg *compile_peg(Janet x, JanetPegCacheEntry *entry) {
     Builder builder;
     builder.grammar = janet_table(0);
     builder.default_grammar = NULL;
@@ -1991,10 +2006,110 @@ static JanetPeg *compile_peg(Janet x) {
     builder.form = x;
     builder.depth = JANET_RECURSION_GUARD;
     builder.has_backref = 0;
+    builder.is_mutable = 0;
+    builder.lookups = NULL;
     peg_compile1(&builder, x);
     JanetPeg *peg = make_peg(&builder);
+    if (entry && !builder.is_mutable) {
+        int32_t count = janet_v_count(builder.lookups);
+        entry->source = x;
+        entry->peg = peg;
+        entry->lookups = count ? janet_tuple_n(builder.lookups, count) : NULL;
+        entry->uses = 1;
+    }
     builder_cleanup(&builder);
     return peg;
+}
+
+/*
+ * Reuse of compiled patterns
+ */
+
+/* Check if two values always give the same pattern. Unlike janet_equals, this tells 0 from -0,
+ * as they can be constants, and tuples by their position in the source code. Gives up after
+ * budget values, as comparing values with shared parts could take exponential time. */
+static int peg_same_source(Janet x, Janet y, int *budget) {
+    if (--*budget < 0) return 0;
+    if (janet_type(x) != janet_type(y)) return 0;
+    switch (janet_type(x)) {
+        default:
+            return janet_bitwise_same(x, y);
+        case JANET_STRING:
+            return janet_string_equal(janet_unwrap_string(x), janet_unwrap_string(y));
+        case JANET_TUPLE: {
+            const Janet *tx = janet_unwrap_tuple(x);
+            const Janet *ty = janet_unwrap_tuple(y);
+            if (tx == ty) return 1;
+            if (janet_tuple_length(tx) != janet_tuple_length(ty) ||
+                    janet_tuple_hash(tx) != janet_tuple_hash(ty) ||
+                    ((janet_tuple_flag(tx) ^ janet_tuple_flag(ty)) & JANET_TUPLE_FLAG_BRACKETCTOR) ||
+                    janet_tuple_sm_line(tx) != janet_tuple_sm_line(ty) ||
+                    janet_tuple_sm_column(tx) != janet_tuple_sm_column(ty)) return 0;
+            for (int32_t i = 0; i < janet_tuple_length(tx); i++)
+                if (!peg_same_source(tx[i], ty[i], budget)) return 0;
+            return 1;
+        }
+        case JANET_STRUCT: {
+            const JanetKV *sx = janet_unwrap_struct(x);
+            const JanetKV *sy = janet_unwrap_struct(y);
+            if (sx == sy) return 1;
+            if (janet_struct_capacity(sx) != janet_struct_capacity(sy) ||
+                    janet_struct_hash(sx) != janet_struct_hash(sy) ||
+                    janet_struct_proto(sx) != janet_struct_proto(sy)) return 0;
+            for (int32_t i = 0; i < janet_struct_capacity(sx); i++)
+                if (!peg_same_source(sx[i].key, sy[i].key, budget) ||
+                        !peg_same_source(sx[i].value, sy[i].value, budget)) return 0;
+            return 1;
+        }
+    }
+}
+
+static int peg_same_lookups(const Janet *lookups) {
+    if (NULL == lookups) return 1;
+    Janet grammar = janet_dyn("peg-grammar");
+    if (!janet_checktype(grammar, JANET_TABLE)) return 0;
+    for (int32_t i = 0; i < janet_tuple_length(lookups); i += 2)
+        if (!janet_bitwise_same(janet_table_get(janet_unwrap_table(grammar), lookups[i]), lookups[i + 1])) return 0;
+    return 1;
+}
+
+/* Compile a pattern that is written in a call, or reuse it from an earlier call. That is not only
+ * faster, but also the only way that such a pattern is used often enough to become machine code. */
+static JanetPeg *peg_find_compiled(Janet x) {
+    if (!janet_checktypes(x, JANET_TFLAG_STRING | JANET_TFLAG_KEYWORD | JANET_TFLAG_TUPLE | JANET_TFLAG_STRUCT))
+        return compile_peg(x, NULL);
+    JanetPegCacheEntry *entries = janet_vm.peg_cache
+                                  + JANET_PEG_CACHE_WAYS * janet_maphash(JANET_PEG_CACHE_SETS, janet_hash(x));
+    JanetPegCacheEntry *replaced = entries;
+    for (int i = 0; i < JANET_PEG_CACHE_WAYS; i++) {
+        JanetPegCacheEntry *entry = entries + i;
+        int budget = JANET_PEG_CACHE_COMPARE_MAX;
+        if (NULL != entry->peg && peg_same_source(entry->source, x, &budget)) {
+            if (!peg_same_lookups(entry->lookups)) return compile_peg(x, entry);
+            entry->uses = 2;
+            return entry->peg;
+        }
+        if (entry->uses < replaced->uses) replaced = entry;
+    }
+    /* If all were reused, let them compete with new patterns from now on */
+    if (replaced->uses == 2)
+        for (int i = 0; i < JANET_PEG_CACHE_WAYS; i++) entries[i].uses = 1;
+    return compile_peg(x, replaced);
+}
+
+/* Drop what was not used for a while, and keep the rest alive */
+void janet_peg_mark_cache(void) {
+    for (int i = 0; i < JANET_PEG_CACHE_SETS * JANET_PEG_CACHE_WAYS; i++) {
+        JanetPegCacheEntry *entry = janet_vm.peg_cache + i;
+        if (entry->uses) {
+            entry->uses--;
+            janet_mark(entry->source);
+            janet_mark(janet_wrap_abstract(entry->peg));
+            if (entry->lookups) janet_mark(janet_wrap_tuple(entry->lookups));
+        } else {
+            entry->peg = NULL;
+        }
+    }
 }
 
 /*
@@ -2007,7 +2122,7 @@ JANET_CORE_FN(cfun_peg_compile,
               "if the same peg will be used multiple times. `(dyn :peg-grammar)` replaces "
               "`default-peg-grammar` for the grammar of the peg.") {
     janet_fixarity(argc, 1);
-    JanetPeg *peg = compile_peg(argv[0]);
+    JanetPeg *peg = compile_peg(argv[0], NULL);
     return janet_wrap_abstract(peg);
 }
 
@@ -2035,7 +2150,7 @@ static PegCall peg_cfun_init(int32_t argc, Janet *argv, int get_replace) {
             janet_abstract_type(janet_unwrap_abstract(argv[0])) == &janet_peg_type) {
         ret.peg = janet_unwrap_abstract(argv[0]);
     } else {
-        ret.peg = compile_peg(argv[0]);
+        ret.peg = peg_find_compiled(argv[0]);
     }
     int input_loc = 1;
     if (get_replace) {

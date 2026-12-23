@@ -95,6 +95,17 @@ typedef struct {
 /* Blocks of a single size class. The chunk is allocated with janet_malloc, the blocks
  * follow the header. A free block has 0 as flags, and is in the free list of its class. */
 typedef struct JanetGCChunk JanetGCChunk;
+
+/* Patterns that were compiled for a call. See peg_find_compiled. */
+#define JANET_PEG_CACHE_SETS 16
+#define JANET_PEG_CACHE_WAYS 4
+#define JANET_PEG_CACHE_COMPARE_MAX 4096
+typedef struct {
+    Janet source;
+    void *peg; /* NULL if the entry is not in use */
+    const Janet *lookups; /* Tuple of keywords and what they were in the default grammar, or NULL */
+    int uses; /* 1 for a new entry, 2 once it was reused. Each garbage collection takes 1. */
+} JanetPegCacheEntry;
 struct JanetGCChunk {
     JanetGCChunk *next;
     uint32_t size_class;
@@ -193,6 +204,9 @@ struct JanetVM {
 
     /* Reusable bytes for building strings, symbols and keywords, not GC object */
     JanetBuffer string_scratch;
+
+    /* Reused patterns */
+    JanetPegCacheEntry peg_cache[JANET_PEG_CACHE_SETS * JANET_PEG_CACHE_WAYS];
 
     /* Sandbox flags */
     uint32_t sandbox_flags;

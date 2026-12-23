@@ -1042,4 +1042,93 @@
   "cyclic table grammar"
   (peg/match cyclic-table-grammar "abc"))
 
+# Patterns that are written in a call are reused by later calls
+(defn- capture "A new but equal pattern for each call" [& parts]
+  (peg/match ~(* ,;parts) "abcabc"))
+(def zero 0)
+(for round 0 3
+  # What could be confused with an equal pattern
+  (assert (deep= @["a"] (capture '(<- "a"))) "capture string")
+  (assert (deep= @["b"] (capture "a" '(<- "b"))) "capture other string")
+  (assert (= math/inf (/ 1 ;(capture ~(constant ,zero)))) "constant 0")
+  (assert (= math/-inf (/ 1 ;(capture ~(constant ,(* -1 zero))))) "constant -0")
+  (assert (= :brackets (tuple/type (first (capture ~(constant ,(tuple/brackets 1 2)))))) "constant with brackets")
+  (assert (= :parens (tuple/type (first (capture ~(constant ,(tuple 1 2)))))) "constant with parentheses")
+  (assert (= 7 (get (first (capture ~(constant ,(struct/with-proto {:x 7} :y 1)))) :x)) "constant with prototype")
+  (assert (= nil (get (first (capture ~(constant ,(struct :y 1)))) :x)) "constant without prototype")
+  (assert (deep= [1 1] (tuple/sourcemap (first (capture ~(constant ,(tuple/setmap [1 2] 1 1)))))) "source map")
+  (assert (deep= [2 2] (tuple/sourcemap (first (capture ~(constant ,(tuple/setmap [1 2] 2 2)))))) "other source map")
+  (assert (deep= @[round] (capture ~(cmt (<- 1) ,(fn [_] round)))) "function of this call")
+  (def shared @[round])
+  (assert (= shared (first (capture ~(constant ,shared)))) "constant is not a copy")
+  (defn in-grammar [x] (/ 1 ;(peg/match {:main ~(constant ,x)} "")))
+  (assert (= math/inf (in-grammar zero)) "constant 0 in struct")
+  (assert (= math/-inf (in-grammar (* -1 zero))) "constant -0 in struct")
+  # Things that change
+  (def changing @"abc")
+  (assert (peg/match changing "abc") "buffer")
+  (defn in-tuple [] (peg/match ~(* ,changing) "abc"))
+  (assert (in-tuple) "buffer in tuple")
+  (buffer/push changing "d")
+  (assert (not (peg/match changing "abc")) "changed buffer")
+  (assert (= nil (in-tuple)) "changed buffer in tuple")
+  (def grammar @{:main "a"})
+  (defn in-struct [] (peg/match {:main '(<- :x) :x grammar} "ab"))
+  (assert (deep= @["a"] (in-struct)) "table in struct")
+  (put grammar :main "ab")
+  (assert (deep= @["ab"] (in-struct)) "changed table in struct"))
+
+# The grammar can change between calls
+(repeat 3 (gccollect))
+(defn- capture-word [] (peg/match '(<- :word) "abcabc"))
+(assert-error "no such rule yet" (capture-word))
+(each [word expected] [["abc" "abc"] ["ab" "ab"] [~(some "a") "a"] ["abc" "abc"] ['(some :w) "abcabc"] [:w "a"]]
+  (with-dyns [*peg-grammar* (merge default-peg-grammar {:word word})]
+    (repeat 3 (assert (deep= @[expected] (capture-word)) "rule of the current grammar"))
+    (put (dyn *peg-grammar*) :word "abca")
+    (repeat 3 (assert (deep= @["abca"] (capture-word)) "changed rule"))
+    (gccollect)
+    (put (dyn *peg-grammar*) :word nil)
+    (assert-error "removed rule" (capture-word))))
+(with-dyns [*peg-grammar* @{:x "a" :y "b"}]
+  (defn both [] (peg/match '(* (<- :x) (<- :y)) "abc"))
+  (assert (deep= @["a" "b"] (both)) "two rules")
+  (put (dyn *peg-grammar*) :y "bc")
+  (assert (deep= @["a" "bc"] (both)) "second rule changed"))
+(with-dyns [*peg-grammar* @{:word @{:main "a"}}]
+  (assert (deep= @["a"] (capture-word)) "table in grammar")
+  (put-in (dyn *peg-grammar*) [:word :main] "ab")
+  (assert (deep= @["ab"] (capture-word)) "changed table in grammar"))
+(assert-error "no grammar" (with-dyns [*peg-grammar* false] (capture-word)))
+(assert-error "rule is gone" (capture-word))
+
+# Patterns inside of functions of the same pattern
+(defn- nested [n digits]
+  (peg/match ~(* (cmt (* (constant ,n) (<- 1)) ,(fn [_ c] (if (pos? n) (string c ;(nested (- n 1) digits)) c))) (any (<- :d))) digits))
+(repeat 3 (assert (deep= @["aaaa121212" "1" "2"] (nested 3 "a12")) "nested"))
+
+# More patterns than are kept, while garbage is collected
+(var wrong 0)
+(repeat 4
+  (for i 0 300
+    (unless (deep= @[i "a" [i]] (capture ~(constant ,i) '(<- "a") ~(constant ,[i]))) (++ wrong))
+    (if (zero? (% i 50)) (gccollect))))
+(assert (zero? wrong) "many patterns")
+(repeat 200
+  (unless (deep= @["ab" [1]] (peg/match ~(* (<- "ab") (constant ,(tuple 1))) "abc")) (++ wrong))
+  (gccollect)
+  (seq [j :range [0 20]] (peg/compile ~(* (constant ,j) "b"))))
+(assert (zero? wrong) "pattern is kept in garbage collections")
+
+# What a pattern refers to is not kept for long
+(def weak (table/weak-keys 4))
+((fn [] (def key @[1]) (put weak key true) (repeat 3 (capture ~(constant ,key))) nil))
+((fn [] (capture ~(constant 1)) nil))
+(repeat 4 (gccollect))
+(assert (empty? weak) "constant is collected")
+
+# Comparing patterns with shared parts takes no exponential time
+(defn- doubled [n] (var x '(<- "abc")) (repeat n (set x ~(+ ,x ,x))) x)
+(repeat 3 (assert (deep= @["abc"] (peg/match (doubled 60) "abcabc")) "shared parts"))
+
 (end-suite)

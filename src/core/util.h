@@ -340,6 +340,7 @@ void janet_lib_codegen(JanetTable *env);
 void janet_lib_debug(JanetTable *env);
 #ifdef JANET_PEG
 void janet_lib_peg(JanetTable *env);
+void janet_peg_mark_cache(void);
 #endif
 #ifdef JANET_INT_TYPES
 void janet_lib_inttypes(JanetTable *env);

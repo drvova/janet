@@ -2076,6 +2076,8 @@ int janet_init(void) {
     janet_vm.scratch_cap = 0;
     janet_buffer_init(&janet_vm.string_scratch, 64);
 
+    memset(janet_vm.peg_cache, 0, sizeof(janet_vm.peg_cache));
+
     /* Sandbox flags */
     janet_vm.sandbox_flags = 0;
 

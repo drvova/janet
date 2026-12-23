@@ -921,6 +921,9 @@ void janet_collect(void) {
         janet_vm.gc_changed[k]->flags &= ~JANET_MEM_REACHABLE;
     for (size_t k = 0; k < janet_vm.gc_changed_count; k++)
         janet_mark_block(janet_vm.gc_changed[k]);
+#ifdef JANET_PEG
+    janet_peg_mark_cache();
+#endif
 #ifdef JANET_EV
     janet_ev_mark();
 #endif
