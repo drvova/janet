@@ -386,6 +386,38 @@
                (def f (fiber/new (fn [] (deep n)) :e)) (fiber/setmaxstack f 200) (def r (resume f)) [(fiber/status f) r])
             ;(map tuple (range 40)))
 
+# The order of all types of values, also in tuples
+(let [forms (seq [op :in '[< <= > >=]] ~(fn [xs] (def out @[]) (each x xs (each y xs (array/push out (,op x y) (if (,op x y) 1 2)))) out))
+      strings ["" "a" "b" "ab" "abc" "\0" "a\0" "a\0b" "\x7f" "\x80" "\xff" "\xffa" "abcdefgh" "abcdefg" "abcdefghi" "abcdefgi" "bbcdefgh" "abcdefgh\xff"
+               "0123456789abcdef" "0123456789abcdeg" "0123456789abcdef0" (string "abc" "") (string "abcdefg" "h") (string/repeat "x" 1000) (string (string/repeat "x" 999) "y")]
+      table-key @{} buffer @"a"
+      simple [nil true false 0 -0 1 -1 0.5 math/inf (- math/inf) math/nan (- math/nan) "a" :a 'a "b" :b 'b :abcdefghi 'abcdefghi table-key @{} @[] @[1] buffer @"a"
+              print describe (fn []) {:a 1} {:a 1} {:b 1} (int/s64 1) (int/s64 2) (int/s64 1) (int/u64 1) (math/rng 1)]
+      tuples [[] [1] [1 2] [2] [2 1] [nil] ["a"] ["b"] ["a" 1] [math/nan] [(- math/nan)] [math/nan 1] [[]] [[1]] [[1] 2] [[1] 1] [[1 2] 1] [[1 [2 "a"]] 3] [[1 [2 "b"]] 3]
+              [[1 [2 "b"]] 2] '[] '[1] ['[1]] ['[1] 0] [{:a 1}] [{:a 2}] [(int/s64 1)] [(int/s64 2)] [table-key] [print] [true] [false] [[[[[] 1] 2] 3] 4] [[[[[] 1] 2] 3] 5]]]
+  (each form forms (check-same form [strings] [simple] [tuples] [(map tuple simple)] [(map |[1 "same" $ 2] strings)] [[;simple ;(take 10 strings) ;tuples]])))
+
+# What is in memory after the end of a string does not matter
+(let [compare-all '(fn [xs ys] (def out @[]) (each x xs (each y ys (array/push out (< x y) (> x y) (<= y x)))) out)]
+  (repeat 2000 (string/repeat "\xff" 7))
+  (gccollect)
+  (def short (seq [i :range [0 1000]] (string "a" "")))
+  (check-same compare-all [["a\0a" "a\0" "a\0\0\0" "a"] short] [short ["a\0a" "a\0" "a\0\0\0" "a"]]))
+
+# Tuples in each other, up to and beyond the depth that machine code compares
+(check-same '(fn [depth wrap] (def out @[]) (each [a b] [[1 1] [1 2] ["b" "a"] [math/nan math/nan]]
+               (var x a) (var y b) (for i 0 depth (set x (wrap x)) (set y (wrap y)))
+               (array/push out (< x y) (<= x y) (> x y) (>= x y) (< y x) (< x x) (>= [x 1] [y 2]))) out)
+            ;(seq [d :in [0 1 2 3 10 61 62 63 64 65 66 200] wrap :in [|[$] |[$ 1] |[1 $ 2]]] [d wrap]))
+
+# Other types in loops that have numbers in registers, and when the types change
+(check-same '(fn [xs n] (var sum 0.5) (var less 0) (for i 0 n (def x (in xs (% i (length xs)))) (def y (in xs (% (* i 7) (length xs))))
+               (set sum (+ sum (* i 1.5))) (if (< x y) (++ less) (set sum (- sum less))) (if (>= x y) (+= sum 0.25))) [sum less])
+            [[1 2 3 4 5] 2000] [["a" "b" "c" "d"] 2000] [[1 "a" [1 2] [1 3] :b nil 2] 5000] [[[1 math/nan] [1 2] math/nan 3 {:a 1}] 5000])
+(check-same '(fn [xs] [(sort (array/slice xs)) (sort (array/slice xs) >) (sorted-by |[(length $) $] xs)])
+            [(seq [i :range [0 300]] (string (% (* i 7919) 1009)))]
+            [(seq [i :range [0 300]] [(% (* i 31) 17) (string (% (* i 7919) 1009))])])
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])

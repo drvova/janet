@@ -305,6 +305,7 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_OR (0x09)
 #define CG_CMP (0x39)
 #define CG_IMUL (0x0FAF)
+#define CG_BSF (0x0FBC)
 #define CG_BT (0x0FA3)
 #define CG_CMOVAE_LOAD (0x0F43)
 #define CG_TEST_IMM (0xF7)
@@ -3678,6 +3679,162 @@ static void cg_find_other(Codegen *c, FindKind kind) {
     cg_find_return(c, MATCH_BITS, 1);
 }
 
+/* The most tuples in each other that machine code compares */
+#define CG_COMPARE_DEPTH 64
+
+/* Compare rax and rdx as janet_compare, and return a negative number, 0 or a positive
+ * number in eax. Sets the carry flag if C code has to do it: for two numbers, for
+ * structs, abstract values and tuples that are too deep. Clobbers xmm0 and xmm1. */
+static void cg_stub_compare(Codegen *c) {
+    static const uint8_t enter[] = { 0x55, 0x48, 0x89, 0xE5 };               /* push rbp; mov rbp, rsp */
+    static const uint8_t leave[] = { 0xC9, 0xF8, 0xC3 };                     /* leave, clc, ret */
+    static const uint8_t leave_to_c[] = { 0xC9, 0xF9, 0xC3 };                /* leave, stc, ret */
+    static const uint8_t save[] = { 0x41, 0x50, 0x41, 0x51, 0x41, 0x52 };    /* push r8, r9, r10 */
+    static const uint8_t restore[] = { 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58 }; /* pop r10, r9, r8 */
+    const Reg x = RAX, y = RDX;
+    const Reg tuple_x = R8, tuple_y = R9, index = R10; /* The innermost tuples and their next index */
+    const Reg tag_x = RCX, tag_y = RSI;
+    SlowJumps use_c = { {0}, 0 };
+    SlowJumps less = { {0}, 0 };
+    SlowJumps greater = { {0}, 0 };
+    SlowJumps equal = { {0}, 0 };
+    cg_emit_bytes(c, enter, sizeof(enter));
+
+    size_t start = c->count;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, x, tag_x);
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, tag_x, 47);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, y, tag_y);
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHR, tag_y, 47);
+    cg_cmp_imm(c, tag_x, CG_TAG(JANET_NUMBER));
+    size_t is_number = cg_jump_start(c, CC_BE);
+    cg_op_rr(c, CG_CMP, tag_y, tag_x);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_A); /* The tags of numbers are the lowest */
+    cg_cmp_imm(c, tag_x, CG_TAG(JANET_TUPLE));
+    size_t is_tuple = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_LEA, tag_y, tag_x, -CG_TAG(JANET_STRING));
+    cg_cmp_imm(c, tag_y, JANET_KEYWORD - JANET_STRING);
+    size_t is_string = cg_jump_start(c, CC_BE);
+    cg_cmp_imm(c, tag_x, CG_TAG(JANET_STRUCT));
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_W | CG_CMP, y, x);
+    cg_slow_if(c, &equal, CC_E);
+    cg_cmp_imm(c, tag_x, CG_TAG(JANET_ABSTRACT));
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_W | CG_CMP, y, x);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_ALWAYS);
+
+    cg_jump_here(c, is_number);
+    cg_cmp_imm(c, tag_y, CG_TAG(JANET_NUMBER));
+    cg_slow_if(c, &less, CC_A);
+    /* Two numbers outside of tuples have other rules for NaN */
+    cg_op_rr(c, CG_W | CG_CMP, RBP, RSP);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rr(c, CG_MOVQ_XMM_REG, 0, x);
+    cg_op_rr(c, CG_MOVQ_XMM_REG, 1, y);
+    cg_op_rr(c, CG_UCOMISD, 0, 1);
+    cg_slow_if(c, &greater, CC_P);
+    cg_slow_if(c, &greater, CC_A);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &equal, CC_ALWAYS);
+
+    /* Strings, symbols and keywords. Reading 8 bytes at once can go beyond the end, but
+     * strings start at a multiple of 8, so this never gets to another page. */
+    cg_jump_here(c, is_string);
+    const Reg length = RCX, offset = R11, left = RSI, right = RDI;
+    cg_split_pointer(c, x, length);
+    cg_split_pointer(c, y, length);
+    cg_op_rr(c, CG_W | CG_CMP, y, x);
+    cg_slow_if(c, &equal, CC_E);
+    cg_op_rm(c, CG_MOV_LOAD, length, x, CG_STRING_FIELD(length));
+    cg_op_rm(c, CG_CMP_LOAD, length, y, CG_STRING_FIELD(length));
+    cg_op_rm(c, CG_CMOVAE_LOAD, length, y, CG_STRING_FIELD(length));
+    cg_op_rr(c, CG_XOR, offset, offset);
+    size_t loop = c->count;
+    cg_op_rr(c, CG_CMP, length, offset);
+    size_t is_prefix = cg_jump_start(c, CC_AE);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, left, x, offset, 0);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, right, y, offset, 0);
+    cg_op_rm(c, CG_LEA, offset, offset, 8);
+    cg_op_rr(c, CG_W | CG_XOR, left, right);
+    cg_jump_patch(c, cg_jump_start(c, CC_E), loop);
+    cg_op_rr(c, CG_W | CG_BSF, right, right);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, right, 3);
+    cg_op_rx(c, CG_LEA, offset, offset, right, 0);
+    cg_op_rm(c, CG_LEA, offset, offset, -8);
+    cg_op_rr(c, CG_CMP, length, offset);
+    size_t is_prefix_too = cg_jump_start(c, CC_AE);
+    cg_op_rx(c, CG_MOVZX_LOAD8, left, x, offset, 0);
+    cg_op_rx(c, CG_MOVZX_LOAD8, right, y, offset, 0);
+    cg_op_rr(c, CG_CMP, right, left);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_ALWAYS);
+    cg_jump_here(c, is_prefix);
+    cg_jump_here(c, is_prefix_too);
+    cg_op_rm(c, CG_MOV_LOAD, length, x, CG_STRING_FIELD(length));
+    cg_op_rm(c, CG_CMP_LOAD, length, y, CG_STRING_FIELD(length));
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_A);
+
+    /* Go on with the next items */
+    cg_slow_here(c, &equal);
+    size_t next = c->count;
+    cg_op_rr(c, CG_W | CG_CMP, RBP, RSP);
+    size_t is_done = cg_jump_start(c, CC_E);
+    size_t next_index = c->count;
+    cg_op_rm(c, CG_CMP_LOAD, index, tuple_x, CG_TUPLE_LENGTH);
+    size_t is_end = cg_jump_start(c, CC_GE);
+    cg_op_rm(c, CG_CMP_LOAD, index, tuple_y, CG_TUPLE_LENGTH);
+    size_t is_other_end = cg_jump_start(c, CC_GE);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, x, tuple_x, index, 3);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, y, tuple_y, index, 3);
+    cg_op_rm(c, CG_LEA, index, index, 1);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), start);
+    cg_jump_here(c, is_end);
+    cg_jump_here(c, is_other_end);
+    cg_op_rm(c, CG_MOV_LOAD, RCX, tuple_x, CG_TUPLE_LENGTH);
+    cg_op_rm(c, CG_CMP_LOAD, RCX, tuple_y, CG_TUPLE_LENGTH);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_A);
+    cg_emit_bytes(c, restore, sizeof(restore));
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next);
+
+    /* Even the same tuple can differ from itself because of NaN */
+    cg_jump_here(c, is_tuple);
+    cg_split_pointer(c, x, RCX);
+    cg_split_pointer(c, y, RCX);
+    cg_op_rm(c, CG_MOV_LOAD, RCX, x, CG_TUPLE_FIELD(gc.flags));
+    cg_op_rm(c, CG_MOV_LOAD, RSI, y, CG_TUPLE_FIELD(gc.flags));
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, RCX);
+    cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, RSI);
+    cg_emit4(c, JANET_TUPLE_FLAG_BRACKETCTOR);
+    cg_op_rr(c, CG_CMP, RSI, RCX);
+    cg_slow_if(c, &less, CC_B);
+    cg_slow_if(c, &greater, CC_A);
+    cg_op_rm(c, CG_W | CG_LEA, RCX, RSP, CG_COMPARE_DEPTH * (int32_t) sizeof(save) / 2 * 8);
+    cg_op_rr(c, CG_W | CG_CMP, RBP, RCX);
+    cg_slow_if(c, &use_c, CC_BE);
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, x, tuple_x);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, y, tuple_y);
+    cg_op_rr(c, CG_XOR, index, index);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next_index);
+
+    cg_jump_here(c, is_done);
+    cg_op_rr(c, CG_XOR, RAX, RAX);
+    cg_emit_bytes(c, leave, sizeof(leave));
+    cg_slow_here(c, &less);
+    cg_mov_imm64(c, RAX, UINT32_MAX);
+    cg_emit_bytes(c, leave, sizeof(leave));
+    cg_slow_here(c, &greater);
+    cg_mov_imm64(c, RAX, 1);
+    cg_emit_bytes(c, leave, sizeof(leave));
+    cg_slow_here(c, &use_c);
+    cg_emit_bytes(c, leave_to_c, sizeof(leave_to_c));
+}
+
 /* Load the length of the value with its pointer and tag in rax and rcx to edx,
  * except for arrays and tuples. Called like cg_stub_find. */
 static void cg_stub_length(Codegen *c) {
@@ -4256,6 +4413,8 @@ static int cg_ensure_stubs(void) {
     cg_stub_find(&c, FIND_NEXT);
     size_t length_offset = c.count;
     cg_stub_length(&c);
+    size_t compare_offset = c.count;
+    cg_stub_compare(&c);
     size_t tuple_offset = c.count;
     cg_stub_tuple(&c);
     size_t array_offset = c.count;
@@ -4287,6 +4446,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_find_put = code + find_put_offset;
     janet_vm.codegen_find_next = code + find_next_offset;
     janet_vm.codegen_length = code + length_offset;
+    janet_vm.codegen_compare = code + compare_offset;
     janet_vm.codegen_tuple = code + tuple_offset;
     janet_vm.codegen_array = code + array_offset;
     janet_vm.codegen_hash = code + hash_offset;
@@ -4588,6 +4748,22 @@ static int cg_has_own_slow_path(const Codegen *c, int32_t pc) {
     return opcode == CG_INLINE || opcode == CG_MAKE || opcode == CG_NATIVE || opcode == CG_COLLECT;
 }
 
+/* The condition for a result of cg_stub_compare, or CC_ALWAYS for other instructions */
+static Cond cg_find_order(uint32_t opcode) {
+    switch (opcode) {
+        default:
+            return CC_ALWAYS;
+        case JOP_LESS_THAN:
+            return CC_L;
+        case JOP_LESS_THAN_EQUAL:
+            return CC_LE;
+        case JOP_GREATER_THAN:
+            return CC_G;
+        case JOP_GREATER_THAN_EQUAL:
+            return CC_GE;
+    }
+}
+
 /* Run an instruction in C and continue with the next one, or get enough room on the
  * stack for inlined code and start it again. */
 static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
@@ -4618,10 +4794,24 @@ static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
         cg_call_c(c, (uintptr_t) janet_type_function);
         cg_store_slot(c, CG_IA(instr), RAX);
     } else {
+        Cond cc = cg_find_order(CG_OPCODE(instr));
+        size_t has_value = 0;
+        if (cc != CC_ALWAYS) {
+            cg_load_slot(c, RAX, CG_IB(instr));
+            cg_load_slot(c, RDX, CG_IC(instr));
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_compare));
+            size_t use_c = cg_jump_start(c, CC_B);
+            cg_op_rr(c, CG_TEST, RAX, RAX);
+            cg_load_condition(c, cc);
+            cg_store_slot(c, CG_IA(instr), RAX);
+            has_value = cg_jump_start(c, CC_ALWAYS);
+            cg_jump_here(c, use_c);
+        }
         cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
         cg_load_pc(c, RSI, pc);
         cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(instr)));
         cg_reload_stack(c);
+        if (cc != CC_ALWAYS) cg_jump_here(c, has_value);
     }
     if (target == TO_LOOP_SLOW && cg_in_loop(c, next))
         cg_jump_to(c, CC_ALWAYS, TO_LOOP_GUARD, next);
