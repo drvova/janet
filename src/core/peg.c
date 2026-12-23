@@ -24,9 +24,11 @@
 #include "features.h"
 #include <janet.h>
 #include <string.h>
+#include "codegen.h"
+#include "peg.h"
+#include "state.h"
 #include "util.h"
 #include "vector.h"
-#include "util.h"
 #endif
 
 #ifdef JANET_PEG
@@ -34,42 +36,6 @@
 /*
  * Runtime
  */
-
-/* Hold captured patterns and match state */
-typedef struct {
-    const uint8_t *text_start;
-    const uint8_t *text_end;
-    /* text_end can be restricted by some rules, but
-       outer_text_end will always contain the real end of
-       input, which we need to generate a line mapping */
-    const uint8_t *outer_text_end;
-    const uint32_t *bytecode;
-    const Janet *constants;
-    JanetArray *captures;
-    JanetBuffer *scratch;
-    int32_t scratch_start;
-    JanetBuffer *tags;
-    JanetArray *tagged_captures;
-    const Janet *extrav;
-    int32_t *linemap;
-    int32_t extrac;
-    int32_t depth;
-    int32_t linemaplen;
-    int32_t has_backref;
-    enum {
-        PEG_MODE_NORMAL,
-        PEG_MODE_ACCUMULATE
-    } mode;
-} PegState;
-
-/* Allow backtrack with captures. We need
- * to save state at branches, and then reload
- * if one branch fails and try a new branch. */
-typedef struct {
-    int32_t cap;
-    int32_t tcap;
-    int32_t scratch;
-} CapState;
 
 /* Save the current capture state */
 static CapState cap_save(PegState *s) {
@@ -167,6 +133,159 @@ static int64_t peg_convert_u64_s64(uint64_t from, int width) {
     return ((int64_t)(from << shift)) >> shift;
 }
 
+/*
+ * Steps that finish a rule after the rule inside of it has matched from text to
+ * result, as JanetPegEnd. The mode is what it was before.
+ */
+
+static int peg_end_capture(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) cs;
+    /* Specialized pushcap - avoid intermediate string creation */
+    if (!s->has_backref && s->mode == PEG_MODE_ACCUMULATE) {
+        janet_buffer_push_bytes(s->scratch, text, (int32_t)(result - text));
+    } else {
+        uint32_t tag = rule[2];
+        pushcap(s, janet_stringv(text, (int32_t)(result - text)), tag);
+    }
+    return 1;
+}
+
+static int peg_end_capture_num(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) cs;
+    /* check number parsing */
+    double x = 0.0;
+    int32_t base = (int32_t) rule[2];
+    if (janet_scan_number_base(text, (int32_t)(result - text), base, &x)) return 0;
+    /* Specialized pushcap - avoid intermediate string creation */
+    if (!s->has_backref && s->mode == PEG_MODE_ACCUMULATE) {
+        janet_buffer_push_bytes(s->scratch, text, (int32_t)(result - text));
+    } else {
+        uint32_t tag = rule[3];
+        pushcap(s, janet_wrap_number(x), tag);
+    }
+    return 1;
+}
+
+static int peg_end_accumulate(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) text;
+    (void) result;
+    Janet cap = janet_stringv(s->scratch->data + cs.scratch,
+                              s->scratch->count - cs.scratch);
+    cap_load_keept(s, cs);
+    pushcap(s, cap, rule[2]);
+    return 1;
+}
+
+static int peg_end_group(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) text;
+    (void) result;
+    int32_t num_sub_captures = s->captures->count - cs.cap;
+    JanetArray *sub_captures = janet_array(num_sub_captures);
+    safe_memcpy(sub_captures->data,
+                s->captures->data + cs.cap,
+                sizeof(Janet) * num_sub_captures);
+    sub_captures->count = num_sub_captures;
+    cap_load_keept(s, cs);
+    pushcap(s, janet_wrap_array(sub_captures), rule[2]);
+    return 1;
+}
+
+static int peg_end_nth(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) text;
+    (void) result;
+    uint32_t nth = rule[1];
+    if (nth > INT32_MAX) nth = INT32_MAX;
+    int32_t num_sub_captures = s->captures->count - cs.cap;
+    if (num_sub_captures <= (int32_t) nth) return 0;
+    Janet cap = s->captures->data[cs.cap + nth];
+    cap_load_keept(s, cs);
+    pushcap(s, cap, rule[3]);
+    return 1;
+}
+
+static int peg_end_replace(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) text;
+    (void) result;
+    uint32_t tag = rule[3];
+    Janet cap = janet_wrap_nil();
+    Janet constant = s->constants[rule[2]];
+    switch (janet_type(constant)) {
+        default:
+            cap = constant;
+            break;
+        case JANET_STRUCT:
+            if (s->captures->count) {
+                cap = janet_struct_get(janet_unwrap_struct(constant),
+                                       s->captures->data[s->captures->count - 1]);
+            }
+            break;
+        case JANET_TABLE:
+            if (s->captures->count) {
+                cap = janet_table_get(janet_unwrap_table(constant),
+                                      s->captures->data[s->captures->count - 1]);
+            }
+            break;
+        case JANET_CFUNCTION:
+            cap = janet_unwrap_cfunction(constant)(s->captures->count - cs.cap,
+                                                   s->captures->data + cs.cap);
+            break;
+        case JANET_FUNCTION:
+            cap = janet_call(janet_unwrap_function(constant),
+                             s->captures->count - cs.cap,
+                             s->captures->data + cs.cap);
+            break;
+    }
+    cap_load_keept(s, cs);
+    if (rule[0] != RULE_REPLACE && !janet_truthy(cap)) return 0; /* matchtime or matchtime flatten */
+    const Janet *elements = NULL;
+    int32_t len = 0;
+    if ((rule[0] == RULE_MATCHSPLICE) && janet_indexed_view(cap, &elements, &len)) {
+        /* unpack and flatten capture */
+        for (int32_t i = 0; i < len; i++) {
+            pushcap(s, elements[i], tag);
+        }
+    } else {
+        pushcap(s, cap, tag);
+    }
+    return 1;
+}
+
+static int peg_end_error(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) rule;
+    (void) result;
+    if (s->captures->count > cs.cap) {
+        /* Throw last capture */
+        janet_panicv(s->captures->data[s->captures->count - 1]);
+    } else {
+        /* Throw generic error */
+        int32_t start = (int32_t)(text - s->text_start);
+        LineCol lc = get_linecol_from_position(s, start);
+        janet_panicf("match error at line %d, column %d", lc.line, lc.col);
+    }
+    return 0;
+}
+
+static int peg_end_unref(PegState *s, const uint32_t *rule, const uint8_t *text, const uint8_t *result, CapState cs) {
+    (void) text;
+    (void) result;
+    int32_t final_tcap = s->tags->count;
+    /* Truncate tagged captures to not include items of the given tag */
+    int32_t w = cs.tcap;
+    /* If no tag is given, drop ALL tagged captures */
+    if (rule[2]) {
+        for (int32_t i = cs.tcap; i < final_tcap; i++) {
+            if (s->tags->data[i] != (0xFF & rule[2])) {
+                s->tags->data[w] = s->tags->data[i];
+                s->tagged_captures->data[w] = s->tagged_captures->data[i];
+                w++;
+            }
+        }
+    }
+    s->tags->count = w;
+    s->tagged_captures->count = w;
+    return 1;
+}
+
 /* Prevent stack overflow */
 #define down1(s) do { \
     if (0 == --((s)->depth)) janet_panic("peg/match recursed too deeply"); \
@@ -180,6 +299,7 @@ static int64_t peg_convert_u64_s64(uint64_t from, int width) {
  * returns NULL. Extra captures from successful child expressions can be
  * left on the capture stack.
  */
+static const uint8_t *peg_run(PegState *s, uint32_t index, const uint8_t *text);
 static const uint8_t *peg_rule(
     PegState *s,
     const uint32_t *rule,
@@ -437,43 +557,28 @@ tail:
         }
 
         case RULE_CAPTURE: {
+            CapState cs = {0, 0, 0};
             down1(s);
             const uint8_t *result = peg_rule(s, s->bytecode + rule[1], text);
             up1(s);
             if (!result) return NULL;
-            /* Specialized pushcap - avoid intermediate string creation */
-            if (!s->has_backref && s->mode == PEG_MODE_ACCUMULATE) {
-                janet_buffer_push_bytes(s->scratch, text, (int32_t)(result - text));
-            } else {
-                uint32_t tag = rule[2];
-                pushcap(s, janet_stringv(text, (int32_t)(result - text)), tag);
-            }
+            if (!peg_end_capture(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
         case RULE_CAPTURE_NUM: {
+            CapState cs = {0, 0, 0};
             down1(s);
             const uint8_t *result = peg_rule(s, s->bytecode + rule[1], text);
             up1(s);
             if (!result) return NULL;
-            /* check number parsing */
-            double x = 0.0;
-            int32_t base = (int32_t) rule[2];
-            if (janet_scan_number_base(text, (int32_t)(result - text), base, &x)) return NULL;
-            /* Specialized pushcap - avoid intermediate string creation */
-            if (!s->has_backref && s->mode == PEG_MODE_ACCUMULATE) {
-                janet_buffer_push_bytes(s->scratch, text, (int32_t)(result - text));
-            } else {
-                uint32_t tag = rule[3];
-                pushcap(s, janet_wrap_number(x), tag);
-            }
+            if (!peg_end_capture_num(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
         case RULE_ACCUMULATE: {
-            uint32_t tag = rule[2];
             int oldmode = s->mode;
-            if (!tag && oldmode == PEG_MODE_ACCUMULATE) {
+            if (!rule[2] && oldmode == PEG_MODE_ACCUMULATE) {
                 rule = s->bytecode + rule[1];
                 goto tail;
             }
@@ -484,10 +589,7 @@ tail:
             up1(s);
             s->mode = oldmode;
             if (!result) return NULL;
-            Janet cap = janet_stringv(s->scratch->data + cs.scratch,
-                                      s->scratch->count - cs.scratch);
-            cap_load_keept(s, cs);
-            pushcap(s, cap, tag);
+            if (!peg_end_accumulate(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
@@ -512,7 +614,6 @@ tail:
         }
 
         case RULE_GROUP: {
-            uint32_t tag = rule[2];
             int oldmode = s->mode;
             CapState cs = cap_save(s);
             s->mode = PEG_MODE_NORMAL;
@@ -521,21 +622,11 @@ tail:
             up1(s);
             s->mode = oldmode;
             if (!result) return NULL;
-            int32_t num_sub_captures = s->captures->count - cs.cap;
-            JanetArray *sub_captures = janet_array(num_sub_captures);
-            safe_memcpy(sub_captures->data,
-                        s->captures->data + cs.cap,
-                        sizeof(Janet) * num_sub_captures);
-            sub_captures->count = num_sub_captures;
-            cap_load_keept(s, cs);
-            pushcap(s, janet_wrap_array(sub_captures), tag);
+            if (!peg_end_group(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
         case RULE_NTH: {
-            uint32_t nth = rule[1];
-            if (nth > INT32_MAX) nth = INT32_MAX;
-            uint32_t tag = rule[3];
             int oldmode = s->mode;
             CapState cs = cap_save(s);
             s->mode = PEG_MODE_NORMAL;
@@ -544,24 +635,16 @@ tail:
             up1(s);
             s->mode = oldmode;
             if (!result) return NULL;
-            int32_t num_sub_captures = s->captures->count - cs.cap;
-            Janet cap;
-            if (num_sub_captures > (int32_t) nth) {
-                cap = s->captures->data[cs.cap + nth];
-            } else {
-                return NULL;
-            }
-            cap_load_keept(s, cs);
-            pushcap(s, cap, tag);
+            if (!peg_end_nth(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
         case RULE_SUB: {
             const uint8_t *text_start = text;
-            const uint32_t *rule_window = s->bytecode + rule[1];
-            const uint32_t *rule_subpattern = s->bytecode + rule[2];
+            uint32_t rule_window = rule[1];
+            uint32_t rule_subpattern = rule[2];
             down1(s);
-            const uint8_t *window_end = peg_rule(s, rule_window, text);
+            const uint8_t *window_end = peg_run(s, rule_window, text);
             up1(s);
             if (!window_end) {
                 return NULL;
@@ -569,7 +652,7 @@ tail:
             const uint8_t *saved_end = s->text_end;
             s->text_end = window_end;
             down1(s);
-            const uint8_t *next_text = peg_rule(s, rule_subpattern, text_start);
+            const uint8_t *next_text = peg_run(s, rule_subpattern, text_start);
             up1(s);
             s->text_end = saved_end;
 
@@ -581,15 +664,15 @@ tail:
         }
 
         case RULE_TIL: {
-            const uint32_t *rule_terminus = s->bytecode + rule[1];
-            const uint32_t *rule_subpattern = s->bytecode + rule[2];
+            uint32_t rule_terminus = rule[1];
+            uint32_t rule_subpattern = rule[2];
 
             const uint8_t *terminus_start = text;
             const uint8_t *terminus_end = NULL;
             down1(s);
             while (terminus_start <= s->text_end) {
                 CapState cs2 = cap_save(s);
-                terminus_end = peg_rule(s, rule_terminus, terminus_start);
+                terminus_end = peg_run(s, rule_terminus, terminus_start);
                 cap_load(s, cs2);
                 if (terminus_end) {
                     break;
@@ -605,7 +688,7 @@ tail:
             const uint8_t *saved_end = s->text_end;
             s->text_end = terminus_start;
             down1(s);
-            const uint8_t *matched = peg_rule(s, rule_subpattern, text);
+            const uint8_t *matched = peg_run(s, rule_subpattern, text);
             up1(s);
             s->text_end = saved_end;
 
@@ -618,8 +701,8 @@ tail:
 
         case RULE_SPLIT: {
             const uint8_t *saved_end = s->text_end;
-            const uint32_t *rule_separator = s->bytecode + rule[1];
-            const uint32_t *rule_subpattern = s->bytecode + rule[2];
+            uint32_t rule_separator = rule[1];
+            uint32_t rule_subpattern = rule[2];
 
             const uint8_t *chunk_start = text;
             const uint8_t *chunk_end = NULL;
@@ -630,7 +713,7 @@ tail:
                 down1(s);
                 while (text <= saved_end) {
                     chunk_end = text;
-                    const uint8_t *check = peg_rule(s, rule_separator, text);
+                    const uint8_t *check = peg_run(s, rule_separator, text);
                     cap_load(s, cs);
                     if (check) {
                         text = check;
@@ -643,7 +726,7 @@ tail:
                 /* Match between splits */
                 s->text_end = chunk_end;
                 down1(s);
-                const uint8_t *subpattern_end = peg_rule(s, rule_subpattern, chunk_start);
+                const uint8_t *subpattern_end = peg_run(s, rule_subpattern, chunk_start);
                 up1(s);
                 s->text_end = saved_end;
                 if (!subpattern_end) return NULL; /* Don't match anything */
@@ -660,7 +743,6 @@ tail:
         case RULE_REPLACE:
         case RULE_MATCHSPLICE:
         case RULE_MATCHTIME: {
-            uint32_t tag = rule[3];
             int oldmode = s->mode;
             CapState cs = cap_save(s);
             s->mode = PEG_MODE_NORMAL;
@@ -670,68 +752,21 @@ tail:
             s->mode = oldmode;
             if (!result) return NULL;
 
-            Janet cap = janet_wrap_nil();
-            Janet constant = s->constants[rule[2]];
-            switch (janet_type(constant)) {
-                default:
-                    cap = constant;
-                    break;
-                case JANET_STRUCT:
-                    if (s->captures->count) {
-                        cap = janet_struct_get(janet_unwrap_struct(constant),
-                                               s->captures->data[s->captures->count - 1]);
-                    }
-                    break;
-                case JANET_TABLE:
-                    if (s->captures->count) {
-                        cap = janet_table_get(janet_unwrap_table(constant),
-                                              s->captures->data[s->captures->count - 1]);
-                    }
-                    break;
-                case JANET_CFUNCTION:
-                    cap = janet_unwrap_cfunction(constant)(s->captures->count - cs.cap,
-                                                           s->captures->data + cs.cap);
-                    break;
-                case JANET_FUNCTION:
-                    cap = janet_call(janet_unwrap_function(constant),
-                                     s->captures->count - cs.cap,
-                                     s->captures->data + cs.cap);
-                    break;
-            }
-            cap_load_keept(s, cs);
-            if (rule[0] != RULE_REPLACE && !janet_truthy(cap)) return NULL; /* matchtime or matchtime flatten */
-            const Janet *elements = NULL;
-            int32_t len = 0;
-            if ((rule[0] == RULE_MATCHSPLICE) && janet_indexed_view(cap, &elements, &len)) {
-                /* unpack and flatten capture */
-                for (int32_t i = 0; i < len; i++) {
-                    pushcap(s, elements[i], tag);
-                }
-            } else {
-                pushcap(s, cap, tag);
-            }
+            if (!peg_end_replace(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
         case RULE_ERROR: {
             int oldmode = s->mode;
             s->mode = PEG_MODE_NORMAL;
-            int32_t old_cap = s->captures->count;
+            CapState cs = cap_save(s);
             down1(s);
             const uint8_t *result = peg_rule(s, s->bytecode + rule[1], text);
             up1(s);
             s->mode = oldmode;
             if (!result) return NULL;
-            if (s->captures->count > old_cap) {
-                /* Throw last capture */
-                janet_panicv(s->captures->data[s->captures->count - 1]);
-            } else {
-                /* Throw generic error */
-                int32_t start = (int32_t)(text - s->text_start);
-                LineCol lc = get_linecol_from_position(s, start);
-                janet_panicf("match error at line %d, column %d", lc.line, lc.col);
-            }
-            return NULL;
+            if (!peg_end_error(s, rule, text, result, cs)) return NULL;
+            return result;
         }
 
         case RULE_BACKMATCH: {
@@ -757,7 +792,7 @@ tail:
             const uint8_t *next_text;
             CapState cs = cap_save(s);
             down1(s);
-            next_text = peg_rule(s, s->bytecode + rule[1], text);
+            next_text = peg_run(s, rule[1], text);
             up1(s);
             if (NULL == next_text) return NULL;
             s->mode = oldmode;
@@ -773,7 +808,7 @@ tail:
             cap_load(s, cs);
             for (int32_t i = 0; i < nrep; i++) {
                 down1(s);
-                next_text = peg_rule(s, s->bytecode + rule[2], next_text);
+                next_text = peg_run(s, rule[2], next_text);
                 up1(s);
                 if (NULL == next_text) {
                     cap_load(s, cs);
@@ -825,31 +860,46 @@ tail:
         }
 
         case RULE_UNREF: {
-            int32_t tcap = s->tags->count;
+            CapState cs = cap_save(s);
             down1(s);
             const uint8_t *result = peg_rule(s, s->bytecode + rule[1], text);
             up1(s);
             if (!result) return NULL;
-            int32_t final_tcap = s->tags->count;
-            /* Truncate tagged captures to not include items of the given tag */
-            int32_t w = tcap;
-            /* If no tag is given, drop ALL tagged captures */
-            if (rule[2]) {
-                for (int32_t i = tcap; i < final_tcap; i++) {
-                    if (s->tags->data[i] != (0xFF & rule[2])) {
-                        s->tags->data[w] = s->tags->data[i];
-                        s->tagged_captures->data[w] = s->tagged_captures->data[i];
-                        w++;
-                    }
-                }
-            }
-            s->tags->count = w;
-            s->tagged_captures->count = w;
+            if (!peg_end_unref(s, rule, text, result, cs)) return NULL;
             return result;
         }
 
     }
 }
+
+/* Evaluate the rule at an index of the bytecode, in machine code if there is some */
+static const uint8_t *peg_run(PegState *s, uint32_t index, const uint8_t *text) {
+#ifdef JANET_CODEGEN
+    if (s->machine_code) return janet_codegen_match(s->machine_code, index, s, text);
+#endif
+    return peg_rule(s, s->bytecode + index, text);
+}
+
+#ifdef JANET_CODEGEN
+
+const uint8_t *janet_peg_interpret(PegState *s, const uint32_t *rule, const uint8_t *text) {
+    return peg_rule(s, rule, text);
+}
+
+const JanetPegEnd janet_peg_ends[RULE_DEBUG + 1] = {
+    [RULE_CAPTURE] = peg_end_capture,
+    [RULE_CAPTURE_NUM] = peg_end_capture_num,
+    [RULE_ACCUMULATE] = peg_end_accumulate,
+    [RULE_GROUP] = peg_end_group,
+    [RULE_NTH] = peg_end_nth,
+    [RULE_REPLACE] = peg_end_replace,
+    [RULE_MATCHTIME] = peg_end_replace,
+    [RULE_MATCHSPLICE] = peg_end_replace,
+    [RULE_ERROR] = peg_end_error,
+    [RULE_UNREF] = peg_end_unref
+};
+
+#endif
 
 /*
  * Compilation
@@ -1613,6 +1663,12 @@ static uint32_t peg_compile1(Builder *b, Janet peg) {
  * Post-Compilation
  */
 
+static int peg_gc(void *p, size_t size) {
+    (void) size;
+    janet_codegen_free_peg((JanetPeg *) p);
+    return 0;
+}
+
 static int peg_mark(void *p, size_t size) {
     (void) size;
     JanetPeg *peg = (JanetPeg *)p;
@@ -1670,6 +1726,8 @@ static void *peg_unmarshal(JanetMarshalContext *ctx) {
     peg->constants = NULL;
     peg->bytecode_len = bytecode_len;
     peg->num_constants = num_constants;
+    peg->machine_code = NULL;
+    peg->interpreted = 0;
 
     for (size_t i = 0; i < peg->bytecode_len; i++)
         bytecode[i] = (uint32_t) janet_unmarshal_int(ctx);
@@ -1877,7 +1935,7 @@ static Janet peg_next(void *p, Janet key);
 
 const JanetAbstractType janet_peg_type = {
     "core/peg",
-    NULL,
+    peg_gc,
     peg_mark,
     cfun_peg_getter,
     NULL, /* put */
@@ -1906,6 +1964,8 @@ static JanetPeg *make_peg(Builder *b) {
     safe_memcpy(peg->constants, b->constants, constants_size);
     peg->bytecode_len = janet_v_count(b->bytecode);
     peg->has_backref = b->has_backref;
+    peg->machine_code = NULL;
+    peg->interpreted = 0;
     return peg;
 }
 
@@ -1995,6 +2055,10 @@ static PegCall peg_cfun_init(int32_t argc, Janet *argv, int get_replace) {
         ret.s.extrac = 0;
         ret.s.extrav = NULL;
     }
+#ifdef JANET_CODEGEN
+    if (janet_vm.codegen_auto && !ret.peg->machine_code) janet_codegen_peg_used(ret.peg, ret.bytes.len);
+#endif
+    ret.s.machine_code = ret.peg->machine_code;
     ret.s.mode = PEG_MODE_NORMAL;
     ret.s.text_start = ret.bytes.bytes;
     ret.s.text_end = ret.bytes.bytes + ret.bytes.len;
@@ -2042,7 +2106,7 @@ JANET_CORE_FN(cfun_peg_match,
               "Returns nil if text does not match the language defined by peg. The syntax of PEGs is documented on the Janet website.") {
     PegCall c = peg_cfun_init(argc, argv, 0);
     PEG_TRY_SETUP
-    const uint8_t *result = peg_rule(&c.s, c.s.bytecode, c.bytes.bytes + c.start);
+    const uint8_t *result = peg_run(&c.s, 0, c.bytes.bytes + c.start);
     PEG_TRY_TEARDOWN
     return result ? janet_wrap_array(c.s.captures) : janet_wrap_nil();
 }
@@ -2055,7 +2119,7 @@ JANET_CORE_FN(cfun_peg_find,
     Janet result = janet_wrap_nil();
     for (int32_t i = c.start; i < c.bytes.len; i++) {
         peg_call_reset(&c);
-        if (peg_rule(&c.s, c.s.bytecode, c.bytes.bytes + i)) {
+        if (peg_run(&c.s, 0, c.bytes.bytes + i)) {
             result = janet_wrap_integer(i);
             break;
         }
@@ -2072,7 +2136,7 @@ JANET_CORE_FN(cfun_peg_find_all,
     JanetArray *ret = janet_array(0);
     for (int32_t i = c.start; i < c.bytes.len; i++) {
         peg_call_reset(&c);
-        if (peg_rule(&c.s, c.s.bytecode, c.bytes.bytes + i))
+        if (peg_run(&c.s, 0, c.bytes.bytes + i))
             janet_array_push(ret, janet_wrap_integer(i));
     }
     PEG_TRY_TEARDOWN
@@ -2086,7 +2150,7 @@ static Janet cfun_peg_replace_generic(int32_t argc, Janet *argv, int only_one) {
     int32_t trail = 0;
     for (int32_t i = c.start; i < c.bytes.len;) {
         peg_call_reset(&c);
-        const uint8_t *result = peg_rule(&c.s, c.s.bytecode, c.bytes.bytes + i);
+        const uint8_t *result = peg_run(&c.s, 0, c.bytes.bytes + i);
         if (NULL != result) {
             if (trail < i) {
                 janet_buffer_push_bytes(ret, c.bytes.bytes + trail, (i - trail));

@@ -418,6 +418,136 @@
             [(seq [i :range [0 300]] (string (% (* i 7919) 1009)))]
             [(seq [i :range [0 300]] [(% (* i 31) 17) (string (% (* i 7919) 1009))])])
 
+# Patterns
+(defn check-peg
+  "Compare all functions for patterns with and without machine code, from every position"
+  [grammar & texts]
+  (def bytecode (peg/compile grammar))
+  (def compiled (codegen/compile (peg/compile grammar)))
+  (assert (nil? (codegen/code bytecode)) "bytecode of pattern")
+  (assert (string? (codegen/code compiled)) "machine code of pattern")
+  (var bad nil)
+  (each text texts
+    # Rules must not see what is behind the end
+    (def longer (buffer text "ab1 \n"))
+    (buffer/popn longer 5)
+    (each [f & args] [[peg/match text] [peg/match longer] [peg/find text] [peg/find-all text]
+                      [peg/replace-all "<>" text] [peg/replace-all (fn [& xs] (string/format "%n" xs)) text]]
+      (def starts (if (and (= f peg/match) (< (length text) 20)) (range (inc (length text))) [0]))
+      (each start starts
+        (defn call [pattern] # Also returns what (??) prints
+          (def printed @"")
+          (def result (outcome (fn [] (with-dyns [:err printed] (f pattern ;args start "first" 2))) []))
+          (string/format "%s, printed %n" result printed))
+        (def expected (call bytecode))
+        (def got (call compiled))
+        # Accumulated text can contain addresses of arrays
+        (unless (or (= expected got) (= (mask-addresses expected) (mask-addresses got)))
+          (set bad (string/format "%n on %n from %d: expected %s, got %s" grammar text start expected got))))))
+  (assert (nil? bad) (or bad (string/format "%n" grammar))))
+
+(def peg-texts ["" "a" "b" "ab" "ba" "aab" "abab" "1" "a1" "12 ab" " \n" "a\nb\n" "\0" "\xff" "aaaaa" "9\x80" "qJ"])
+
+# Bytes and sets of them
+(each rule ["" "a" "ab" "aba" "abab" 0 1 2 3 -1 -2 0x7fffffff -0x7fffffff
+            '(range "ab") '(range "\0\xff") '(range "\x80\xff") '(range "\0a") '(range "09" "az") '(range "aa")
+            '(set "") '(set "a") '(set "ab") '(set "b1") '(set " \n1") '(set "\xffa") '(set "\0\xff") '(set "\xf0\xff")
+            '(set "a\xe0") '(set " _") '(set " `") '(range "\0`" "b\xff") :d :a :w :s :S :h '(??)]
+  (check-peg rule ;peg-texts)
+  (check-peg ~(any ,rule) ;peg-texts)
+  (check-peg ~(some ,rule) ;peg-texts)
+  (check-peg ~(<- (some (* ,rule 1))) ;peg-texts)
+  (check-peg ~(* (if ,rule 1) (<- (if-not ,rule 1))) ;peg-texts)
+  (check-peg ~(* (not ,rule) (<- 1)) ;peg-texts)
+  (check-peg ~(* (<- (to ,rule)) ($)) ;peg-texts)
+  (check-peg ~(* (<- (thru ,rule)) ($)) ;peg-texts)
+  (check-peg ~(* (look 1 ,rule) (<- 1)) ;peg-texts)
+  (check-peg ~(* 1 (look -1 ,rule) ($)) ;peg-texts))
+(each n [;(range 1 18) 23 24 31 63 64 65 72]
+  (def text (string/slice (string/repeat "0123456789abcdef" 6) 0 n))
+  (check-peg text text (string text "x") (string/slice text 0 -2))
+  (loop [i :in [0 (div n 2) (dec n)]]
+    (def other (buffer text))
+    (put other i 0xff)
+    (check-peg text (string other))))
+
+# Rules made of others, with captures that have to go away again
+(def peg-parts ['(* (<- "a") "b") '(<- 1) '(+ (* (<- "a") (<- "a")) (<- "b")) '(any (* (<- "a") (? "b"))) '(* ($) "a" ($)) '(constant 7)])
+(each a peg-parts
+  (loop [form :in ['(* A (<- 1)) '(+ A (<- 1)) '(+ (* A "1") (* A "b") ($)) '(any A) '(some A) '(? A) '(between 2 3 A) '(between 1 1 A)
+                   '(between 0 0 A) '(between 1 0 A) '(between 3 2 A) '(at-least 2 A) '(at-most 2 A) '(any (+ (* A "b") A 1))
+                   '(* (if A (<- 1)) ($)) '(* (if-not A (<- 1)) ($)) '(+ (if A 1) ($)) '(+ (if-not A 1) ($)) '(+ (not A) ($)) '(* (not A) ($)) '(* (not (not A)) ($)) '(* (look 1 A) ($)) '(* (look 9 A) ($))
+                   '(* 1 (look -1 A) ($)) '(* 1 (look -2 A) ($))
+                   '(* (to A) ($)) '(* (thru A) ($)) '(* (to (* A -1)) ($)) '(* (thru (* A -1)) ($)) '(* A (drop A) ($)) '(* A (only-tags A) ($))
+                   '(<- A) '(% A) '(* "a" (% (any (+ A (<- 1))))) '(% (* (<- "a") (% A) (group A) (<- (% A :t)))) '(group A) '(group (any A))
+                   '(% (* (<- 1) (/ A "x") (/ A 5))) '(+ (% (* A "1")) (* A ($))) '(% (+ (* (<- 1) (group (* A "1"))) (<- 1)))
+                   '(nth 0 A) '(nth 1 A) '(nth 1 (any A)) '(+ (nth 1 A) ($)) '(/ A 3) '(/ A {"a" 1}) '(/ A @{"b" 1}) '(/ A type)
+                   '(cmt A nil?) '(+ (cmt (* A 1) nil?) ($)) '(cms A array) '(cmt A type) '(number A) '(* (number (some (+ A 1)) 16) ($)) '(+ (number (* A 1)) ($))
+                   '(error A) '(* (<- 1) (error (* A "b"))) '(+ (error (* A "1")) ($)) '(error (drop A))
+                   '(sub A (* A -1)) '(sub (to -1) (any (+ A 1))) '(til "b" A) '(til A (any 1)) '(split "b" (any A)) '(split A (<- (any 1)))
+                   '(lenprefix (/ A 2) A) '(lenprefix ($) A)]]
+    (def prepared (postwalk |(case $ 'A a 'type type 'array array 'nil? nil? $) form))
+    (check-peg prepared ;peg-texts)))
+(check-peg ~(any (/ (<- 1) ,(fn [x] (string x x)))) ;peg-texts)
+(check-peg ~(any (cmt (<- 1) ,(fn [x] (if (= x "b") nil [x])))) ;peg-texts)
+(check-peg ~(any (cms (<- 1) ,(fn [x] [x x]))) ;peg-texts)
+(check-peg ~(any (/ (<- 1) ,(fn [x] (if (= x "b") (error "b is not allowed") x)))) ;peg-texts)
+(check-peg ~(* (argument 0) (argument 1) (argument 2) (any (* (line) (column) 1))) ;peg-texts)
+(check-peg ~(* (int 1) (uint-be 2) (? (int-be 7))) "abcdefghijkl" "a" "ab" "\xff\xff\xff\xff")
+
+# Tags
+(each grammar ['(* (<- 1 :x) (any (+ (backmatch :x) (* (<- 1 :x) (backref :x)))))
+               '(+ (* (<- 1 :x) (<- 1 :y) "b") (* (<- 1 :y) (? (backref :x)) (backref :y)))
+               '(any (+ (* (<- "a" :x) "1") (* (<- 1 :y) (? (backref :x)))))
+               '(* (<- 1 :x) (unref (* (<- 1 :x) (<- (? 1) :y)) :x) (? (backref :x)) (? (backref :y)))
+               '(* (<- 1 :x) (unref (<- 1 :x)) (backref :x))
+               '(* (only-tags (<- 1 :x)) (drop (<- 1 :x)) (backref :x))
+               '(% (* (<- 1 :x) (any (+ (backmatch :x) (<- 1))) (backref :x)))
+               '(* (% (* (<- 1) (constant "-")) :x) (? (backref :x :y)) (backref :y))
+               '(* (not (<- "b" :x)) (if (<- 1 :y) 1) (to (* (<- 1 :x) -1)) (? (backref :x)) (backref :y))]
+  (check-peg grammar ;peg-texts))
+
+# Rules that use each other
+(check-peg '{:main (* "(" (any (+ :main "x")) ")")} "()" "(x(x)x)" "((x)" "(((())))x")
+(check-peg '{:main (+ (* :pair -1) (* 1 :main)) :pair (* :item (? :item)) :item (<- (+ "a" (* "b" :item)))} ;peg-texts "11bbab")
+(check-peg '{:main (% :item) :item (* (<- 1) (? (% :item)))} ;peg-texts)
+(check-peg '{:main (split "b" :part) :part (* (<- (any "a")) (? (sub 1 :main)))} ;peg-texts)
+(def nested (reduce (fn [rule i] (case (% i 3) 0 ~(* ,rule (any "1")) 1 ~(+ (* ,rule "b") (<- ,rule)) ~(group ,rule))) '(<- 1) (range 24)))
+(check-peg nested "a" "ab" "abb" "a1b1b" "")
+
+# Depth, which rules at the end of others do not use
+(def parens '{:main (* "(" (any :main) ")")})
+(each n [100 340 341 342 343 509 510 511 512 513 1000 1100]
+  (check-peg parens (string (string/repeat "(" n) (string/repeat ")" n)))
+  (check-peg '{:main (+ (* "a" :main "b") "")} (string (string/repeat "a" n) (string/repeat "b" n))))
+(check-peg '{:main (+ -1 (* 1 :main))} (string/repeat "x" 30000))
+# More often than the depth, so that it has to be the same again after each rule
+(check-peg '(any (* (sub "a" 1) "b")) (string/repeat "ab" 1100))
+(check-peg '(split "b" (* (sub "a" 1) (? 1))) (string (string/repeat "ab" 1100) "a"))
+(check-peg '{:main (% (+ -1 (* (<- 1) :main)))} (string/repeat "x" 1000) (string/repeat "x" 1030))
+(check-peg '{:main (% (% (+ -1 (* (<- 1) :other)))) :other (% :main)} (string/repeat "x" 100))
+
+# Many patterns, whose code is freed
+(repeat 200 (codegen/compile (peg/compile '(<- (some :d)))))
+(gccollect)
+
+# A pattern can be in use while its functions match with it
+(var reentrant nil)
+(defn match-inside [x] (peg/match reentrant (string/slice x 1 -2)))
+(set reentrant (codegen/compile (peg/compile ~(any (+ (/ (<- (* "(" (to ")") ")")) ,match-inside) (<- 1))))))
+(assert (deep= @["a" @["b" "c"] "d"] (peg/match reentrant "a(bc)d")) "reentrant pattern")
+
+# Automatic compilation
+(codegen/auto true)
+(def seldom (peg/compile '(* (<- "ab") "c")))
+(peg/match seldom "abc")
+(assert (nil? (codegen/code seldom)) "pattern used once")
+(def often (peg/compile '(* (<- "ab") "c")))
+(repeat 1000 (assert (deep= @["ab"] (peg/match often "abc")) "pattern used often"))
+(assert (string? (codegen/code often)) "code of pattern used often")
+(assert (deep= @[10000] (peg/match '(* (any "a") ($)) (string/repeat "a" 10000))) "long text")
+(codegen/auto false)
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])

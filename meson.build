@@ -130,7 +130,9 @@ core_headers = [
   'src/core/regalloc.h',
   'src/core/compile.h',
   'src/core/emit.h',
-  'src/core/symcache.h'
+  'src/core/symcache.h',
+  'src/core/codegen.h',
+  'src/core/peg.h'
 ]
 
 core_src = [

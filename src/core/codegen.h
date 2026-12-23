@@ -56,6 +56,15 @@ struct JanetMachineCode {
     uint32_t offsets[];
 };
 
+/* Machine code for one pattern. entries[i] is the address, relative to code, of the
+ * procedure for the rule at bytecode[i] if it has its own. */
+struct JanetPegCode {
+    uint8_t *code;
+    size_t size;
+    size_t mapped_size;
+    uint32_t entries[];
+};
+
 /* Bring a funcdef and all of its nested funcdefs to machine code. Returns 0 if
  * any of them stays interpreted, which is always safe. */
 int janet_codegen_compile(JanetFuncDef *def);

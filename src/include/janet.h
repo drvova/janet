@@ -500,6 +500,7 @@ typedef struct JanetAbstractHead JanetAbstractHead;
 /* Other structs */
 typedef struct JanetFuncDef JanetFuncDef;
 typedef struct JanetMachineCode JanetMachineCode;
+typedef struct JanetPegCode JanetPegCode;
 typedef struct JanetFuncEnv JanetFuncEnv;
 typedef struct JanetKV JanetKV;
 typedef struct JanetStackFrame JanetStackFrame;
@@ -2415,6 +2416,8 @@ typedef struct {
     size_t bytecode_len;
     uint32_t num_constants;
     int has_backref;
+    uint32_t interpreted; /* Bytes that were matched without machine code, to decide when to compile */
+    JanetPegCode *machine_code; /* NULL if only interpreted */
 } JanetPeg;
 
 #endif

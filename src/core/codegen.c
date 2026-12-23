@@ -27,6 +27,7 @@
 #include "compile.h"
 #include "fiber.h"
 #include "gc.h"
+#include "peg.h"
 #include "state.h"
 #include "util.h"
 #endif
@@ -6170,6 +6171,1004 @@ JanetFuncDef *janet_codegen_next_target(const JanetFuncDef *def, int32_t *positi
     return NULL;
 }
 
+#ifdef JANET_PEG
+
+/*
+ * Patterns
+ *
+ * A pattern becomes a set of procedures, one for every rule that is used more than
+ * once, and all other rules are a part of the rule that uses them. As every cycle has
+ * a rule with two uses, this always ends. Code for a rule goes on with the next one
+ * after a match, and jumps to where its user wants it to go otherwise. What has to be
+ * restored then is in the frame of the procedure, at a position known in advance.
+ *
+ * Procedures get the text in CG_PEG_TEXT and advance it. They set the carry flag if
+ * there is no match, and the text can be anything then.
+ *
+ * Depth is not checked for each rule. If the depth that a procedure could need
+ * is not left, the interpreter evaluates that rule, and fails exactly when it has to.
+ */
+
+/* Fixed registers, all of them callee saved */
+#define CG_PEG_STATE RBX
+#define CG_PEG_TEXT R12
+#define CG_PEG_END R13      /* text_end, which only the interpreter changes */
+#define CG_PEG_CAPTURES R14
+#define CG_PEG_DEPTH R15    /* state->depth is not up to date */
+
+#define CG_PEG_FIELD(field) CG_FIELD(PegState, field)
+
+/* What is known about a rule. The first three say what is possible, and can only be missing
+ * if it is not. */
+#define CG_PEG_HAS_CAPTURES 1   /* Adds captures, maybe also without a match */
+#define CG_PEG_MATCHES_EMPTY 2  /* Matches without advancing the text */
+#define CG_PEG_MOVES_TEXT 4     /* Leaves another text when there is no match */
+#define CG_PEG_IS_USED 8
+#define CG_PEG_IS_PROCEDURE 16
+
+/* The most rules that are a part of each other within a procedure. This also limits the
+ * size of its frame, and of the frame of the compiler. */
+#define CG_PEG_NESTING 16
+/* The longest literal that is not left to memcmp */
+#define CG_PEG_LITERAL 64
+/* Rules that need more passes to find out what is known about them are not compiled */
+#define CG_PEG_PASSES 32
+
+/* Jumps with the same target that is not known yet. Contains the position of the last
+ * jump, whose displacement is the position of the one before, up to 0. */
+typedef uint32_t PegJumps;
+
+typedef struct {
+    Codegen c;
+    const JanetPeg *peg;
+    uint8_t *flags;      /* Per index of the bytecode */
+    uint32_t *entries;
+    uint32_t *procedures; /* Indexes of procedures, to be emitted in this order */
+    size_t procedure_count;
+    size_t procedure_capacity;
+    size_t interpret;    /* Offset of the code that leaves the rule in RSI to the interpreter */
+    int accumulates;     /* If the mode is ever PEG_MODE_ACCUMULATE */
+
+    /* Current procedure. Emitting it for the first time shows what it needs. */
+    int32_t frame_size;
+    int32_t slot_count;
+    int has_calls;
+    int needed_depth;
+} PegCodegen;
+
+/* Where in a procedure a rule is */
+typedef struct {
+    int nesting;
+    int depth;  /* How far down1 has got since the start of the procedure */
+    int slot;   /* First free slot of the frame */
+    int is_last; /* If the procedure ends after the rule, with or without a match */
+} PegPlace;
+
+static void cg_peg_jump(Codegen *c, Cond cc, PegJumps *jumps) {
+    uint32_t position = (uint32_t) cg_jump_start(c, cc);
+    memcpy(c->code + position, jumps, 4);
+    *jumps = position;
+}
+
+static void cg_peg_land(Codegen *c, PegJumps *jumps) {
+    while (*jumps) {
+        uint32_t position = *jumps;
+        memcpy(jumps, c->code + position, 4);
+        cg_jump_here(c, position);
+    }
+}
+
+/* The number of words of a rule, or 0 if it is not known. Its rules are at rule[first] and
+ * the following. */
+static uint32_t cg_peg_layout(const uint32_t *rule, uint32_t *first, uint32_t *count) {
+    *first = 1;
+    *count = 0;
+    switch (*rule) {
+        case RULE_DEBUG:
+            return 1;
+        case RULE_LITERAL:
+            return 2 + ((rule[1] + 3) >> 2);
+        case RULE_NCHAR:
+        case RULE_NOTNCHAR:
+        case RULE_RANGE:
+        case RULE_POSITION:
+        case RULE_LINE:
+        case RULE_COLUMN:
+        case RULE_BACKMATCH:
+            return 2;
+        case RULE_SET:
+            return 9;
+        case RULE_ARGUMENT:
+        case RULE_GETTAG:
+        case RULE_CONSTANT:
+        case RULE_READINT:
+            return 3;
+        case RULE_LOOK:
+            *first = 2;
+            *count = 1;
+            return 3;
+        case RULE_CHOICE:
+        case RULE_SEQUENCE:
+            *first = 2;
+            *count = rule[1];
+            return 2 + rule[1];
+        case RULE_IF:
+        case RULE_IFNOT:
+        case RULE_LENPREFIX:
+        case RULE_SUB:
+        case RULE_TIL:
+        case RULE_SPLIT:
+            *count = 2;
+            return 3;
+        case RULE_BETWEEN:
+            *first = 3;
+            *count = 1;
+            return 4;
+        case RULE_NTH:
+            *first = 2;
+            *count = 1;
+            return 4;
+        case RULE_CAPTURE_NUM:
+        case RULE_REPLACE:
+        case RULE_MATCHTIME:
+        case RULE_MATCHSPLICE:
+            *count = 1;
+            return 4;
+        case RULE_ACCUMULATE:
+        case RULE_GROUP:
+        case RULE_CAPTURE:
+        case RULE_UNREF:
+            *count = 1;
+            return 3;
+        case RULE_ERROR:
+        case RULE_DROP:
+        case RULE_ONLY_TAGS:
+        case RULE_NOT:
+        case RULE_TO:
+        case RULE_THRU:
+            *count = 1;
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+/* Rules that only look at the next bytes, and need no more than a few instructions */
+static int cg_peg_is_simple(const uint32_t *rule) {
+    switch (*rule) {
+        case RULE_SET:
+        case RULE_RANGE:
+            return 1;
+        case RULE_NCHAR:
+        case RULE_NOTNCHAR:
+            return rule[1] <= INT32_MAX;
+        case RULE_LITERAL:
+            return rule[1] <= CG_PEG_LITERAL;
+        default:
+            return 0;
+    }
+}
+
+/* Rules that are better repeated than called */
+static int cg_peg_is_small(const PegCodegen *p, const uint32_t *rule) {
+    return cg_peg_is_simple(rule) ||
+           (*rule == RULE_BETWEEN && cg_peg_is_simple(p->peg->bytecode + rule[3]));
+}
+
+/* What is known about a rule, given what is known about the rules in it so far */
+static int cg_peg_properties(const PegCodegen *p, const uint32_t *rule) {
+    uint32_t first, count;
+    cg_peg_layout(rule, &first, &count);
+    int any = 0;
+    int all = ~0;
+    for (uint32_t i = 0; i < count; i++) {
+        any |= p->flags[rule[first + i]];
+        all &= p->flags[rule[first + i]];
+    }
+    int last = count ? p->flags[rule[first + count - 1]] : 0;
+    int captures = any & CG_PEG_HAS_CAPTURES;
+    int first_moves = count && !cg_peg_is_simple(p->peg->bytecode + rule[first]) ? CG_PEG_MOVES_TEXT : 0;
+    switch (*rule) {
+        case RULE_LITERAL:
+        case RULE_NCHAR:
+            return rule[1] ? 0 : CG_PEG_MATCHES_EMPTY;
+        case RULE_RANGE:
+        case RULE_SET:
+            return 0;
+        case RULE_NOTNCHAR:
+        case RULE_BACKMATCH:
+        case RULE_DEBUG:
+            return CG_PEG_MATCHES_EMPTY;
+        case RULE_GETTAG:
+        case RULE_POSITION:
+        case RULE_LINE:
+        case RULE_COLUMN:
+        case RULE_ARGUMENT:
+        case RULE_CONSTANT:
+        case RULE_READINT:
+            return CG_PEG_HAS_CAPTURES | CG_PEG_MATCHES_EMPTY;
+        case RULE_CHOICE:
+            return captures | (any & CG_PEG_MATCHES_EMPTY) | (last & CG_PEG_MOVES_TEXT);
+        case RULE_SEQUENCE:
+            return captures | (all & CG_PEG_MATCHES_EMPTY) | (count > 1 ? CG_PEG_MOVES_TEXT : last);
+        case RULE_IF:
+        case RULE_IFNOT:
+            return captures | first_moves | (last & ~CG_PEG_HAS_CAPTURES);
+        case RULE_NOT:
+            return captures | first_moves | CG_PEG_MATCHES_EMPTY;
+        case RULE_BETWEEN:
+            return captures | (rule[1] ? last | CG_PEG_MOVES_TEXT : CG_PEG_MATCHES_EMPTY);
+        case RULE_LOOK:
+        case RULE_TO:
+            return captures | CG_PEG_MATCHES_EMPTY | CG_PEG_MOVES_TEXT;
+        case RULE_THRU:
+            return last | CG_PEG_MOVES_TEXT;
+        case RULE_ERROR:
+        case RULE_DROP:
+        case RULE_ONLY_TAGS:
+        case RULE_UNREF:
+            return last;
+        case RULE_CAPTURE:
+        case RULE_ACCUMULATE:
+        case RULE_GROUP:
+        case RULE_REPLACE:
+            return last | CG_PEG_HAS_CAPTURES;
+        case RULE_CAPTURE_NUM:
+        case RULE_NTH:
+        case RULE_MATCHTIME:
+        case RULE_MATCHSPLICE:
+            return last | CG_PEG_HAS_CAPTURES | CG_PEG_MOVES_TEXT;
+        default: /* The interpreter evaluates it */
+            return captures | CG_PEG_MATCHES_EMPTY;
+    }
+}
+
+/* Find out about all rules. Returns 0 if that takes too long. */
+static int cg_peg_analyze(PegCodegen *p) {
+    const JanetPeg *peg = p->peg;
+    uint32_t first, count, size;
+    for (size_t i = 0; i < peg->bytecode_len; i += size) {
+        const uint32_t *rule = peg->bytecode + i;
+        size = cg_peg_layout(rule, &first, &count);
+        if (!size) return 0;
+        if (*rule == RULE_ACCUMULATE) p->accumulates = 1;
+        for (uint32_t j = first; j < first + count; j++) {
+            uint8_t *flags = p->flags + rule[j];
+            if ((*flags & CG_PEG_IS_USED) && !cg_peg_is_small(p, peg->bytecode + rule[j]))
+                *flags |= CG_PEG_IS_PROCEDURE;
+            *flags |= CG_PEG_IS_USED;
+        }
+    }
+    p->flags[0] |= CG_PEG_IS_PROCEDURE;
+    for (int pass = 0; pass < CG_PEG_PASSES; pass++) {
+        int changed = 0;
+        for (size_t i = 0; i < peg->bytecode_len; i += size) {
+            const uint32_t *rule = peg->bytecode + i;
+            size = cg_peg_layout(rule, &first, &count);
+            int flags = p->flags[i] | cg_peg_properties(p, rule);
+            changed |= flags != p->flags[i];
+            p->flags[i] = (uint8_t) flags;
+        }
+        if (!changed) return 1;
+    }
+    return 0;
+}
+
+/* Make sure that a rule can be called */
+static void cg_peg_need_procedure(PegCodegen *p, uint32_t index) {
+    if (p->entries[index] != CG_NO_OFFSET) return;
+    p->entries[index] = 0; /* Until it is emitted */
+    p->flags[index] |= CG_PEG_IS_PROCEDURE;
+    p->procedures = cg_grow(p->procedures, &p->procedure_capacity, p->procedure_count + 1, sizeof(uint32_t));
+    p->procedures[p->procedure_count++] = index;
+}
+
+static int32_t cg_peg_slot(PegCodegen *p, int slot) {
+    if (slot >= p->slot_count) p->slot_count = slot + 1;
+    return 8 * slot;
+}
+
+static void cg_peg_save_text(PegCodegen *p, int slot) {
+    cg_op_rm(&p->c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RSP, cg_peg_slot(p, slot));
+}
+
+static void cg_peg_restore_text(PegCodegen *p, int slot) {
+    cg_op_rm(&p->c, CG_W | CG_MOV_LOAD, CG_PEG_TEXT, RSP, cg_peg_slot(p, slot));
+}
+
+/* Slots for a CapState, followed by the mode */
+#define CG_PEG_CAPSTATE_SLOTS 2
+#define CG_PEG_MODE_OFFSET 12
+
+static void cg_peg_save_captures(PegCodegen *p, int slot) {
+    Codegen *c = &p->c;
+    int32_t disp = cg_peg_slot(p, slot);
+    cg_op_rm(c, CG_MOV_LOAD, RAX, CG_PEG_CAPTURES, CG_FIELD(JanetArray, count));
+    cg_op_rm(c, CG_MOV_STORE, RAX, RSP, disp + CG_FIELD(CapState, cap));
+    if (p->peg->has_backref) {
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_PEG_STATE, CG_PEG_FIELD(tagged_captures));
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetArray, count));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RSP, disp + CG_FIELD(CapState, tcap));
+    }
+    if (p->accumulates) {
+        disp = cg_peg_slot(p, slot + 1) - 8;
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, CG_PEG_STATE, CG_PEG_FIELD(scratch));
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RAX, CG_FIELD(JanetBuffer, count));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RSP, disp + CG_FIELD(CapState, scratch));
+    }
+}
+
+static void cg_peg_restore_captures(PegCodegen *p, int slot, int keep_tags) {
+    Codegen *c = &p->c;
+    int32_t disp = cg_peg_slot(p, slot);
+    cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, disp + CG_FIELD(CapState, cap));
+    cg_op_rm(c, CG_MOV_STORE, RAX, CG_PEG_CAPTURES, CG_FIELD(JanetArray, count));
+    if (p->peg->has_backref && !keep_tags) {
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, disp + CG_FIELD(CapState, tcap));
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_PEG_STATE, CG_PEG_FIELD(tagged_captures));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RCX, CG_FIELD(JanetArray, count));
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_PEG_STATE, CG_PEG_FIELD(tags));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RCX, CG_FIELD(JanetBuffer, count));
+    }
+    if (p->accumulates) {
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, disp + CG_FIELD(CapState, scratch));
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_PEG_STATE, CG_PEG_FIELD(scratch));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RCX, CG_FIELD(JanetBuffer, count));
+    }
+}
+
+static void cg_peg_call_offset(PegCodegen *p, int opcode, size_t target) {
+    cg_emit1(&p->c, opcode);
+    cg_emit4(&p->c, 0);
+    cg_jump_patch(&p->c, p->c.count - 4, target);
+}
+#define CG_PEG_CALL 0xE8
+#define CG_PEG_JMP 0xE9
+
+/* Load the address of a rule, or of a part of it. It stays where it is as long as the code. */
+static void cg_peg_load_rule(PegCodegen *p, Reg reg, const uint32_t *rule) {
+    cg_mov_imm64(&p->c, reg, (uint64_t)(uintptr_t) rule);
+}
+
+/* Let the interpreter evaluate a rule. The rules in it become procedures. */
+static void cg_peg_interpret(PegCodegen *p, const uint32_t *rule, PegJumps *fail, PegPlace place) {
+    uint32_t first, count;
+    cg_peg_layout(rule, &first, &count);
+    for (uint32_t i = first; i < first + count; i++) cg_peg_need_procedure(p, rule[i]);
+    p->has_calls = 1;
+    if (count && place.depth) {
+        cg_op_rr(&p->c, CG_ALU_IMM8, CG_ALU_IMM_SUB, CG_PEG_DEPTH);
+        cg_emit1(&p->c, place.depth);
+    }
+    cg_peg_load_rule(p, RSI, rule);
+    cg_peg_call_offset(p, CG_PEG_CALL, p->interpret);
+    if (count && place.depth) cg_op_rm(&p->c, CG_LEA, CG_PEG_DEPTH, CG_PEG_DEPTH, place.depth);
+    cg_peg_jump(&p->c, CC_B, fail);
+}
+
+/* Call the procedure of a rule, or leave the current one to it. The latter is needed as a rule
+ * at the end of another takes no depth, and so can repeat without any limit. */
+static void cg_peg_call(PegCodegen *p, uint32_t index, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    cg_peg_need_procedure(p, index);
+    if (place.is_last) {
+        if (p->frame_size) cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, p->frame_size);
+        cg_emit1(c, CG_PEG_JMP);
+    } else {
+        p->has_calls = 1;
+        if (place.depth) {
+            cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, CG_PEG_DEPTH);
+            cg_emit1(c, place.depth);
+        }
+        cg_emit1(c, CG_PEG_CALL);
+    }
+    cg_emit4(c, 0);
+    c->fixups = cg_grow(c->fixups, &c->fixup_capacity, c->fixup_count + 1, sizeof(Fixup));
+    Fixup *fixup = c->fixups + c->fixup_count++;
+    fixup->position = (uint32_t) c->count - 4;
+    fixup->pc = (int32_t) index;
+    fixup->target = TO_INSTRUCTION;
+    if (!place.is_last) {
+        if (place.depth) cg_op_rm(c, CG_LEA, CG_PEG_DEPTH, CG_PEG_DEPTH, place.depth);
+        cg_peg_jump(c, CC_B, fail);
+    }
+}
+
+/* Jump unless there are n more bytes */
+static void cg_peg_check_length(PegCodegen *p, uint32_t n, PegJumps *fail) {
+    Codegen *c = &p->c;
+    if (n == 1) {
+        cg_op_rr(c, CG_W | CG_CMP, CG_PEG_END, CG_PEG_TEXT);
+        cg_peg_jump(c, CC_AE, fail);
+    } else {
+        cg_op_rm(c, CG_W | CG_LEA, RAX, CG_PEG_TEXT, (int32_t) n);
+        cg_op_rr(c, CG_W | CG_CMP, CG_PEG_END, RAX);
+        cg_peg_jump(c, CC_A, fail);
+    }
+}
+
+static void cg_peg_compare_byte(PegCodegen *p, int32_t disp, int byte, PegJumps *fail) {
+    cg_op_rm(&p->c, 0x80, CG_ALU_IMM_CMP, CG_PEG_TEXT, disp);
+    cg_emit1(&p->c, byte);
+    cg_peg_jump(&p->c, CC_NE, fail);
+}
+
+/* Jump unless the next byte, which exists, is in a set */
+static void cg_peg_check_set(PegCodegen *p, const uint32_t *set, PegJumps *fail) {
+    Codegen *c = &p->c;
+    int lowest = 0;
+    int highest = 255;
+    int size = 0;
+#define CG_PEG_IN_SET(i) ((set[(i) >> 5] >> ((i) & 31)) & 1)
+    for (int i = 0; i < 256; i++) size += CG_PEG_IN_SET(i);
+    if (size == 256) return;
+    if (size == 0) {
+        cg_peg_jump(c, CC_ALWAYS, fail);
+        return;
+    }
+    while (!CG_PEG_IN_SET(lowest)) lowest++;
+    while (!CG_PEG_IN_SET(highest)) highest--;
+    if (lowest == highest) {
+        cg_peg_compare_byte(p, 0, lowest, fail);
+        return;
+    }
+    cg_op_rm(c, CG_MOVZX_LOAD8, RAX, CG_PEG_TEXT, 0);
+    int span = highest - lowest;
+    if (size == span + 1 || span < 64) {
+        if (lowest) {
+            cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_SUB, RAX);
+            cg_emit4(c, lowest);
+        }
+        if (highest < 255) {
+            cg_cmp_imm(c, RAX, size == span + 1 ? span : 63);
+            cg_peg_jump(c, CC_A, fail);
+        } else if (lowest) {
+            /* Lower bytes have wrapped around */
+            cg_peg_jump(c, CC_B, fail);
+        }
+        if (size == span + 1) return;
+        uint64_t bits = 0;
+        for (int i = lowest; i <= highest; i++) bits |= (uint64_t) CG_PEG_IN_SET(i) << (i - lowest);
+        cg_mov_imm64(c, RCX, bits);
+        cg_op_rr(c, CG_W | CG_BT, RAX, RCX);
+    } else {
+        cg_op_rr(c, CG_MOV_STORE, RAX, RCX);
+        cg_shift_imm(c, 0, CG_SHIFT_SHR, RCX, 5);
+        cg_peg_load_rule(p, RDX, set);
+        cg_op_rx(c, CG_MOV_LOAD, RCX, RDX, RCX, 2);
+        cg_op_rr(c, CG_BT, RAX, RCX); /* Uses the lowest bits of RAX */
+    }
+#undef CG_PEG_IN_SET
+    cg_peg_jump(c, CC_AE, fail);
+}
+
+/* Returns by how much the text advances. The code does not do that itself. */
+static int32_t cg_peg_simple(PegCodegen *p, const uint32_t *rule, PegJumps *fail) {
+    Codegen *c = &p->c;
+    switch (*rule) {
+        default:
+            return 0;
+        case RULE_NCHAR:
+            cg_peg_check_length(p, rule[1], fail);
+            return (int32_t) rule[1];
+        case RULE_NOTNCHAR:
+            cg_op_rm(c, CG_W | CG_LEA, RAX, CG_PEG_TEXT, (int32_t) rule[1]);
+            cg_op_rr(c, CG_W | CG_CMP, CG_PEG_END, RAX);
+            cg_peg_jump(c, CC_BE, fail);
+            return 0;
+        case RULE_RANGE: {
+            uint32_t set[8] = {0};
+            int highest = (rule[1] >> 16) & 0xFF;
+            for (int i = rule[1] & 0xFF; i <= highest; i++) set[i >> 5] |= (uint32_t) 1 << (i & 31);
+            cg_peg_check_length(p, 1, fail);
+            cg_peg_check_set(p, set, fail);
+            return 1;
+        }
+        case RULE_SET:
+            cg_peg_check_length(p, 1, fail);
+            cg_peg_check_set(p, rule + 1, fail);
+            return 1;
+        case RULE_LITERAL: {
+            int32_t length = (int32_t) rule[1];
+            const uint8_t *bytes = (const uint8_t *)(rule + 2);
+            cg_peg_check_length(p, rule[1], fail);
+            int32_t i = 0;
+            for (; length - i >= 8; i += 8) {
+                uint64_t word;
+                memcpy(&word, bytes + i, 8);
+                cg_mov_imm64(c, RAX, word);
+                cg_op_rm(c, CG_W | CG_CMP, RAX, CG_PEG_TEXT, i);
+                cg_peg_jump(c, CC_NE, fail);
+            }
+            if (length - i >= 4) {
+                int32_t word;
+                memcpy(&word, bytes + i, 4);
+                cg_cmp_mem_imm(c, CG_PEG_TEXT, i, word);
+                cg_peg_jump(c, CC_NE, fail);
+                i += 4;
+            }
+            for (; i < length; i++) cg_peg_compare_byte(p, i, bytes[i], fail);
+            return length;
+        }
+    }
+}
+
+static void cg_peg_advance(PegCodegen *p, int32_t n) {
+    if (n) cg_op_rm(&p->c, CG_W | CG_LEA, CG_PEG_TEXT, CG_PEG_TEXT, n);
+}
+
+/* The place of a rule in another one that calls down1 for it */
+static PegPlace cg_peg_inside(PegCodegen *p, PegPlace place, int slots) {
+    place.nesting++;
+    place.depth++;
+    place.slot += slots;
+    place.is_last = 0;
+    if (place.depth > p->needed_depth) p->needed_depth = place.depth;
+    return place;
+}
+
+static void cg_peg_rule(PegCodegen *p, uint32_t index, PegJumps *fail, PegPlace place);
+
+/* Go on if a rule does not match, with the text and captures from before */
+static void cg_peg_not(PegCodegen *p, uint32_t index, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    const uint32_t *rule = p->peg->bytecode + index;
+    int flags = p->flags[index];
+    PegJumps differs = 0;
+    PegPlace inside = cg_peg_inside(p, place, 1 + CG_PEG_CAPSTATE_SLOTS);
+    if (cg_peg_is_simple(rule)) {
+        cg_peg_simple(p, rule, &differs);
+        if (differs == c->count - 4 && c->code[c->count - 6] == 0x0F) {
+            /* Turn the final jump around instead of jumping over another */
+            uint32_t position = differs;
+            memcpy(&differs, c->code + position, 4);
+            memcpy(c->code + position, fail, 4);
+            c->code[position - 1] ^= 1;
+            *fail = position;
+        } else {
+            cg_peg_jump(c, CC_ALWAYS, fail);
+        }
+        cg_peg_land(c, &differs);
+        return;
+    }
+    if (flags & CG_PEG_MOVES_TEXT) cg_peg_save_text(p, place.slot);
+    if (flags & CG_PEG_HAS_CAPTURES) cg_peg_save_captures(p, place.slot + 1);
+    cg_peg_rule(p, index, &differs, inside);
+    cg_peg_jump(c, CC_ALWAYS, fail);
+    cg_peg_land(c, &differs);
+    if (flags & CG_PEG_MOVES_TEXT) cg_peg_restore_text(p, place.slot);
+    if (flags & CG_PEG_HAS_CAPTURES) cg_peg_restore_captures(p, place.slot + 1, 0);
+}
+
+static void cg_peg_between(PegCodegen *p, const uint32_t *rule, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    uint32_t lo = rule[1];
+    uint32_t hi = rule[2];
+    const uint32_t *repeated = p->peg->bytecode + rule[3];
+    int flags = p->flags[rule[3]];
+    int may_stall = hi == UINT32_MAX && (flags & CG_PEG_MATCHES_EMPTY);
+    PegPlace inside = cg_peg_inside(p, place, 2 + CG_PEG_CAPSTATE_SLOTS);
+    if (hi == 0) {
+        if (lo) cg_peg_jump(c, CC_ALWAYS, fail);
+        return;
+    }
+    if (lo == 1 && hi == UINT32_MAX && !may_stall && cg_peg_is_simple(repeated)) {
+        cg_peg_advance(p, cg_peg_simple(p, repeated, fail));
+        lo = 0;
+    }
+    int counts = lo > 0 || (hi > 1 && hi < UINT32_MAX);
+    int32_t counter = counts ? cg_peg_slot(p, place.slot + 1) : 0;
+    PegJumps done = 0;
+    if (counts) {
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, RSP, counter);
+        cg_emit4(c, 0);
+    }
+    size_t start = c->count;
+    if (may_stall || (flags & CG_PEG_MOVES_TEXT)) cg_peg_save_text(p, place.slot);
+    if (flags & CG_PEG_HAS_CAPTURES) cg_peg_save_captures(p, place.slot + 2);
+    cg_peg_rule(p, rule[3], &done, inside);
+    if (may_stall) {
+        cg_op_rm(c, CG_W | CG_CMP_LOAD, CG_PEG_TEXT, RSP, cg_peg_slot(p, place.slot));
+        cg_peg_jump(c, CC_E, &done);
+    }
+    if (counts) {
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, RSP, counter);
+        if (hi < UINT32_MAX) cg_cmp_mem_imm(c, RSP, counter, (int32_t) hi);
+    }
+    PegJumps leave = 0;
+    if (hi == UINT32_MAX) {
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), start);
+    } else {
+        if (hi > 1) cg_jump_patch(c, cg_jump_start(c, CC_B), start);
+        if (lo > hi) cg_peg_jump(c, CC_ALWAYS, fail);
+        else if (flags & (CG_PEG_MOVES_TEXT | CG_PEG_HAS_CAPTURES)) cg_peg_jump(c, CC_ALWAYS, &leave);
+    }
+    cg_peg_land(c, &done);
+    if (flags & CG_PEG_MOVES_TEXT) cg_peg_restore_text(p, place.slot);
+    if (flags & CG_PEG_HAS_CAPTURES) cg_peg_restore_captures(p, place.slot + 2, 0);
+    if (lo) {
+        cg_cmp_mem_imm(c, RSP, counter, (int32_t) lo);
+        cg_peg_jump(c, CC_B, fail);
+    }
+    cg_peg_land(c, &leave);
+}
+
+/* Look for a rule at the current text and all later ones */
+static void cg_peg_search(PegCodegen *p, const uint32_t *rule, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    int flags = p->flags[rule[1]];
+    int is_to = *rule == RULE_TO;
+    const uint32_t *wanted = p->peg->bytecode + rule[1];
+    PegPlace inside = cg_peg_inside(p, place, 1 + CG_PEG_CAPSTATE_SLOTS);
+    PegJumps next = 0;
+    size_t start = c->count;
+    cg_op_rr(c, CG_W | CG_CMP, CG_PEG_END, CG_PEG_TEXT);
+    cg_peg_jump(c, CC_A, fail);
+    size_t retry;
+    if (cg_peg_is_simple(wanted)) {
+        int32_t length = cg_peg_simple(p, wanted, &next);
+        if (!is_to) cg_peg_advance(p, length);
+        retry = cg_jump_start(c, CC_ALWAYS);
+        cg_peg_land(c, &next);
+    } else {
+        int saves_text = is_to || (flags & CG_PEG_MOVES_TEXT);
+        if (saves_text) cg_peg_save_text(p, place.slot);
+        if (flags & CG_PEG_HAS_CAPTURES) cg_peg_save_captures(p, place.slot + 1);
+        cg_peg_rule(p, rule[1], &next, inside);
+        if (is_to) {
+            cg_peg_restore_text(p, place.slot);
+            if (flags & CG_PEG_HAS_CAPTURES) cg_peg_restore_captures(p, place.slot + 1, 0);
+        }
+        retry = cg_jump_start(c, CC_ALWAYS);
+        cg_peg_land(c, &next);
+        if (flags & CG_PEG_MOVES_TEXT) cg_peg_restore_text(p, place.slot);
+        if (flags & CG_PEG_HAS_CAPTURES) cg_peg_restore_captures(p, place.slot + 1, 0);
+    }
+    cg_peg_advance(p, 1);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), start);
+    cg_jump_here(c, retry);
+}
+
+/* Rules that do something with a match of another rule by a function in janet_peg_ends */
+static void cg_peg_capture(PegCodegen *p, const uint32_t *rule, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    int uses_state = *rule != RULE_CAPTURE && *rule != RULE_CAPTURE_NUM;
+    int sets_mode = uses_state && *rule != RULE_UNREF && p->accumulates;
+    int mode = *rule == RULE_ACCUMULATE ? PEG_MODE_ACCUMULATE : PEG_MODE_NORMAL;
+    uint32_t index = rule[*rule == RULE_NTH ? 2 : 1];
+    PegPlace inside = cg_peg_inside(p, place, 1 + CG_PEG_CAPSTATE_SLOTS);
+    int32_t state = 8 * (place.slot + 1);
+    PegJumps done = 0;
+    PegJumps differs = 0;
+    if (*rule == RULE_ACCUMULATE && !rule[2]) {
+        /* Already accumulating, where this is only the rule in it */
+        PegJumps accumulate = 0;
+        PegPlace same = place;
+        same.nesting++;
+        cg_cmp_mem_imm(c, CG_PEG_STATE, CG_PEG_FIELD(mode), PEG_MODE_ACCUMULATE);
+        cg_peg_jump(c, CC_NE, &accumulate);
+        cg_peg_call(p, index, fail, same);
+        cg_peg_jump(c, CC_ALWAYS, &done);
+        cg_peg_land(c, &accumulate);
+    }
+    cg_peg_save_text(p, place.slot);
+    if (uses_state) cg_peg_save_captures(p, place.slot + 1);
+    if (sets_mode) {
+        cg_op_rm(c, CG_MOV_LOAD, RAX, CG_PEG_STATE, CG_PEG_FIELD(mode));
+        cg_op_rm(c, CG_MOV_STORE, RAX, RSP, state + CG_PEG_MODE_OFFSET);
+        cg_op_rm(c, CG_MOV_STORE_IMM, 0, CG_PEG_STATE, CG_PEG_FIELD(mode));
+        cg_emit4(c, mode);
+    }
+    if (*rule == RULE_ACCUMULATE && !rule[2]) cg_peg_call(p, index, sets_mode ? &differs : fail, inside);
+    else cg_peg_rule(p, index, sets_mode ? &differs : fail, inside);
+    if (sets_mode) {
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, state + CG_PEG_MODE_OFFSET);
+        cg_op_rm(c, CG_MOV_STORE, RAX, CG_PEG_STATE, CG_PEG_FIELD(mode));
+    }
+    p->has_calls = 1;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_STATE, RDI);
+    cg_peg_load_rule(p, RSI, rule);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RSP, 8 * place.slot);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RCX);
+    if (uses_state) {
+        /* Without tags, their count is always 0. The scratch buffer does not change unless
+         * something accumulates. */
+        cg_op_rm(c, (p->peg->has_backref ? CG_W : 0) | CG_MOV_LOAD, R8, RSP, state);
+        if (p->accumulates) cg_op_rm(c, CG_MOV_LOAD, R9, RSP, state + CG_FIELD(CapState, scratch));
+        else {
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, CG_PEG_STATE, CG_PEG_FIELD(scratch));
+            cg_op_rm(c, CG_MOV_LOAD, R9, R9, CG_FIELD(JanetBuffer, count));
+        }
+    }
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_peg_ends[*rule]);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rr(c, CG_TEST, RAX, RAX);
+    cg_peg_jump(c, CC_E, fail);
+    if (differs) {
+        cg_peg_jump(c, CC_ALWAYS, &done);
+        cg_peg_land(c, &differs);
+        cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, state + CG_PEG_MODE_OFFSET);
+        cg_op_rm(c, CG_MOV_STORE, RAX, CG_PEG_STATE, CG_PEG_FIELD(mode));
+        cg_peg_jump(c, CC_ALWAYS, fail);
+    }
+    cg_peg_land(c, &done);
+}
+
+/* Emit a rule. Goes on after it with a match, and jumps to fail otherwise. */
+static void cg_peg_rule(PegCodegen *p, uint32_t index, PegJumps *fail, PegPlace place) {
+    Codegen *c = &p->c;
+    const uint32_t *bytecode = p->peg->bytecode;
+    const uint32_t *rule = bytecode + index;
+    if (cg_peg_is_simple(rule)) {
+        cg_peg_advance(p, cg_peg_simple(p, rule, fail));
+        return;
+    }
+    /* A procedure starts with a nesting of 0 */
+    if (place.nesting && ((p->flags[index] & CG_PEG_IS_PROCEDURE) || place.nesting > CG_PEG_NESTING)) {
+        cg_peg_call(p, index, fail, place);
+        return;
+    }
+    switch (*rule) {
+        default:
+            cg_peg_interpret(p, rule, fail, place);
+            return;
+        case RULE_CHOICE: {
+            uint32_t len = rule[1];
+            const uint32_t *args = rule + 2;
+            if (len == 0) {
+                cg_peg_jump(c, CC_ALWAYS, fail);
+                return;
+            }
+            PegPlace inside = cg_peg_inside(p, place, 1 + CG_PEG_CAPSTATE_SLOTS);
+            PegJumps done = 0;
+            int any = 0;
+            for (uint32_t i = 0; i < len - 1; i++) any |= p->flags[args[i]];
+            if (any & CG_PEG_MOVES_TEXT) cg_peg_save_text(p, place.slot);
+            if (any & CG_PEG_HAS_CAPTURES) cg_peg_save_captures(p, place.slot + 1);
+            for (uint32_t i = 0; i < len - 1; i++) {
+                PegJumps differs = 0;
+                cg_peg_rule(p, args[i], &differs, inside);
+                cg_peg_jump(c, CC_ALWAYS, &done);
+                cg_peg_land(c, &differs);
+                if (p->flags[args[i]] & CG_PEG_MOVES_TEXT) cg_peg_restore_text(p, place.slot);
+                if (p->flags[args[i]] & CG_PEG_HAS_CAPTURES) cg_peg_restore_captures(p, place.slot + 1, 0);
+            }
+            place.nesting++;
+            cg_peg_rule(p, args[len - 1], fail, place);
+            cg_peg_land(c, &done);
+            return;
+        }
+        case RULE_SEQUENCE: {
+            uint32_t len = rule[1];
+            const uint32_t *args = rule + 2;
+            if (len == 0) return;
+            PegPlace inside = cg_peg_inside(p, place, 0);
+            for (uint32_t i = 0; i < len - 1; i++) cg_peg_rule(p, args[i], fail, inside);
+            place.nesting++;
+            cg_peg_rule(p, args[len - 1], fail, place);
+            return;
+        }
+        case RULE_IF: {
+            PegPlace inside = cg_peg_inside(p, place, 1);
+            if (cg_peg_is_simple(bytecode + rule[1])) {
+                cg_peg_simple(p, bytecode + rule[1], fail);
+            } else {
+                cg_peg_save_text(p, place.slot);
+                cg_peg_rule(p, rule[1], fail, inside);
+                cg_peg_restore_text(p, place.slot);
+            }
+            place.nesting++;
+            cg_peg_rule(p, rule[2], fail, place);
+            return;
+        }
+        case RULE_IFNOT:
+            cg_peg_not(p, rule[1], fail, place);
+            place.nesting++;
+            cg_peg_rule(p, rule[2], fail, place);
+            return;
+        case RULE_NOT:
+            cg_peg_not(p, rule[1], fail, place);
+            return;
+        case RULE_LOOK: {
+            PegPlace inside = cg_peg_inside(p, place, 1);
+            cg_peg_save_text(p, place.slot);
+            cg_peg_advance(p, (int32_t) rule[1]);
+            cg_op_rm(c, CG_W | CG_CMP_LOAD, CG_PEG_TEXT, CG_PEG_STATE, CG_PEG_FIELD(text_start));
+            cg_peg_jump(c, CC_B, fail);
+            cg_op_rr(c, CG_W | CG_CMP, CG_PEG_END, CG_PEG_TEXT);
+            cg_peg_jump(c, CC_A, fail);
+            cg_peg_rule(p, rule[2], fail, inside);
+            cg_peg_restore_text(p, place.slot);
+            return;
+        }
+        case RULE_BETWEEN:
+            cg_peg_between(p, rule, fail, place);
+            return;
+        case RULE_TO:
+        case RULE_THRU:
+            cg_peg_search(p, rule, fail, place);
+            return;
+        case RULE_DROP:
+        case RULE_ONLY_TAGS: {
+            PegPlace inside = cg_peg_inside(p, place, CG_PEG_CAPSTATE_SLOTS);
+            int has_captures = p->flags[rule[1]] & CG_PEG_HAS_CAPTURES;
+            if (has_captures) cg_peg_save_captures(p, place.slot);
+            cg_peg_rule(p, rule[1], fail, inside);
+            if (has_captures) cg_peg_restore_captures(p, place.slot, *rule == RULE_ONLY_TAGS);
+            return;
+        }
+        case RULE_CAPTURE:
+        case RULE_CAPTURE_NUM:
+        case RULE_ACCUMULATE:
+        case RULE_GROUP:
+        case RULE_NTH:
+        case RULE_REPLACE:
+        case RULE_MATCHTIME:
+        case RULE_MATCHSPLICE:
+        case RULE_ERROR:
+        case RULE_UNREF:
+            cg_peg_capture(p, rule, fail, place);
+            return;
+    }
+}
+
+static void cg_peg_leave(PegCodegen *p, int matches) {
+    if (p->frame_size) cg_op_rm(&p->c, CG_W | CG_LEA, RSP, RSP, p->frame_size);
+    cg_emit1(&p->c, matches ? 0xF8 : 0xF9); /* clc or stc */
+    cg_emit1(&p->c, 0xC3); /* ret */
+}
+
+static void cg_peg_procedure(PegCodegen *p, uint32_t index) {
+    Codegen *c = &p->c;
+    p->entries[index] = (uint32_t) c->count;
+    size_t fixup_count = c->fixup_count;
+    p->frame_size = p->slot_count = p->has_calls = p->needed_depth = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        c->count = p->entries[index];
+        c->fixup_count = fixup_count;
+        PegJumps interpret = 0;
+        PegJumps fail = 0;
+        if (p->needed_depth) {
+            cg_cmp_imm(c, CG_PEG_DEPTH, p->needed_depth);
+            cg_peg_jump(c, CC_LE, &interpret);
+        }
+        if (p->frame_size) cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, -p->frame_size);
+        PegPlace place = {0, 0, 0, 1};
+        cg_peg_rule(p, index, &fail, place);
+        cg_peg_leave(p, 1);
+        if (fail) {
+            cg_peg_land(c, &fail);
+            cg_peg_leave(p, 0);
+        }
+        if (interpret) {
+            cg_peg_land(c, &interpret);
+            cg_peg_load_rule(p, RSI, p->peg->bytecode + index);
+            cg_peg_call_offset(p, CG_PEG_JMP, p->interpret);
+        }
+        /* Together with the return address, a multiple of 16 bytes */
+        p->frame_size = 8 * p->slot_count;
+        if ((p->has_calls || p->slot_count) && !(p->slot_count & 1)) p->frame_size += 8;
+    }
+}
+
+/* Code that all patterns start with */
+static void cg_peg_prologue(PegCodegen *p) {
+    Codegen *c = &p->c;
+    /* Enter from C, as PegEnter. The return address and five words make for 48 bytes. */
+    static const uint8_t save[] = {
+        0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 /* push rbx, r12, r13, r14, r15 */
+    };
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RDI, CG_PEG_STATE);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RSI, CG_PEG_TEXT);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, CG_PEG_END, CG_PEG_STATE, CG_PEG_FIELD(text_end));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, CG_PEG_CAPTURES, CG_PEG_STATE, CG_PEG_FIELD(captures));
+    cg_op_rm(c, CG_MOV_LOAD, CG_PEG_DEPTH, CG_PEG_STATE, CG_PEG_FIELD(depth));
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RDX);
+    PegJumps matches = 0;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RAX);
+    cg_peg_jump(c, CC_AE, &matches);
+    cg_op_rr(c, CG_XOR, RAX, RAX);
+    cg_peg_land(c, &matches);
+    cg_op_rm(c, CG_MOV_STORE, CG_PEG_DEPTH, CG_PEG_STATE, CG_PEG_FIELD(depth));
+    static const uint8_t restore[] = {
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, /* pop r15, r14, r13, r12, rbx */
+        0xC3 /* ret */
+    };
+    cg_emit_bytes(c, restore, sizeof(restore));
+
+    /* Like a procedure, but for the rule in RSI. Only moves the text with a match. */
+    p->interpret = c->count;
+    PegJumps differs = 0;
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, -8);
+    cg_op_rm(c, CG_MOV_STORE, CG_PEG_DEPTH, CG_PEG_STATE, CG_PEG_FIELD(depth));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_STATE, RDI);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RDX);
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_peg_interpret);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, 8);
+    cg_op_rr(c, CG_W | CG_TEST, RAX, RAX); /* Clears the carry flag */
+    cg_peg_jump(c, CC_E, &differs);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, CG_PEG_TEXT);
+    cg_emit1(c, 0xC3); /* ret */
+    cg_peg_land(c, &differs);
+    cg_emit1(c, 0xF9); /* stc */
+    cg_emit1(c, 0xC3); /* ret */
+}
+
+int janet_codegen_compile_peg(JanetPeg *peg) {
+    if (peg->machine_code) return 1;
+    size_t length = peg->bytecode_len;
+    if (length > INT32_MAX) return 0;
+    PegCodegen p;
+    memset(&p, 0, sizeof(p));
+    p.peg = peg;
+    p.flags = janet_calloc(length, 1);
+    JanetPegCode *pc = janet_malloc(sizeof(JanetPegCode) + length * sizeof(uint32_t));
+    if (NULL == p.flags || NULL == pc) {
+        JANET_OUT_OF_MEMORY;
+    }
+    p.entries = pc->entries;
+    memset(p.entries, 0xFF, length * sizeof(uint32_t));
+    pc->code = NULL;
+    if (cg_peg_analyze(&p)) {
+        cg_peg_prologue(&p);
+        cg_peg_need_procedure(&p, 0);
+        for (size_t i = 0; i < p.procedure_count; i++) cg_peg_procedure(&p, p.procedures[i]);
+        for (size_t i = 0; i < p.c.fixup_count; i++)
+            cg_jump_patch(&p.c, p.c.fixups[i].position, p.entries[p.c.fixups[i].pc]);
+        pc->code = cg_map_code(&p.c, &pc->mapped_size);
+        pc->size = p.c.count;
+    }
+    janet_free(p.c.code);
+    janet_free(p.c.fixups);
+    janet_free(p.flags);
+    janet_free(p.procedures);
+    if (NULL == pc->code) {
+        janet_free(pc);
+        return 0;
+    }
+    peg->machine_code = pc;
+    return 1;
+}
+
+typedef const uint8_t *(*PegEnter)(PegState *s, const uint8_t *text, const void *procedure);
+
+const uint8_t *janet_codegen_match(const JanetPegCode *pc, uint32_t index, PegState *s, const uint8_t *text) {
+    janet_assert(pc->entries[index] != CG_NO_OFFSET, "rule without machine code");
+    return ((PegEnter)(uintptr_t) pc->code)(s, text, pc->code + pc->entries[index]);
+}
+
+/* A pattern gets compiled once it was used for about as many bytes of text as it takes to
+ * make up for that. Every use counts as some more bytes. */
+#define CG_PEG_BYTES 2048
+#define CG_PEG_BYTES_PER_WORD 8
+#define CG_PEG_BYTES_PER_USE 16
+/* The first use counts less, as it could be the only one, and end long before the text */
+#define CG_PEG_FIRST_USE_DIVISOR 8
+
+void janet_codegen_peg_used(JanetPeg *peg, int32_t text_length) {
+    if (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT) return;
+    if (peg->interpreted == UINT32_MAX) return; /* Could not be compiled */
+    if (!peg->interpreted) text_length /= CG_PEG_FIRST_USE_DIVISOR;
+    uint64_t interpreted = (uint64_t) peg->interpreted + (uint64_t) text_length + CG_PEG_BYTES_PER_USE;
+    if (interpreted < CG_PEG_BYTES + (uint64_t) peg->bytecode_len * CG_PEG_BYTES_PER_WORD && interpreted < UINT32_MAX) {
+        peg->interpreted = (uint32_t) interpreted;
+        return;
+    }
+    peg->interpreted = UINT32_MAX;
+    janet_codegen_compile_peg(peg);
+}
+
+void janet_codegen_free_peg(JanetPeg *peg) {
+    if (!peg->machine_code) return;
+    munmap(peg->machine_code->code, peg->machine_code->mapped_size);
+    janet_free(peg->machine_code);
+    peg->machine_code = NULL;
+}
+
+#endif
+
 #else
 
 int janet_codegen_compile(JanetFuncDef *def) {
@@ -6187,6 +7186,19 @@ void janet_codegen_free(JanetFuncDef *def) {
 
 void janet_codegen_deinit(void) {
 }
+
+#ifdef JANET_PEG
+
+int janet_codegen_compile_peg(JanetPeg *peg) {
+    (void) peg;
+    return 0;
+}
+
+void janet_codegen_free_peg(JanetPeg *peg) {
+    (void) peg;
+}
+
+#endif
 
 #endif
 
@@ -6221,20 +7233,38 @@ JANET_CORE_FN(cfun_codegen_compile,
               "Small functions that `func` calls can become a part of its code, and are compiled as well. "
               "This can take until `func` has called them often enough, such as for functions in variables or "
               "arguments. "
+              "Also takes a pattern from `peg/compile` in place of a function. "
               "Returns `func`.") {
     janet_fixarity(argc, 1);
-    JanetFunction *func = janet_getfunction(argv, 0);
-    codegen_assert_supported();
-    if (!janet_codegen_compile(func->def))
-        janet_panicf("could not compile %v to machine code", argv[0]);
+    int ok;
+#ifdef JANET_PEG
+    JanetPeg *peg = janet_checkabstract(argv[0], &janet_peg_type);
+    if (peg) {
+        codegen_assert_supported();
+        ok = janet_codegen_compile_peg(peg);
+    } else
+#endif
+    {
+        JanetFunction *func = janet_getfunction(argv, 0);
+        codegen_assert_supported();
+        ok = janet_codegen_compile(func->def);
+    }
+    if (!ok) janet_panicf("could not compile %v to machine code", argv[0]);
     return argv[0];
 }
 
 JANET_CORE_FN(cfun_codegen_code,
               "(codegen/code func)",
-              "Get the machine code of a function as a string, suitable for a disassembler. "
-              "Returns nil if the function runs in the interpreter.") {
+              "Get the machine code of a function or pattern as a string, suitable for a disassembler. "
+              "Returns nil if it runs in the interpreter.") {
     janet_fixarity(argc, 1);
+#ifdef JANET_PEG
+    JanetPeg *peg = janet_checkabstract(argv[0], &janet_peg_type);
+    if (peg) {
+        const JanetPegCode *pc = peg->machine_code;
+        return pc ? janet_stringv(pc->code, (int32_t) pc->size) : janet_wrap_nil();
+    }
+#endif
     JanetFunction *func = janet_getfunction(argv, 0);
     const JanetMachineCode *mc = func->def->machine_code;
     if (NULL == mc || !mc->active) return janet_wrap_nil();
@@ -6245,7 +7275,8 @@ JANET_CORE_FN(cfun_codegen_auto,
               "(codegen/auto &opt enable)",
               "Set if the current thread compiles functions to machine code when it calls them, "
               "including those from the core library. As many functions run only once, those without a loop "
-              "are compiled upon their second call. Off by default. Returns the current setting.") {
+              "are compiled upon their second call. Patterns from `peg/compile` are compiled after matching enough text. "
+              "Off by default. Returns the current setting.") {
     janet_arity(argc, 0, 1);
     if (argc == 1) {
         int enable = janet_getboolean(argv, 0);

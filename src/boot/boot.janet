@@ -5285,7 +5285,8 @@
      "src/core/compile.h"
      "src/core/emit.h"
      "src/core/symcache.h"
-     "src/core/codegen.h"])
+     "src/core/codegen.h"
+     "src/core/peg.h"])
 
   (def core-sources
     ["src/core/abstract.c"

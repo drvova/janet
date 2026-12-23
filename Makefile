@@ -138,7 +138,8 @@ JANET_LOCAL_HEADERS=src/core/features.h \
 					src/core/compile.h \
 					src/core/emit.h \
 					src/core/symcache.h \
-					src/core/codegen.h
+					src/core/codegen.h \
+					src/core/peg.h
 
 JANET_CORE_SOURCES=src/core/abstract.c \
 				   src/core/array.c \

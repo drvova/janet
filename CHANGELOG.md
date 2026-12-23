@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 ## 1.43.2
 - Add the `codegen/` module to compile functions to x86-64 machine code at runtime. Compile single functions with
   `codegen/compile`, or all that are in use with `codegen/auto` or the new `-g` (`--codegen`) flag.
-  Loops are specialized for numbers, which are kept in registers.
+  Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
 - Make `type` faster, and with it functions such as `number?`, by keeping its keywords for as long as the VM lives.
 - Allocate small garbage collected objects from per-VM chunks with free lists by size. Disable with `JANET_NO_GC_POOL`.
   This includes the contents of small arrays and tables, so C code must not free or replace the `data` of a
