@@ -199,6 +199,8 @@ struct JanetVM {
     void *codegen_find_in;
     void *codegen_find_index;
     void *codegen_find_put;
+    void *codegen_grow_array;
+    void *codegen_grow_table;
     void *codegen_find_next;
     void *codegen_length;
     void *codegen_tuple;

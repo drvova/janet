@@ -304,6 +304,67 @@
   (gccollect)
   (each [i [a b]] (pairs results) (assert (= [[i] [i]] (a) (b)) (string/format "%d variables without a bitset" slots))))
 
+# Tuples as keys. Some different ones have the same hash, such as those with nil and false.
+(let [key-tuples ['[] '[1 2] '[1] '[nil] '[false] '[[1 2] [3 4]] [] '() [1] '(1) [nil] [false] [true] [nil nil] [false nil] [nil false] [1 2] [2 1] [1 2 3] [0] [-0] [math/nan] [(- math/nan)] [1 math/nan]
+                  ["a" "b"] ["a" (string "b" "")] [:a 'b] [[1 2] [3 4]] [[1 2] [3 5]] [["a"]] [[nil]] [[false]] [{:a 1}] [(int/s64 1)] [(int/u64 1)] [math/inf] [-1.5 0.5]
+                  (tuple ;(range 30)) (tuple ;(range 31)) [1 [2 [3 [math/nan]]]]]
+      copies (map |(if (= :brackets (tuple/type $)) (tuple/brackets ;$) (tuple ;$)) key-tuples)
+      others [nil 1 "a" :a 'a false {:a 1} @[] (int/s64 1)]
+      all-keys [;key-tuples ;copies ;others]]
+  (def tables [@{} (tabseq [[i k] :pairs key-tuples] k i) (tabseq [[i k] :pairs key-tuples :when (even? i)] k i)
+               (table/setproto @{[1 2] :own} (table/setproto @{[1 2] :hidden [2 1] :first} @{[2 1] :hidden [0] :second}))
+               (tabseq [i :range [0 100]] [i (% i 7)] i)])
+  (each form ['(fn [ds ks] (map (fn [k] [(get ds k) (in ds k) (ds k) (get ds k :default) (has-key? ds k)]) ks))
+              '(fn [ds ks] (def out @[]) (each k ks (def t (table/clone ds)) (put t k :new) (array/push out (length t) (in t k) (sorted-by describe (values t)))) out)
+              '(fn [ds ks] (def out @[]) (def t (table/clone ds)) (each k ks (put t k nil) (array/push out (length t))) (each k ks (put t k 5) (array/push out (length t))) [out t])
+              '(fn [ds ks] (def out @[]) (def t (table/clone ds)) (each k ks (array/push out (if-not (nil? (in t k)) (next t k)))) (eachk k t (array/push out k)) out)
+              '(fn [ds ks] (def out @{}) (each k ks (unless (nil? k) (update out k (fn [n] (+ 1 (or n 0)))))) [(length out) (map out ks)])]
+    (check-same form ;(seq [t :in tables] [t all-keys]))
+    (if (not (string/find "table/clone" (string/format "%q" form)))
+      (check-same form ;(seq [t :in tables] [(table/to-struct (if (table/getproto t) (table/setproto (table/clone t) nil) t)) all-keys]))))
+  # Brackets matter, also when the search for one comes across the other
+  (check-same '(fn [n key other] (def out @[]) (for i 0 n (def t @{key 1}) (for j 0 i (put t j j)) (array/push out (get t key) (get t other)) (put t other 2) (array/push out (in t key) (in t other) (length t))) out)
+              ;(mapcat (fn [k] [[60 k (tuple ;k)] [60 (tuple ;k) k]]) (map |(tuple/brackets $ "x") (range 20))))
+  # Prototypes of structs
+  (check-same '(fn [ds ks] (map (fn [k] [(get ds k) (in ds k)]) ks)) [(struct/with-proto {[1 2] 1} [2 1] 2 [0] 3) all-keys]))
+
+# Tables that grow have the same order as in C, for all types of keys and all sizes. Weak
+# tables only keep what is still in use.
+(let [keys-of [(range 20) (map |(+ 0.5 $) (range 20)) (map string (range 20)) (map keyword (range 20)) (map symbol (map string (range 20)))
+               (map |[$] (range 20)) (map |[$ "x"] (range 20)) (map |{:a $} (range 20)) (map int/s64 (range 20)) (map |(* 8 $) (range 20))
+               [0 -0 1 -1 math/nan 2] [-0 0 5 6 7] [true false nil :a "a" 'a [1] {:a 1} 1.5] [nil math/nan 1] [[math/nan] [math/nan] 1 2 3]
+               [(int/s64 1) 1 2 3 4 5] [1 (int/s64 1) :a :b] [1 [(int/s64 1)] (int/u64 2) 2 3 4]]]
+  (each form ['(fn [make ks n] (def t (make n)) (def out @[]) (each k ks (def kept [k]) (array/push out kept) (put t k kept) (array/push out (length t) (pairs t))) [out t])
+              '(fn [make ks n] (def t (make n)) (def out @[]) (each k ks (put t k 1) (array/push out (pairs t)) (def kept [k]) (array/push out kept) (put t k nil) (put t kept 2)) [out t])
+              '(fn [make ks n] (def t (make n)) (each k ks (put t k nil)) (each k ks (put t k true)) (each k ks (put t k nil)) (each k ks (put t k 4)) [(pairs t) t])
+              '(fn [make ks n] (def t @{}) (each k ks (set (t k) :x)) (table/clear t) (each k ks (set (t k) :y)) [(pairs t) t])
+              '(fn [make ks n] (def out @[]) (each k ks (def t @{:up n}) (put t k 1) (put t :other 2) (put t [k] 3) (put t 7 4) (array/push out (pairs t))) out)]
+    (check-same form ;(seq [ks :in keys-of n :in [0 1 2 3 5 9] make :in [table/new (fn [n] (table/weak n)) (fn [n] (table/clone @{:a 1 :b 2}))]] [make ks n]))))
+
+# Constant keys that are small integers
+(each form ['(fn [make] (def t (make)) (put t 0 :a) (put t 1 :b) (put t 2 [t]) (put t 1 :c) (put t 200 0) (put t 0 nil) [(length t) (in t 1) (in t 200)])
+            '(fn [make] (def t (make)) (put t 3 :a) (put t 3 nil) (put t 255 1) (put t 0 5) (put t 1 6) t)
+            '(fn [make] (def out @[]) (for i 0 20 (def t (make)) (put t 0 i) (put t 1 i) (put t 2 65) (array/push out t)) out)]
+  (check-same form ;(map tuple [(fn [] @{}) (fn [] @{0 1 1 2}) (fn [] (table/new 1)) (fn [] (table/weak 0)) (fn [] @[]) (fn [] @[1 2]) (fn [] (array/new 1)) (fn [] @"")
+                                (fn [] @"abc") (fn [] {}) (fn [] [1 2 3]) (fn [] nil) (fn [] "abc") (fn [] (math/rng 1)) (fn [] (array ;(range 10)))])))
+
+# Arrays that grow
+(loop [form :in ['(fn [make n x] (def a (make)) (for i 0 n (put a (length a) [x i])) [a (length a)])
+            '(fn [make n x] (def a (make)) (for i 0 n (set (a i) i)) (put a (+ 3 (length a)) x) (put a (length a) x) a)
+            '(fn [make n x] (def out @[]) (for i 0 n (def a (make)) (put a (length a) i) (put a (length a) x) (array/push a 5) (put a (length a) [i]) (put out i a)) out)
+            '(fn [make n x] (def out @[]) (for i 0 n (def a (make)) (put a (length a) i) (array/trim a) (put a (length a) x) (array/clear a) (put a 0 1) (put out (length out) (array/slice a))) out)]
+      make :in [(fn [] @[]) (fn [] (array/new 1)) (fn [] (array/new 30)) (fn [] @[1 2 3]) (fn [] (array ;(range 9))) (fn [] (array ;(range 10))) (fn [] (array ;(range 11))) (fn [] (array/weak 2))
+            (fn [] (array/slice (range 30) 0 5)) (fn [] (def a (array/new-filled 25 0)) (array/clear a) a)]]
+  (check-same form ;(seq [n :in [0 1 2 3 9 10 11 12 25 50]] [make n "x"])))
+
+# The memory of what was replaced is free again
+(let [grow (codegen/compile (fn [n] (var last nil) (for i 0 n (def a @[]) (for j 0 12 (put a j i)) (def t @{}) (for j 0 9 (put t j i) (put t [j] a)) (set last [a t])) last))]
+  (repeat 5
+    (def [a t] (grow 20000))
+    (gccollect)
+    (assert (deep= (array/new-filled 12 19999) a) "contents of an array")
+    (assert (and (= 18 (length t)) (all |(and (= 19999 (t $)) (= a (t [$]))) (range 9))) "contents of a table")))
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])

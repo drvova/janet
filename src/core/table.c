@@ -28,11 +28,6 @@
 #include <math.h>
 #endif
 
-/* Tables that are not garbage collected. The memory of the first kind is scratch memory. The
- * second kind can outlive the chunks of the garbage collector, and only uses janet_malloc. */
-#define JANET_TABLE_FLAG_STACK 0x10000
-#define JANET_TABLE_FLAG_RAW 0x20000
-
 static JanetKV *janet_table_alloc_data(JanetTable *table, int32_t capacity) {
     JanetKV *data;
     if (table->gc.flags & JANET_TABLE_FLAG_STACK) {

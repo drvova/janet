@@ -47,6 +47,11 @@
 /* Set for arrays, tables and function environments whose contents are in a chunk as well */
 #define JANET_MEM_POOLED_VALUES 0x4000
 
+/* Tables that are not garbage collected. The memory of the first kind is scratch memory. The
+ * second kind can outlive the chunks of the garbage collector, and only uses janet_malloc. */
+#define JANET_TABLE_FLAG_STACK 0x10000
+#define JANET_TABLE_FLAG_RAW 0x20000
+
 /* AddressSanitizer can only check blocks that are allocated one by one. */
 #ifndef JANET_NO_GC_POOL
 #if defined(__SANITIZE_ADDRESS__)
