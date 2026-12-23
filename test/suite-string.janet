@@ -202,5 +202,40 @@
   (put full 62 120)
   (assert (deep= @[62] (string/find-all "x" full)) "string/find-all in a buffer without space"))
 
+# Separators of one byte, with other bytes that differ in one bit or by one
+(defn- byte-positions [c text] (seq [i :range [0 (length text)] :when (= c (in text i))] i))
+(defn- pieces [c text]
+  (def ends [;(byte-positions c text) (length text)])
+  (var start 0)
+  (seq [end :in ends] (def piece (string/slice text start end)) (set start (inc end)) piece))
+(defn- check-byte [c text]
+  (def sep (string/from-bytes c))
+  (def expected (pieces c text))
+  (assert (deep= (byte-positions c text) (string/find-all sep text)) (string/format "find-all %q in %q" sep text))
+  (assert (= (first (byte-positions c text)) (string/find sep text)) (string/format "find %q in %q" sep text))
+  (assert (deep= expected (string/split sep text)) (string/format "split %q by %q" text sep))
+  (assert (= (string/join expected "<>") (string (string/replace-all sep "<>" text))) (string/format "replace-all %q in %q" sep text)))
+(for size 0 42
+  (for at 0 size
+    (def text (buffer/new-filled size (chr "b")))
+    (put text at (chr "a"))
+    (check-byte (chr "a") (string text))
+    (if (< (inc at) size) (put text (inc at) (chr "`")))
+    (check-byte (chr "a") text))
+  (check-byte (chr "a") (string/repeat "b" size))
+  (check-byte (chr "a") (string/repeat "a" size)))
+(def rng (math/rng 40))
+(for c 0 256
+  (def near [c (bxor c 1) (bxor c 128) (% (+ c 1) 256) (% (+ c 255) 256) 0 255])
+  (repeat 12
+    (check-byte c (string/from-bytes ;(seq [_ :range [0 (math/rng-int rng 60)]] (in near (math/rng-int rng 7)))))))
+(for size 0 40
+  (def text (string/from-bytes ;(range 1 (inc size))))
+  (def copies (string/split "\0" (string/repeat (string text "\0") 3)))
+  (assert (deep= @[text text text ""] copies) (string "copies of " size " bytes"))
+  (assert (= (hash text) (hash (first copies))) (string "hash of " size " bytes")))
+(assert (deep= @["a" "b" "c d e"] (string/split " " "a b c d e" 0 3)) "limit")
+(assert (deep= @["a b" "c"] (string/split " " "a b c" 2)) "start")
+
 (end-suite)
 

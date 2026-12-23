@@ -806,14 +806,6 @@ static void *janet_gc_add_block(JanetVM *vm, JanetGCObject *mem, enum JanetMemor
     return (void *)mem;
 }
 
-#if defined(__GNUC__)
-#define JANET_NO_INLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define JANET_NO_INLINE __declspec(noinline)
-#else
-#define JANET_NO_INLINE
-#endif
-
 /* Allocate a block that needs memory from the system. This is a separate function to keep
  * the common path in janet_gcalloc short. */
 static JANET_NO_INLINE void *janet_gcalloc_system(enum JanetMemoryType type, size_t size, uint32_t size_class) {

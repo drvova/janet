@@ -45,13 +45,38 @@ const uint8_t *janet_string_end(uint8_t *str) {
     return str;
 }
 
+/* Copy up to 16 bytes without a call, in parts that can overlap */
+static inline void copy_text(uint8_t *out, const uint8_t *text, int32_t len) {
+    if (len >= 4 && len <= 16) {
+        if (len >= 8) {
+            uint64_t first, last;
+            memcpy(&first, text, 8);
+            memcpy(&last, text + len - 8, 8);
+            memcpy(out, &first, 8);
+            memcpy(out + len - 8, &last, 8);
+        } else {
+            uint32_t first4, last4;
+            memcpy(&first4, text, 4);
+            memcpy(&last4, text + len - 4, 4);
+            memcpy(out, &first4, 4);
+            memcpy(out + len - 4, &last4, 4);
+        }
+    } else if (len > 16) {
+        memcpy(out, text, (size_t) len);
+    } else if (len > 0) {
+        out[0] = text[0];
+        out[len / 2] = text[len / 2];
+        out[len - 1] = text[len - 1];
+    }
+}
+
 /* Load a buffer as a string */
 const uint8_t *janet_string(const uint8_t *buf, int32_t len) {
     JanetStringHead *head = janet_gcalloc(JANET_MEMORY_STRING, sizeof(JanetStringHead) + (size_t) len + 1);
     head->length = len;
     head->hash = janet_string_calchash(buf, len);
     uint8_t *data = (uint8_t *)head->data;
-    safe_memcpy(data, buf, len);
+    copy_text(data, buf, len);
     data[len] = 0;
     return data;
 }
@@ -139,7 +164,27 @@ static void kmp_seti(struct kmp_state *state, int32_t i) {
     state->j = 0;
 }
 
-static int32_t kmp_next(struct kmp_state *state) {
+/* Get the index of the first byte that equals c from i on, or -1 */
+static int32_t find_byte(const uint8_t *text, int32_t i, int32_t textlen, uint8_t c) {
+#ifdef JANET_LITTLE_ENDIAN
+    /* Most matches are close, where this is faster than calling memchr */
+    const uint64_t ones = 0x0101010101010101ULL;
+    for (int k = 0; k < 2 && textlen - i >= 8; k++, i += 8) {
+        uint64_t word;
+        memcpy(&word, text + i, 8);
+        word ^= ones * c;
+        /* The lowest bit is set in the first byte that is zero. Only higher ones can be wrong. */
+        uint64_t zeros = (word - ones) & ~word & (ones << 7);
+        /* Multiplying with a power of 256 moves the index of that byte to the top */
+        if (zeros) return i + (int32_t)((((zeros & (~zeros + 1)) >> 7) * 0x0001020304050607ULL) >> 56);
+    }
+#endif
+    if (i >= textlen) return -1;
+    const uint8_t *found = memchr(text + i, c, (size_t)(textlen - i));
+    return found ? (int32_t)(found - text) : -1;
+}
+
+static JANET_NO_INLINE int32_t kmp_next_long(struct kmp_state *state) {
     int32_t i = state->i;
     int32_t j = state->j;
     int32_t textlen = state->textlen;
@@ -170,6 +215,14 @@ static int32_t kmp_next(struct kmp_state *state) {
         }
     }
     return -1;
+}
+
+/* Get the index of the next match, or -1 */
+static inline int32_t kmp_next(struct kmp_state *state) {
+    if (state->patlen != 1) return kmp_next_long(state);
+    int32_t result = find_byte(state->text, state->i, state->textlen, state->pat[0]);
+    state->i = result < 0 ? state->textlen : result + 1;
+    return result;
 }
 
 /* CFuns */

@@ -58,6 +58,15 @@
 } while (0)
 #endif
 
+/* Keeps rare work out of a short function */
+#if defined(__GNUC__)
+#define JANET_NO_INLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define JANET_NO_INLINE __declspec(noinline)
+#else
+#define JANET_NO_INLINE
+#endif
+
 #define JANET_MARSHAL_DECREF 0x40000
 
 #define janet_assert(c, m) do { \
