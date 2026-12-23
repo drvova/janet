@@ -509,7 +509,14 @@ Janet janet_join_bytes(int32_t count, const Janet *items,
     }
     JanetBuffer *b = NULL;
     uint8_t local[128], *scratch = NULL;
-    if (i < count) {
+    if (count == 1 && type == JANET_STRING && janet_checktype(items[0], JANET_STRING)) return items[0];
+    int32_t short_length = -1;
+    if (i < count && count == 1 && type != JANET_BUFFER) short_length = janet_write_short_text(local, items[0]);
+    if (short_length >= 0) {
+        v = (JanetByteView) {
+            local, short_length
+        };
+    } else if (i < count) {
         if (type != JANET_BUFFER) {
             int32_t start;
             JanetBuffer *sb = janet_scratch_begin(&start);

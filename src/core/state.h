@@ -204,6 +204,7 @@ struct JanetVM {
     void *codegen_native;
     void *codegen_slice;
     void *codegen_push[JANET_PUSH_COUNT];
+    void *codegen_string;
     void *codegen_compare;
     void *codegen_collect;
     void *codegen_find_get;

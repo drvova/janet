@@ -2139,6 +2139,35 @@
   (assert (deep= @"" (f @"ab" true)) "other function")
   (assert (deep= @"ab" (f @"ab" false)) "buffer/push"))
 
+# Strings of a single value
+(def string-values
+  [0 -1 7 255 100000 9007199254740991 1e15 1e300 -1e-300 0.5 (/ 1 3) -2.25 (* -1 0) math/nan math/inf (- math/inf) nil true false
+   "" "abc" (string/repeat "x" 200) :key 'sym (keyword (string/repeat "k" 200)) (symbol "") @"" @"buffer"
+   ;(map |(buffer (string/repeat "b" $)) [63 64 65 1000]) ;(map |(keyword (string/repeat "b" $)) [63 64 65]) string print
+   ;(if (get root-env 'int/s64) [(int/s64 -5) (int/u64 5)] [])])
+(each name '[string symbol keyword buffer]
+  (check-same ~(fn [x] [(,name x) (,name x x) (type (,name x)) (get {(,name x) 1} (,name x "")) (= (,name x) (,name x ""))])
+              ;(map tuple string-values))
+  (check-same ~(fn [x] (defn make [y] (,name y)) [(make x) (length (make x))]) ;(map tuple string-values)))
+(check-same '(fn [] [(string) (string nil) (length (string nil))]) [])
+(check-same '(fn [xs] [(string ;xs) (map string xs)]) [[]] [[1]] [["a"]] [[1 2]] [[nil :b 3]])
+(check-same '(fn [x] (def b (buffer x)) (def s (string b)) (buffer/push b "x") [s b (string b)]) [@"abc"] [@""])
+(each f (pair '(fn [& xs] [(string ;xs)]))
+  (each [text & xs] [["0" (* -1 0)] ["12" 1 2] ["1a" 1 "a"] ["true" true] ["false" false] ["" nil] ["" nil nil] ["-2.5" -2.5] ["k" :k] ["b" @"b"]]
+    (assert (= text (in (f ;xs) 0)) (string/format "string of %n" xs))))
+(each x string-values
+  (assert (= (string x) (string x "") (string/join [(string x)]) (string/format "%s" (string x))) "string of one value")
+  (assert (= (keyword x) (keyword (string x)) (keyword x "")) "keyword of one value")
+  (assert (= (symbol x) (symbol (string x)) (symbol x "")) "symbol of one value"))
+(check-same '(fn [n] (def out @[]) (for i 0 n (array/push out (string i) (string (/ i 7)))) out) [2000])
+
+(each compile? [false true]
+  (def f (asm ~{:arity 2 :slotcount 4 :constants [,string ,string/bytes]
+                :bytecode [(ldc 2 1) (push 0) (jmpif 1 2) (ldc 2 0) (call 3 2) (ret 3)]}))
+  (if compile? (codegen/compile f))
+  (assert (= [116 101 120 116] (f "text" true)) "other function")
+  (assert (= "text" (f "text" false)) "string"))
+
 # Memory behind the end of a buffer that does not own it is left alone
 (when (get root-env 'ffi/pointer-buffer)
   (def [_ compiled] (pair '(fn [b x] [(buffer/push b x 65 "yz")])))
@@ -2153,6 +2182,9 @@
 (each form
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last '[]) (set last [i]) (set last [i i i i i i i i i i i i]) (++ i)) i)
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (string i)) (++ i)) i)
+    (fn caller [weak n] (defn go [i last] (if (and (< i n) (pos? (length weak))) (go (+ i 1) (string i)) i)) (go 0 nil))
+    (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (string "a")) (set last (string :abc)) (set last (string true)) (++ i)) i)
     (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last @[]) (set last @[i i]) (set last @[i i i i i i i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last {:a i :b i}) (set last {:a 1 :b 2 :c i}) (++ i)) i)
@@ -2172,5 +2204,22 @@
   (assert (< 100 (results 0) 100000) "garbage was collected")
   # What surrounds the loop allocates less when it is compiled as well
   (assert (< (math/abs (- ;results)) (* 0.02 (results 0))) (string/format "%n collected after %n" form results)))
+
+# Loops without any other instruction that could collect garbage. Returning from the function could, too.
+(each form
+  '[(fn caller [weak n] (var last nil) (for i 0 n (set last (string i))) (length weak))
+    (fn caller [weak n] (var last nil) (for i 0 n (set last (string :abc))) (length weak))
+    (fn caller [weak n] (var last nil) (for i 0 n (set last (tuple/slice [i i] 0))) (length weak))]
+  (each f (pair form)
+    (f @{} 2000)
+    (def before (gcinterval))
+    (gcsetinterval 100000)
+    (gccollect)
+    (def weak (table/weak-values 1))
+    ((fn [] (put weak 1 @[1 2 3])))
+    ((fn [& xs] (length xs)) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    (def left (f weak 100000))
+    (gcsetinterval before)
+    (assert (= 0 left) (string/format "garbage of %n" form))))
 
 (end-suite)

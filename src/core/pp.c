@@ -39,10 +39,35 @@
 /* Temporary buffer size */
 #define BUFSIZE 64
 
+int janet_write_short_text(uint8_t *out, Janet x) {
+    if (janet_checktype(x, JANET_NUMBER)) {
+        /* Adding 0 prevents printing of '-0' */
+        return janet_write_number(out, JANET_SHORT_TEXT, janet_unwrap_number(x) + 0.0, DBL_DIG, NULL);
+    }
+    if (janet_checktype(x, JANET_NIL)) return 0;
+    if (!janet_checktype(x, JANET_BOOLEAN)) return -1;
+    int length = janet_unwrap_boolean(x) ? 4 : 5;
+    memcpy(out, janet_unwrap_boolean(x) ? "true" : "false", (size_t) length);
+    return length;
+}
+
+const uint8_t *janet_short_string(Janet x) {
+    uint8_t text[JANET_SHORT_TEXT];
+    const uint8_t *bytes = text;
+    int32_t length;
+    if (janet_checktypes(x, JANET_TFLAG_STRING | JANET_TFLAG_SYMBOL | JANET_TFLAG_KEYWORD | JANET_TFLAG_BUFFER)) {
+        janet_bytes_view(x, &bytes, &length);
+        if (length > JANET_SHORT_TEXT) return NULL;
+    } else {
+        length = janet_write_short_text(text, x);
+        if (length < 0) return NULL;
+    }
+    return janet_string(bytes, length);
+}
+
 static void number_to_string_b(JanetBuffer *buffer, double x) {
-    janet_buffer_extra(buffer, BUFSIZE);
-    /* Adding 0 prevents printing of '-0' */
-    buffer->count += janet_write_number(buffer->data + buffer->count, BUFSIZE, x + 0.0, DBL_DIG, NULL);
+    janet_buffer_extra(buffer, JANET_SHORT_TEXT);
+    buffer->count += janet_write_short_text(buffer->data + buffer->count, janet_wrap_number(x));
 }
 
 static int32_t integer_to_string_b(JanetBuffer *buffer, int32_t x) {

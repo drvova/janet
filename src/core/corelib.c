@@ -340,6 +340,10 @@ JANET_CORE_FN(janet_core_describe,
     }
 
 BYTE_CONSTRUCTOR(string, JANET_STRING)
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_string_function = janet_core_string;
+#endif
+
 BYTE_CONSTRUCTOR(symbol, JANET_SYMBOL)
 BYTE_CONSTRUCTOR(keyword, JANET_KEYWORD)
 BYTE_CONSTRUCTOR(buffer, JANET_BUFFER)

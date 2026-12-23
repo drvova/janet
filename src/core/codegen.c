@@ -1710,6 +1710,7 @@ static int32_t cg_native_stub(const JanetFuncDef *def, int32_t pc) {
     JanetCFunction fun = janet_unwrap_cfunction(def->constants[CG_IE(def->bytecode[pc - 1])]);
     for (int i = 0; i < CG_SLICE_FUNCTIONS; i++)
         if (fun == cg_slice_function(i)) return CG_FIELD(JanetVM, codegen_slice);
+    if (fun == janet_string_function) return CG_FIELD(JanetVM, codegen_string);
     for (int i = 0; i < JANET_PUSH_COUNT; i++)
         if (fun == janet_push_functions[i]) return CG_FIELD(JanetVM, codegen_push[0]) + i * (int32_t) sizeof(void *);
     return 0;
@@ -3303,6 +3304,37 @@ static void cg_stub_push(Codegen *c, JanetPush kind) {
     cg_native_stub_end(c, &use_c);
 }
 
+/* Make a string from a single value as described at cg_native_stub */
+static void cg_stub_string(Codegen *c) {
+    static const uint8_t save[] = { 0x50 }; /* push rax, which also aligns the machine stack */
+    const Reg data = R11, argc = R10, tag = RCX;
+    SlowJumps use_c = { {0}, 0 };
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_mov_imm64(c, RCX, janet_wrap_cfunction(janet_string_function).u64);
+    cg_op_rr(c, CG_W | CG_CMP, RCX, RAX);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_load_arguments(c, &use_c, data, argc);
+    cg_cmp_imm(c, argc, 1);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RAX, data, CG_SLOT(0));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, RDI);
+    cg_split_pointer(c, RAX, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_STRING));
+    size_t is_string = cg_jump_start(c, CC_E);
+    /* If the string could make it time to collect garbage, C code finds out */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_LEA, RCX, RCX, (int32_t) sizeof(JanetStringHead) + JANET_SHORT_TEXT + 1);
+    cg_op_rm(c, CG_W | CG_CMP_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, gc_threshold));
+    cg_slow_if(c, &use_c, CC_AE);
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_short_string);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rr(c, CG_W | CG_TEST, RAX, RAX);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_jump_here(c, is_string);
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_STRING));
+    cg_native_stub_end(c, &use_c);
+}
+
 /* Slice an array or tuple as described at cg_native_stub, if it is small enough */
 static void cg_stub_slice(Codegen *c) {
     static const uint8_t save[] = { 0x50 };                     /* push rax */
@@ -4533,6 +4565,8 @@ static int cg_ensure_stubs(void) {
         push_offsets[i] = c.count;
         cg_stub_push(&c, (JanetPush) i);
     }
+    size_t string_offset = c.count;
+    cg_stub_string(&c);
     size_t collect_offset = c.count;
     cg_stub_transfer(&c, janet_vm_op_collect);
     size_t find_get_offset = c.count;
@@ -4575,6 +4609,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_detach = code + detach_offset;
     janet_vm.codegen_native = code + native_offset;
     janet_vm.codegen_slice = code + slice_offset;
+    janet_vm.codegen_string = code + string_offset;
     for (int i = 0; i < JANET_PUSH_COUNT; i++) janet_vm.codegen_push[i] = code + push_offsets[i];
     janet_vm.codegen_collect = code + collect_offset;
     janet_vm.codegen_find_get = code + find_get_offset;

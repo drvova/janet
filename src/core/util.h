@@ -164,6 +164,15 @@ int janet_write_uint64(uint8_t *out, uint64_t x);
 int janet_write_int64(uint8_t *out, int64_t x);
 int janet_write_number(uint8_t *out, size_t size, double x, int precision, const char *point);
 
+/* Write the same text for a number, boolean or nil as janet_to_string_b, and return its length.
+ * Returns -1 for all other values. */
+#define JANET_SHORT_TEXT 64
+int janet_write_short_text(uint8_t *out, Janet x);
+
+/* Make a string like janet_to_string_b if it is certain to have at most JANET_SHORT_TEXT bytes,
+ * or return NULL. Never fails. */
+const uint8_t *janet_short_string(Janet x);
+
 const char *janet_strerror(int e);
 
 const void *janet_strbinsearch(

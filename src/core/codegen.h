@@ -140,6 +140,9 @@ extern const JanetCFunction janet_math_functions[JANET_INTRINSIC_TYPE];
 extern const JanetCFunction janet_type_function;
 extern const JanetCFunction janet_not_function;
 
+/* The function that makes a string, from corelib.c */
+extern const JanetCFunction janet_string_function;
+
 /* The functions that copy a part of an array or tuple, from corelib.c, tuple.c and array.c */
 extern const JanetCFunction janet_slice_function;
 extern const JanetCFunction janet_tuple_slice_function;
