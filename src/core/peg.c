@@ -886,6 +886,10 @@ const uint8_t *janet_peg_interpret(PegState *s, const uint32_t *rule, const uint
     return peg_rule(s, rule, text);
 }
 
+void janet_peg_push(PegState *s, Janet capture, uint32_t tag) {
+    pushcap(s, capture, tag);
+}
+
 const JanetPegEnd janet_peg_ends[RULE_DEBUG + 1] = {
     [RULE_CAPTURE] = peg_end_capture,
     [RULE_CAPTURE_NUM] = peg_end_capture_num,
@@ -2059,6 +2063,7 @@ static PegCall peg_cfun_init(int32_t argc, Janet *argv, int get_replace) {
     if (janet_vm.codegen_auto && !ret.peg->machine_code) janet_codegen_peg_used(ret.peg, ret.bytes.len);
 #endif
     ret.s.machine_code = ret.peg->machine_code;
+    ret.s.vm = &janet_vm;
     ret.s.mode = PEG_MODE_NORMAL;
     ret.s.text_start = ret.bytes.bytes;
     ret.s.text_end = ret.bytes.bytes + ret.bytes.len;

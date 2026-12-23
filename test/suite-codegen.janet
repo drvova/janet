@@ -446,6 +446,9 @@
           (set bad (string/format "%n on %n from %d: expected %s, got %s" grammar text start expected got))))))
   (assert (nil? bad) (or bad (string/format "%n" grammar))))
 
+(defn pair-peg [grammar]
+  [(peg/compile grammar) (codegen/compile (peg/compile grammar))])
+
 (def peg-texts ["" "a" "b" "ab" "ba" "aab" "abab" "1" "a1" "12 ab" " \n" "a\nb\n" "\0" "\xff" "aaaaa" "9\x80" "qJ"])
 
 # Bytes and sets of them
@@ -526,6 +529,63 @@
 (check-peg '(split "b" (* (sub "a" 1) (? 1))) (string (string/repeat "ab" 1100) "a"))
 (check-peg '{:main (% (+ -1 (* (<- 1) :main)))} (string/repeat "x" 1000) (string/repeat "x" 1030))
 (check-peg '{:main (% (% (+ -1 (* (<- 1) :other)))) :other (% :main)} (string/repeat "x" 100))
+
+# Captures of all lengths, which have the hash and the final 0 of other strings
+(def peg-long (string/from-bytes ;(seq [i :range [0 1200]] (+ 128 (% (* i 37) 101)))))
+(each [name grammar] (pairs {"capture" ~(* (constant 1) (<- (to "|")) "|")
+                             "tag" ~(* (constant 1 :a) (<- (to "|") :b) "|" (drop (backref :a)))
+                             "accumulate" ~(* (constant 1) (% (* "" (<- (to "|")) (constant "+") (/ 0 "/") (/ 0 ,-) ($) "|")))})
+  (def pattern (codegen/compile (peg/compile grammar)))
+  (for n 0 600
+    (def expected (string/slice peg-long n (+ n (% (* n 7) 600))))
+    (each start [0 1 5]
+      (def wanted (string/slice expected (min start (length expected))))
+      (def got (last (peg/match pattern (string expected "|") (min start (length expected)))))
+      (def end (length expected))
+      (assert (= got (if (= name "accumulate") (string wanted "+/0" end) wanted)) (string/format "%s of length %d" name (length wanted)))
+      (assert (= 1 (get {wanted 1} (if (= name "accumulate") (string/slice got 0 (length wanted)) got))) "hash of capture")
+      # Fails for strings without the 0
+      (when (get root-env 'os/getenv) (assert (nil? (os/getenv got)) "end of capture")))))
+(check-peg '(% (any (+ (* "a" (constant :key)) (* "b" (constant symbol)) (* "1" (constant 2.5)) (* " " (constant nil)) (* "\n" (constant @"buffer")) (<- 1)))) ;peg-texts)
+(check-peg ~(any (+ (cmt (<- "a") ,(fn [x] nil)) (cmt (<- "a") ,(fn [x] false)) (cmt (* (<- 1) ($)) ,(fn [& xs] (tuple/slice xs))) (<- 1))) ;peg-texts)
+(check-peg ~(any (+ (* "a" (/ "" ,(fn [& xs] (length xs)))) (/ (* (<- 1) (<- 1)) ,(fn [& xs] (length xs))) (/ (<- 1) ,error))) ;peg-texts)
+(check-peg ~(any (* (cmt (<- 1) ,string? :a) (backref :a) (? (/ (<- "b") ,length :a)) (backref :a) ($ :a) (constant 5 :b) (backref :b) (backref :a))) ;peg-texts)
+(check-peg ~(any (% (* (<- 1 :a) (% (<- 1 :b)) (backref :a) (backref :b) ($) (constant "x" :b)))) ;peg-texts)
+(check-peg ~(% (any (+ (/ (* (<- "a") (<- 1)) ,(fn [x y] (string y x))) (/ (<- 1) ,(fn [x] @[x]))))) ;peg-texts)
+
+(check-peg ~(* (/ (* (<- 1 :a) (<- (? 1) :b)) ,(fn [& xs] (length xs)) :c) (backref :a) (backref :b) (backref :c)) ;peg-texts)
+(check-peg ~(* (cmt (* (<- 1 :a) (<- (? 1) :b)) ,(fn [& xs] (length xs))) (backref :a) (backref :b)) ;peg-texts)
+(check-peg ~(* (/ (<- 1 :a) "x" :b) (backref :a) (backref :b)) ;peg-texts)
+(for n 0 40
+  (check-peg ~(* (between ,n ,n (<- 1 :b)) (<- "|" :a) (any (<- 1 :b)) (backref :a)) (string (string/repeat "x" n) "|" (string/repeat "y" 100))))
+(each [grammar text]
+  [['(* (any (<- 1 :a)) (backref :a)) (string/repeat "ab" 5000)]
+   ['(any (+ (* "a" ($ :a)) (<- 1))) (string/repeat "ab" 5000)]
+   ['(% (any (<- 1))) (string/repeat "ab" 50000)]
+   ['(% (any (<- (between 1 100 1)))) (string/repeat "abcdefghijk" 9000)]
+   ['(any (+ (* "|" (% (any (if-not "|" (<- 1)))) "|") 1)) (string "|" (string/repeat "ab" 50000) "|abc|" (string/repeat "xyz" 40000) "|")]]
+  (assert (deep= ;(map |(peg/match $ text) (pair-peg grammar))) (string/format "%n on long text" grammar)))
+(let [matches (seq [p :in (pair-peg '(any (<- 1)))]
+                (gccollect)
+                (def before (gcinterval))
+                (gcsetinterval 100000)
+                (def weak (table/weak-values 1))
+                ((fn [] (put weak 1 @[1 2 3])))
+                ((fn [& xs] (length xs)) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+                (var i 0)
+                (while (and (< i 100000) (pos? (length weak))) (peg/match p "abcdefghijklmnopqrst") (++ i))
+                (gcsetinterval before)
+                i)]
+  (assert (< 10 (matches 0) 10000) "captures were collected")
+  (assert (= ;matches) (string/format "captures collected after %n" matches)))
+
+# Strings from captures are garbage like all others
+(def capture-all (codegen/compile (peg/compile '(any (<- 1)))))
+(def before-captures (gcinterval))
+(gcsetinterval 5000)
+(repeat 200 (assert (deep= @["x" "yz"] (peg/match (codegen/compile (peg/compile '(* (<- 1) (<- 2)))) "xyz")) "captures with garbage")
+  (assert (= 300 (length (peg/match capture-all (string/repeat "ab1" 100)))) "many captures"))
+(gcsetinterval before-captures)
 
 # Many patterns, whose code is freed
 (repeat 200 (codegen/compile (peg/compile '(<- (some :d)))))

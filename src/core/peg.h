@@ -42,6 +42,7 @@ typedef struct {
     const uint32_t *bytecode;
     const Janet *constants;
     const JanetPegCode *machine_code; /* NULL if only interpreted */
+    void *vm; /* &janet_vm, for machine code */
     JanetArray *captures;
     JanetBuffer *scratch;
     int32_t scratch_start;
@@ -87,6 +88,9 @@ const uint8_t *janet_codegen_match(const JanetPegCode *pc, uint32_t index, PegSt
 
 /* Evaluate a rule. Rules inside of it use machine code if there is some. */
 const uint8_t *janet_peg_interpret(PegState *s, const uint32_t *rule, const uint8_t *text);
+
+/* Add a capture to the captures or to the scratch buffer, and to the tagged captures */
+void janet_peg_push(PegState *s, Janet capture, uint32_t tag);
 
 /* Finish a rule after the rule inside of it has matched from text to result, with cs
  * from before that. Creates the capture, and returns 0 if there is no match after all.

@@ -2074,6 +2074,23 @@ static int cg_find_layout(PairLayout *layout, uint32_t opcode) {
     return found == count;
 }
 
+/* Take the first block from the free list of the size class in rax, as janet_gcalloc. The
+ * contents after the head are at data. The size still has to be counted. Uses rcx and rdx. */
+static void cg_track_contents(Codegen *c, Reg vm, Reg data, int32_t head, enum JanetMemoryType type) {
+    cg_op_rm(c, CG_W | CG_LEA, RDX, vm, CG_FIELD(JanetVM, gc_free));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, data, CG_FIELD(JanetGCObject, data.next) - head);
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RCX, RDX, RAX, 3);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, RAX, JANET_MEM_CLASS_SHIFT);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, RAX);
+    cg_emit4(c, (int32_t) type);
+    cg_op_rm(c, CG_MOV_STORE, RAX, data, CG_FIELD(JanetGCObject, flags) - head);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, vm, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, data, CG_FIELD(JanetGCObject, data.next) - head);
+    cg_op_rm(c, CG_W | CG_LEA, RCX, data, -head);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, vm, CG_FIELD(JanetVM, blocks));
+    cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, vm, CG_FIELD(JanetVM, block_count));
+}
+
 /* Hash the bits of rsi to edi, as janet_hash_u64 */
 static void cg_hash_bits(Codegen *c) {
     static const uint64_t factors[] = { 0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL };
@@ -4394,18 +4411,7 @@ static void cg_stub_tuple(Codegen *c) {
     cg_op_rm(c, CG_W | CG_ADD, RDX, CG_VM, CG_FIELD(JanetVM, next_collection));
     cg_op_rm(c, CG_LEA, RAX, count, head + JANET_GC_POOL_UNIT - 1);
     cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, 4);
-    cg_op_rm(c, CG_W | CG_LEA, RDX, CG_VM, CG_FIELD(JanetVM, gc_free));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, data, CG_TUPLE_FIELD(gc.data.next));
-    cg_op_rx(c, CG_W | CG_MOV_STORE, RCX, RDX, RAX, 3);
-    cg_shift_imm(c, 0, CG_SHIFT_SHL, RAX, JANET_MEM_CLASS_SHIFT);
-    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, RAX);
-    cg_emit4(c, JANET_MEMORY_TUPLE);
-    cg_op_rm(c, CG_MOV_STORE, RAX, data, CG_TUPLE_FIELD(gc.flags));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, blocks));
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, data, CG_TUPLE_FIELD(gc.data.next));
-    cg_op_rm(c, CG_W | CG_LEA, RCX, data, -head);
-    cg_op_rm(c, CG_W | CG_MOV_STORE, RCX, CG_VM, CG_FIELD(JanetVM, blocks));
-    cg_op_rm(c, CG_W | CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, block_count));
+    cg_track_contents(c, CG_VM, data, head, JANET_MEMORY_TUPLE);
     cg_op_rr(c, CG_W | CG_MOV_STORE, data, RAX);
     cg_find_return(c, MATCH_BITS, 0);
 
@@ -6359,6 +6365,8 @@ typedef struct {
     size_t procedure_count;
     size_t procedure_capacity;
     size_t interpret;    /* Offset of the code that leaves the rule in RSI to the interpreter */
+    size_t capture;      /* Of the code that captures the text from RDX to CG_PEG_TEXT with the tag in RSI */
+    size_t push;         /* Of the code that captures the value in RAX with the tag in RSI */
     int accumulates;     /* If the mode is ever PEG_MODE_ACCUMULATE */
 
     /* Current procedure. Emitting it for the first time shows what it needs. */
@@ -6961,7 +6969,94 @@ static void cg_peg_search(PegCodegen *p, const uint32_t *rule, PegJumps *fail, P
     cg_jump_here(c, retry);
 }
 
-/* Rules that do something with a match of another rule by a function in janet_peg_ends */
+/* Finish a rule by its function in janet_peg_ends, with the text at a slot, and the CapState after it */
+static void cg_peg_end(PegCodegen *p, const uint32_t *rule, PegJumps *fail, int slot) {
+    Codegen *c = &p->c;
+    int32_t state = 8 * (slot + 1);
+    p->has_calls = 1;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_STATE, RDI);
+    cg_peg_load_rule(p, RSI, rule);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RSP, 8 * slot);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RCX);
+    if (*rule != RULE_CAPTURE_NUM) {
+        /* Without tags, their count is always 0. The scratch buffer does not change unless
+         * something accumulates. */
+        cg_op_rm(c, (p->peg->has_backref ? CG_W : 0) | CG_MOV_LOAD, R8, RSP, state);
+        if (p->accumulates) cg_op_rm(c, CG_MOV_LOAD, R9, RSP, state + CG_FIELD(CapState, scratch));
+        else {
+            cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, CG_PEG_STATE, CG_PEG_FIELD(scratch));
+            cg_op_rm(c, CG_MOV_LOAD, R9, R9, CG_FIELD(JanetBuffer, count));
+        }
+    }
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_peg_ends[*rule]);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rr(c, CG_TEST, RAX, RAX);
+    cg_peg_jump(c, CC_E, fail);
+}
+
+/* Call the code at p->capture or p->push */
+static void cg_peg_add(PegCodegen *p, size_t target, uint32_t tag) {
+    p->has_calls = 1;
+    if (p->peg->has_backref) {
+        cg_op_rr(&p->c, 0xC7, 0, RSI); /* mov esi, imm */
+        cg_emit4(&p->c, (int32_t) tag);
+    }
+    cg_peg_call_offset(p, CG_PEG_CALL, target);
+}
+
+/* Finish a rule that replaces captures, with the CapState at a slot. Returns 0 without
+ * emitting anything if this is left to the function in janet_peg_ends. */
+static int cg_peg_replace(PegCodegen *p, const uint32_t *rule, PegJumps *fail, int slot) {
+    Codegen *c = &p->c;
+    const Janet constant = p->peg->constants[rule[2]];
+    const Reg count = RSI, values = RDX, first = RAX, value = RDX;
+    int32_t cap = 8 * slot + CG_FIELD(CapState, cap);
+    if (*rule == RULE_MATCHSPLICE) return 0;
+    switch (janet_type(constant)) {
+        default:
+            if (*rule != RULE_REPLACE) return 0;
+            cg_peg_restore_captures(p, slot, 1);
+            cg_mov_imm64(c, RAX, constant.u64);
+            cg_peg_add(p, p->push, rule[3]);
+            return 1;
+        case JANET_STRUCT:
+        case JANET_TABLE:
+            return 0;
+        case JANET_CFUNCTION:
+        case JANET_FUNCTION:
+            break;
+    }
+    p->has_calls = 1;
+    cg_op_rm(c, CG_MOVSXD_LOAD, first, RSP, cap);
+    cg_op_rm(c, CG_MOV_LOAD, count, CG_PEG_CAPTURES, CG_FIELD(JanetArray, count));
+    cg_op_rr(c, 0x29, first, count); /* sub count, first */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, values, CG_PEG_CAPTURES, CG_FIELD(JanetArray, data));
+    cg_op_rx(c, CG_W | CG_LEA, values, values, first, 3);
+    if (janet_checktype(constant, JANET_FUNCTION)) {
+        cg_mov_imm64(c, RDI, (uint64_t)(uintptr_t) janet_unwrap_function(constant));
+        cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_call);
+    } else {
+        cg_op_rr(c, CG_MOV_STORE, count, RDI);
+        cg_op_rr(c, CG_W | CG_MOV_STORE, values, RSI);
+        cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_unwrap_cfunction(constant));
+    }
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, value);
+    cg_peg_restore_captures(p, slot, 1);
+    if (*rule == RULE_MATCHTIME) {
+        const Janet falsy[] = { janet_wrap_nil(), janet_wrap_false() };
+        for (int i = 0; i < 2; i++) {
+            cg_mov_imm64(c, RCX, falsy[i].u64);
+            cg_op_rr(c, CG_W | CG_CMP, RCX, value);
+            cg_peg_jump(c, CC_E, fail);
+        }
+    }
+    cg_op_rr(c, CG_W | CG_MOV_STORE, value, RAX);
+    cg_peg_add(p, p->push, rule[3]);
+    return 1;
+}
+
+/* Rules that do something with a match of another rule, here or by a function in janet_peg_ends */
 static void cg_peg_capture(PegCodegen *p, const uint32_t *rule, PegJumps *fail, PegPlace place) {
     Codegen *c = &p->c;
     int uses_state = *rule != RULE_CAPTURE && *rule != RULE_CAPTURE_NUM;
@@ -6997,25 +7092,12 @@ static void cg_peg_capture(PegCodegen *p, const uint32_t *rule, PegJumps *fail, 
         cg_op_rm(c, CG_MOV_LOAD, RAX, RSP, state + CG_PEG_MODE_OFFSET);
         cg_op_rm(c, CG_MOV_STORE, RAX, CG_PEG_STATE, CG_PEG_FIELD(mode));
     }
-    p->has_calls = 1;
-    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_STATE, RDI);
-    cg_peg_load_rule(p, RSI, rule);
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RSP, 8 * place.slot);
-    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RCX);
-    if (uses_state) {
-        /* Without tags, their count is always 0. The scratch buffer does not change unless
-         * something accumulates. */
-        cg_op_rm(c, (p->peg->has_backref ? CG_W : 0) | CG_MOV_LOAD, R8, RSP, state);
-        if (p->accumulates) cg_op_rm(c, CG_MOV_LOAD, R9, RSP, state + CG_FIELD(CapState, scratch));
-        else {
-            cg_op_rm(c, CG_W | CG_MOV_LOAD, R9, CG_PEG_STATE, CG_PEG_FIELD(scratch));
-            cg_op_rm(c, CG_MOV_LOAD, R9, R9, CG_FIELD(JanetBuffer, count));
-        }
+    if (*rule == RULE_CAPTURE) {
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RSP, 8 * place.slot);
+        cg_peg_add(p, p->capture, rule[2]);
+    } else if ((*rule != RULE_REPLACE && *rule != RULE_MATCHTIME) || !cg_peg_replace(p, rule, fail, place.slot + 1)) {
+        cg_peg_end(p, rule, fail, place.slot);
     }
-    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_peg_ends[*rule]);
-    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
-    cg_op_rr(c, CG_TEST, RAX, RAX);
-    cg_peg_jump(c, CC_E, fail);
     if (differs) {
         cg_peg_jump(c, CC_ALWAYS, &done);
         cg_peg_land(c, &differs);
@@ -7129,6 +7211,17 @@ static void cg_peg_rule(PegCodegen *p, uint32_t index, PegJumps *fail, PegPlace 
             if (has_captures) cg_peg_restore_captures(p, place.slot, *rule == RULE_ONLY_TAGS);
             return;
         }
+        case RULE_CONSTANT:
+            cg_mov_imm64(c, RAX, p->peg->constants[rule[1]].u64);
+            cg_peg_add(p, p->push, rule[2]);
+            return;
+        case RULE_POSITION:
+            cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, RAX);
+            cg_op_rm(c, CG_W | CG_SUB_LOAD, RAX, CG_PEG_STATE, CG_PEG_FIELD(text_start));
+            cg_int_to_xmm(c, 0, RAX);
+            cg_op_rr(c, CG_MOVQ_REG_XMM, 0, RAX);
+            cg_peg_add(p, p->push, rule[1]);
+            return;
         case RULE_CAPTURE:
         case RULE_CAPTURE_NUM:
         case RULE_ACCUMULATE:
@@ -7183,6 +7276,228 @@ static void cg_peg_procedure(PegCodegen *p, uint32_t index) {
     }
 }
 
+/* Copy the text of length ecx from r8 to r9. This never reads or writes anything besides it.
+ * With a hash, this updates the start of a hash in r10 and leaves the last bits for it
+ * in rax, as janet_string_calchash. Moves r9 so that r9 + rcx is the end. Uses rdx and rsi. */
+static void cg_copy_text(Codegen *c, int with_hash) {
+    const Reg from = R8, to = R9, length = RCX, hash = R10, word = RDX, middle = RSI;
+    size_t loop = c->count;
+    cg_cmp_imm(c, length, 8);
+    size_t no_word = cg_jump_start(c, CC_L);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, word, from, 0);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, word, to, 0);
+    if (with_hash) {
+        cg_mov_imm64(c, RAX, 0xc2b2ae3d27d4eb4fULL);
+        cg_op_rr(c, CG_W | CG_IMUL, word, RAX);
+        cg_op_rr(c, CG_W | CG_ADD, word, hash);
+        cg_shift_imm(c, CG_W, CG_SHIFT_ROL, hash, 31);
+        cg_mov_imm64(c, RAX, 0x9e3779b185ebca87ULL);
+        cg_op_rr(c, CG_W | CG_IMUL, hash, RAX);
+    }
+    cg_op_rm(c, CG_W | CG_LEA, from, from, 8);
+    cg_op_rm(c, CG_W | CG_LEA, to, to, 8);
+    cg_op_rm(c, CG_LEA, length, length, -8);
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), loop);
+
+    /* 4 to 7 bytes in two parts that can overlap */
+    cg_jump_here(c, no_word);
+    cg_cmp_imm(c, length, 4);
+    size_t is_short = cg_jump_start(c, CC_L);
+    cg_op_rm(c, CG_MOV_LOAD, RAX, from, 0);
+    cg_op_rm(c, CG_MOV_STORE, RAX, to, 0);
+    cg_op_rx(c, CG_MOV_LOAD, word, from, length, 0);
+    c->code[c->count - 1] = (uint8_t) -4;
+    cg_op_rx(c, CG_MOV_STORE, word, to, length, 0);
+    c->code[c->count - 1] = (uint8_t) -4;
+    if (with_hash) {
+        cg_shift_imm(c, CG_W, CG_SHIFT_SHL, word, 32);
+        cg_op_rr(c, CG_W | CG_OR, word, RAX);
+    }
+    size_t done = cg_jump_start(c, CC_ALWAYS);
+
+    /* The first, middle and last one of up to 3 bytes */
+    cg_jump_here(c, is_short);
+    if (with_hash) cg_op_rr(c, CG_XOR, RAX, RAX);
+    cg_op_rr(c, CG_TEST, length, length);
+    size_t is_empty = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_MOVZX_LOAD8, RAX, from, 0);
+    cg_op_rm(c, 0x88, RAX, to, 0); /* mov byte */
+    cg_op_rr(c, CG_MOV_STORE, length, middle);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, middle, 1);
+    cg_op_rx(c, CG_MOVZX_LOAD8, word, from, middle, 0);
+    cg_op_rx(c, 0x88, word, to, middle, 0);
+    if (with_hash) {
+        cg_shift_imm(c, 0, CG_SHIFT_SHL, RAX, 16);
+        cg_shift_imm(c, 0, CG_SHIFT_SHL, word, 24);
+        cg_op_rr(c, CG_OR, word, RAX);
+    }
+    cg_op_rx(c, CG_MOVZX_LOAD8, word, from, length, 0);
+    c->code[c->count - 1] = (uint8_t) -1;
+    cg_op_rx(c, 0x88, word, to, length, 0);
+    c->code[c->count - 1] = (uint8_t) -1;
+    if (with_hash) {
+        cg_op_rr(c, CG_OR, word, RAX);
+        cg_op_rr(c, CG_MOV_STORE, length, word);
+        cg_shift_imm(c, 0, CG_SHIFT_SHL, word, 8);
+        cg_op_rr(c, CG_OR, word, RAX);
+    }
+    cg_jump_here(c, is_empty);
+    cg_jump_here(c, done);
+}
+
+/* The free lists need these, and the hash of strings has to be the one of cg_copy_text */
+#if JANET_GC_POOL_MAX > 0 && !defined(JANET_PRF)
+#define CG_PEG_STRING_MAX (JANET_GC_POOL_MAX - (int32_t) sizeof(JanetStringHead) - 1)
+#endif
+
+/* The code at p->capture, which goes on with the code at p->push */
+static void cg_peg_emit_capture(PegCodegen *p, size_t append) {
+    Codegen *c = &p->c;
+    const Reg from = R8, to = R9, length = RCX;
+    p->capture = c->count;
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_TEXT, length);
+    cg_op_rr(c, CG_W | 0x29, RDX, length); /* sub length, rdx */
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RDX, from);
+    if (p->accumulates && !p->peg->has_backref) {
+        cg_cmp_mem_imm(c, CG_PEG_STATE, CG_PEG_FIELD(mode), PEG_MODE_ACCUMULATE);
+        cg_jump_patch(c, cg_jump_start(c, CC_E), append);
+    }
+    cg_emit1(c, 0x56); /* push rsi, which also aligns the machine stack */
+#ifdef CG_PEG_STRING_MAX
+    const int32_t head = (int32_t) sizeof(JanetStringHead);
+    const Reg vm = RDI, hash = R10, data = R11;
+    SlowJumps use_c = { {0}, 0 };
+    cg_cmp_imm(c, length, CG_PEG_STRING_MAX);
+    cg_slow_if(c, &use_c, CC_A);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, vm, CG_PEG_STATE, CG_PEG_FIELD(vm));
+    cg_op_rm(c, CG_LEA, RAX, length, head + 1 + JANET_GC_POOL_UNIT - 1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, RAX, 4);
+    cg_op_rm(c, CG_W | CG_LEA, RDX, vm, CG_FIELD(JanetVM, gc_free));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, data, RDX, RAX, 3);
+    cg_op_rr(c, CG_W | CG_TEST, data, data);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_op_rm(c, CG_W | CG_LEA, data, data, head);
+    cg_op_rm(c, CG_MOV_STORE, length, data, CG_STRING_FIELD(length));
+    cg_op_rm(c, CG_W | CG_LEA, RDX, length, head + 1);
+    cg_op_rm(c, CG_W | CG_ADD, RDX, vm, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_LEA, hash, length, 1);
+    cg_op_rr(c, CG_MOV_STORE, length, RSI);
+    cg_track_contents(c, vm, data, head, JANET_MEMORY_STRING);
+    cg_op_rr(c, CG_MOV_STORE, RSI, length);
+    cg_mov_imm64(c, RAX, 0x9e3779b97f4a7c15ULL);
+    cg_op_rr(c, CG_W | CG_IMUL, hash, RAX);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, data, to);
+    cg_copy_text(c, 1);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, RSI);
+    cg_op_rr(c, CG_W | CG_XOR, hash, RSI);
+    cg_op_rr(c, CG_XOR, RAX, RAX);
+    cg_op_rx(c, 0x88, RAX, to, length, 0); /* mov byte */
+    cg_hash_bits(c);
+    cg_op_rm(c, CG_MOV_STORE, RDI, data, CG_STRING_FIELD(hash));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, data, RAX);
+    size_t done = cg_jump_start(c, CC_ALWAYS);
+    cg_slow_here(c, &use_c);
+#endif
+    cg_op_rr(c, CG_W | CG_MOV_STORE, from, RDI);
+    cg_op_rr(c, CG_MOV_STORE, length, RSI);
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_string);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+#ifdef CG_PEG_STRING_MAX
+    cg_jump_here(c, done);
+#endif
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_STRING));
+    cg_op_rr(c, CG_W | CG_OR, RCX, RAX);
+    cg_emit1(c, 0x5E); /* pop rsi */
+}
+
+/* The code at p->push, which does the same as janet_peg_push */
+static void cg_peg_emit_push(PegCodegen *p, size_t append) {
+    Codegen *c = &p->c;
+    const Reg value = RAX, tag = RSI, tagged = R8, tags = R9, count = RCX, data = RDX;
+    SlowJumps use_c = { {0}, 0 };
+    PegJumps accumulate = 0;
+    p->push = c->count;
+    if (p->accumulates) {
+        cg_cmp_mem_imm(c, CG_PEG_STATE, CG_PEG_FIELD(mode), PEG_MODE_NORMAL);
+        cg_peg_jump(c, CC_NE, &accumulate);
+    }
+    if (p->peg->has_backref) {
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, tagged, CG_PEG_STATE, CG_PEG_FIELD(tagged_captures));
+        cg_op_rm(c, CG_MOV_LOAD, count, tagged, CG_FIELD(JanetArray, count));
+        cg_op_rm(c, CG_CMP_LOAD, count, tagged, CG_FIELD(JanetArray, capacity));
+        cg_slow_if(c, &use_c, CC_GE);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, tags, CG_PEG_STATE, CG_PEG_FIELD(tags));
+        cg_op_rm(c, CG_MOV_LOAD, count, tags, CG_FIELD(JanetBuffer, count));
+        cg_op_rm(c, CG_CMP_LOAD, count, tags, CG_FIELD(JanetBuffer, capacity));
+        cg_slow_if(c, &use_c, CC_GE);
+    }
+    cg_op_rm(c, CG_MOV_LOAD, count, CG_PEG_CAPTURES, CG_FIELD(JanetArray, count));
+    cg_op_rm(c, CG_CMP_LOAD, count, CG_PEG_CAPTURES, CG_FIELD(JanetArray, capacity));
+    cg_slow_if(c, &use_c, CC_GE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_PEG_CAPTURES, CG_FIELD(JanetArray, data));
+    cg_op_rx(c, CG_W | CG_MOV_STORE, value, data, count, 3);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, CG_PEG_CAPTURES, CG_FIELD(JanetArray, count));
+    if (p->peg->has_backref) {
+        cg_op_rm(c, CG_MOV_LOAD, count, tagged, CG_FIELD(JanetArray, count));
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, data, tagged, CG_FIELD(JanetArray, data));
+        cg_op_rx(c, CG_W | CG_MOV_STORE, value, data, count, 3);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, tagged, CG_FIELD(JanetArray, count));
+        cg_op_rm(c, CG_MOV_LOAD, count, tags, CG_FIELD(JanetBuffer, count));
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, data, tags, CG_FIELD(JanetBuffer, data));
+        cg_op_rr(c, CG_MOV_STORE, tag, RAX);
+        cg_op_rx(c, 0x88, RAX, data, count, 0); /* mov byte */
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, tags, CG_FIELD(JanetBuffer, count));
+    }
+    cg_emit1(c, 0xC3); /* ret */
+
+    cg_peg_land(c, &accumulate);
+    if (p->accumulates && !p->peg->has_backref) {
+        const Reg text = R8, type = RCX;
+        cg_op_rr(c, CG_W | CG_MOV_STORE, value, text);
+        cg_split_pointer(c, text, type);
+        cg_cmp_imm(c, type, CG_TAG(JANET_STRING));
+        cg_slow_if(c, &use_c, CC_NE);
+        cg_op_rm(c, CG_MOV_LOAD, RCX, text, CG_STRING_FIELD(length));
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), append);
+    }
+    cg_slow_here(c, &use_c);
+    cg_op_rr(c, CG_MOV_STORE, tag, RDX);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, value, RSI);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, CG_PEG_STATE, RDI);
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_peg_push);
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, -8);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, 8);
+    cg_emit1(c, 0xC3); /* ret */
+}
+
+/* Add the text of length ecx at r8 to the scratch buffer */
+static void cg_peg_emit_append(PegCodegen *p) {
+    Codegen *c = &p->c;
+    const Reg from = R8, to = R9, length = RCX, buffer = RDI;
+    SlowJumps use_c = { {0}, 0 };
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, buffer, CG_PEG_STATE, CG_PEG_FIELD(scratch));
+    cg_cmp_imm(c, length, CG_PUSH_LIMIT);
+    cg_slow_if(c, &use_c, CC_A);
+    cg_op_rm(c, CG_MOVSXD_LOAD, to, buffer, CG_FIELD(JanetBuffer, count));
+    cg_op_rm(c, CG_MOVSXD_LOAD, RDX, buffer, CG_FIELD(JanetBuffer, capacity));
+    cg_op_rx(c, CG_W | CG_LEA, RAX, to, length, 0);
+    cg_op_rr(c, CG_W | CG_CMP, RDX, RAX);
+    cg_slow_if(c, &use_c, CC_G);
+    cg_op_rm(c, CG_MOV_STORE, RAX, buffer, CG_FIELD(JanetBuffer, count));
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, to, buffer, CG_FIELD(JanetBuffer, data));
+    cg_copy_text(c, 0);
+    cg_emit1(c, 0xC3); /* ret */
+    cg_slow_here(c, &use_c);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, from, RSI);
+    cg_op_rr(c, CG_MOV_STORE, length, RDX);
+    cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_buffer_push_bytes);
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, -8);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rm(c, CG_W | CG_LEA, RSP, RSP, 8);
+    cg_emit1(c, 0xC3); /* ret */
+}
+
 /* Code that all patterns start with */
 static void cg_peg_prologue(PegCodegen *p) {
     Codegen *c = &p->c;
@@ -7226,6 +7541,11 @@ static void cg_peg_prologue(PegCodegen *p) {
     cg_peg_land(c, &differs);
     cg_emit1(c, 0xF9); /* stc */
     cg_emit1(c, 0xC3); /* ret */
+
+    size_t append = c->count;
+    if (p->accumulates && !p->peg->has_backref) cg_peg_emit_append(p);
+    cg_peg_emit_capture(p, append);
+    cg_peg_emit_push(p, append);
 }
 
 int janet_codegen_compile_peg(JanetPeg *peg) {
