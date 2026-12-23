@@ -46,6 +46,7 @@
 #include "util.h"
 #endif
 
+#include <float.h>
 #include <locale.h>
 #include <math.h>
 #include <string.h>
@@ -248,6 +249,42 @@ static double convert(
            : bignat_extract(mant, exponent2);
 }
 
+/* Scan the decimal digits of a short number after its sign, with at most one point in between.
+ * Returns 0 for everything else, which includes all errors.
+ *
+ * The digits and the power of ten are exact as doubles, so only the division rounds. As the digits
+ * have at most 53 bits, the result is never halfway between two doubles, and is the one of convert. */
+static int scan_short(const uint8_t *str, const uint8_t *end, double *out) {
+#if FLT_EVAL_METHOD == 0
+    static const double tens[] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+    };
+    const uint8_t *point = NULL;
+    uint64_t digits = 0;
+    /* The most characters that cannot overflow */
+    if (end - str > 19) return 0;
+    for (const uint8_t *c = str; c < end; c++) {
+        unsigned digit = (unsigned) *c - '0';
+        if (digit <= 9) {
+            digits = digits * 10 + digit;
+        } else if (*c == '.' && !point) {
+            point = c;
+        } else {
+            return 0;
+        }
+    }
+    if (end - str == (point ? 1 : 0) || digits > ((uint64_t) 1 << 53)) return 0;
+    *out = (double) digits;
+    if (point) *out /= tens[end - point - 1];
+    return 1;
+#else
+    (void) str;
+    (void) end;
+    (void) out;
+    return 0;
+#endif
+}
+
 /* Scan a real (double) from a string. If the string cannot be converted into
  * and integer, return 0. */
 int janet_scan_number_base(
@@ -278,6 +315,11 @@ int janet_scan_number_base(
         str++;
     } else if (*str == '+') {
         str++;
+    }
+
+    if ((base == 0 || base == 10) && scan_short(str, end, out)) {
+        if (neg) *out = -*out;
+        return 0;
     }
 
     /* Check for leading 0x or digit digit r */
