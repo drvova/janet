@@ -304,6 +304,8 @@ static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale
 #define CG_OR (0x09)
 #define CG_CMP (0x39)
 #define CG_IMUL (0x0FAF)
+#define CG_BT (0x0FA3)
+#define CG_CMOVAE_LOAD (0x0F43)
 #define CG_TEST_IMM (0xF7)
 #define CG_MOVZX_LOAD8 (0x0FB6)
 #define CG_MOVZX_LOAD16 (0x0FB7)
@@ -3122,20 +3124,85 @@ static void cg_stub_return(Codegen *c) {
     cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_exit));
 }
 
-/* janet_fiber_detach_env, which only keeps rax, rdx, rsi, rdi, r8, r9 and r10 */
+/* janet_fiber_detach_env for a frame whose variables closures have captured. Keeps rax,
+ * rdx, rsi, rdi, r8, r9 and r10. */
 static void cg_stub_detach(Codegen *c) {
-    static const uint8_t save[] = { /* This also aligns the machine stack */
-        0x50, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52 /* push rax, rdx, rsi, rdi, r8, r9, r10 */
+    static const uint8_t save[] = { 0x50, 0x52, 0x56, 0x57 };          /* push rax, rdx, rsi, rdi */
+    static const uint8_t restore[] = { 0x5F, 0x5E, 0x5A, 0x58, 0xC3 }; /* pop rdi, rsi, rdx, rax, ret */
+    static const uint8_t save_more[] = { /* This also aligns the machine stack */
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52 /* push r8, r9, r10 */
     };
-    static const uint8_t restore[] = {
-        0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x58, /* pop r10, r9, r8, rdi, rsi, rdx, rax */
-        0xC3 /* ret */
-    };
+    static const uint8_t restore_more[] = { 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58 }; /* pop r10, r9, r8 */
+    const int32_t head = (int32_t) sizeof(JanetGCValues);
+    const Reg env = RCX, data = R11, size = RAX, units = RSI, lists = RDI;
+    const Reg slot = RAX, captured = RDX, value = RSI, nil = RDI;
+    SlowJumps use_c = { {0}, 0 };
+
     cg_emit_bytes(c, save, sizeof(save));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, env, CG_STACK, CG_FRAME(env));
+    cg_cmp_mem_imm(c, env, CG_FIELD(JanetFuncEnv, offset), 0);
+    cg_slow_if(c, &use_c, CC_LE);
+    cg_op_rm(c, CG_MOV_LOAD, size, env, CG_FIELD(JanetFuncEnv, length));
+    cg_op_rm(c, CG_LEA, RDX, size, -1);
+    cg_cmp_imm(c, RDX, CG_ARRAY_MAX - 1);
+    cg_slow_if(c, &use_c, CC_A);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, size, 3);
+    cg_op_rm(c, CG_LEA, units, size, head + JANET_GC_POOL_UNIT - 1);
+    cg_shift_imm(c, 0, CG_SHIFT_SHR, units, 4);
+    cg_op_rm(c, CG_W | CG_LEA, lists, CG_VM, CG_FIELD(JanetVM, gc_free));
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, data, lists, units, 3);
+    cg_op_rr(c, CG_W | CG_TEST, data, data);
+    cg_slow_if(c, &use_c, CC_E);
+
+    /* Track the block, as janet_gcalloc_values */
+    cg_op_rm(c, CG_W | CG_ADD, size, CG_VM, CG_FIELD(JanetVM, next_collection));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, data, CG_FIELD(JanetGCObject, data.next));
+    cg_op_rx(c, CG_W | CG_MOV_STORE, RDX, lists, units, 3);
+    cg_op_rm(c, CG_ALU_IMM, CG_ALU_IMM_OR, env, CG_FIELD(JanetFuncEnv, gc.flags));
+    cg_emit4(c, JANET_MEM_POOLED_VALUES);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, units, 4);
+    cg_op_rm(c, CG_W | CG_ADD, units, CG_VM, CG_FIELD(JanetVM, gc_pool_values));
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, units, JANET_MEM_CLASS_SHIFT - 4);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, units);
+    cg_emit4(c, JANET_GC_VALUES_MARK);
+    cg_op_rm(c, CG_MOV_STORE, units, data, CG_FIELD(JanetGCValues, flags));
+
+    cg_op_rm(c, CG_W | CG_LEA, data, data, head);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, data, env, CG_FIELD(JanetFuncEnv, as.values));
+    cg_op_rm(c, CG_MOV_LOAD, slot, env, CG_FIELD(JanetFuncEnv, length));
+    cg_op_rm(c, CG_MOV_STORE_IMM, 0, env, CG_FIELD(JanetFuncEnv, offset));
+    cg_emit4(c, 0);
+    cg_op_rm(c, CG_W | CG_MOV_STORE_IMM, 0, CG_STACK, CG_FRAME(env));
+    cg_emit4(c, 0);
+
+    /* Everything is captured without a bitset, which has 32 bits per item */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_STACK, CG_FRAME(func));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, RCX, CG_FIELD(JanetFunction, def));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, RCX, CG_FIELD(JanetFuncDef, closure_bitset));
+    cg_mov_imm64(c, captured, UINT32_MAX);
+    cg_op_rr(c, CG_W | CG_TEST, RCX, RCX);
+    size_t no_bitset = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_MOV_LOAD, captured, RCX, 0);
+    cg_jump_here(c, no_bitset);
+    cg_mov_imm64(c, nil, janet_wrap_nil().u64);
+    size_t loop = c->count;
+    cg_op_rm(c, CG_LEA, slot, slot, -1);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, value, CG_STACK, slot, 3);
+    cg_op_rr(c, CG_BT, slot, captured);
+    cg_op_rr(c, CG_W | CG_CMOVAE_LOAD, value, nil);
+    cg_op_rx(c, CG_W | CG_MOV_STORE, value, data, slot, 3);
+    cg_op_rr(c, CG_TEST, slot, slot);
+    cg_jump_patch(c, cg_jump_start(c, CC_NE), loop);
+    size_t done = c->count;
+    cg_emit_bytes(c, restore, sizeof(restore));
+
+    cg_slow_here(c, &use_c);
+    cg_emit_bytes(c, save_more, sizeof(save_more));
     cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
     cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) janet_fiber_detach_env);
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
-    cg_emit_bytes(c, restore, sizeof(restore));
+    cg_emit_bytes(c, restore_more, sizeof(restore_more));
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), done);
 }
 
 /* How to compare keys */

@@ -262,6 +262,48 @@
   (g f 10 (table/weak-keys 1))
   (assert (= 0 (g f 100000 (table/weak-keys 1))) (string/format "%n collects garbage" form)))
 
+# Captured variables are copied when a function ends, for every size of its frame
+(loop [size :range [1 45]]
+  (def names (map |(symbol "v" $) (range size)))
+  (def definitions (seq [[i name] :pairs names] ~(var ,name [x ,i])))
+  (def changes (seq [[i name] :pairs names :when (= 0 (% i 3))] ~(set ,name [,name])))
+  (each [prefix end]
+    ~[[() (do (def show (fn [] ,(tuple/brackets ;names))) (def change (fn [] ,;changes nil)) [show change])]
+      [() (do (def show (fn [] ,(tuple/brackets (first names) (last names)))) (def change (fn [] (set ,(last names) x))) (tuple show change))]
+      [(defn- other [& xs] (var x xs) [(fn [] (if (function? (first x)) ((first x)) (length x))) (fn [] (def f (last x)) (if (function? f) (f)) (set x [x]) 1)])
+       (do (def show (fn [] ,(tuple/brackets ;names))) (other show (fn [] ,;changes)))]
+      [(defn- other [f] (def r (f)) [f (fn [] r)]) (do ,;changes (other (fn [] (++ x) ,(last names))))]
+      [() (do (def inner (fn [y] (var z y) (fn [] (++ z) (++ x) [x z ,(last names)]))) [(inner 5) (inner 6)])]]
+    (check-same ~(do ,prefix
+                   (defn callee [x0] (var x x0) ,;definitions ,end)
+                   (defn show-all [fs] (map |(if (function? $) ($) (map |(if (function? $) ($) $) $)) fs))
+                   (fn [n] (def out @[]) (for i 0 n (array/push out (callee i)))
+                     [(show-all (mapcat tuple ;out)) (show-all (mapcat tuple ;out)) (show-all (first out))]))
+                [1] [4])))
+# Only captured variables stay alive, the others become nil. Bytecode from asm can
+# do without a bitset, and then everything stays alive.
+(loop [extra :range [0 40 3] [captured kept] :in [['a 1] ['b 1] ['[a b] 2] ['x 0]] tail? :in [false true]]
+  (def unused (map |(symbol "u" $) (range extra)))
+  (def weak (table/weak-keys 10))
+  (def f (eval ~(do (defn- id [f] f)
+                  (fn [x weak] ,;(map |~(def ,$ @"unused") unused) (def a @"a") (def b @"b") (def c @"c")
+                    (put weak a 1) (put weak b 1) (put weak c 1) ,;(map |~(put weak ,$ 1) unused)
+                    ,(if tail? ~(id (fn [] ,captured)) ~(do (def r (fn [] ,captured)) r))))))
+  (codegen/compile f)
+  (def closures (seq [i :range [0 5]] (f i weak)))
+  (gccollect)
+  (assert (= (* 5 kept) (length weak)) (string/format "%d of %d variables stay alive" (length weak) (* 5 (+ 3 extra))))
+  (assert (deep= (map |($) closures) (seq [i :range [0 5]] (case captured 'a @"a" 'b @"b" 'x i [@"a" @"b"]))) "captured variables"))
+(each slots [3 20 21 22 60]
+  (def make (fn [] (asm ~{:arity 1 :slotcount ,slots
+                          :closures [{:arity 0 :slotcount 2 :environments [-1]
+                                      :bytecode [(ldu 0 0 0) (ldu 1 0 ,(- slots 1)) (push2 0 1) (mktup 0) (ret 0)]}]
+                          :bytecode [(movn ,(- slots 1) 0) (clo 1 0) (ret 1)]})))
+  (def [f g] [(make) (codegen/compile (make))])
+  (def results (seq [i :range [0 100]] [(f [i]) (g [i])]))
+  (gccollect)
+  (each [i [a b]] (pairs results) (assert (= [[i] [i]] (a) (b)) (string/format "%d variables without a bitset" slots))))
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])
