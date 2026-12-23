@@ -158,6 +158,7 @@ struct JanetVM {
     JanetGCChunk *gc_last_chunk; /* Only valid if there are chunks */
     size_t gc_chunk_count;
     size_t gc_pool_live; /* Bytes in chunks used by blocks that survived the last sweep */
+    size_t gc_pool_values; /* The same for values of arrays and function environments, at any time */
     size_t gc_pool_credit; /* Bytes allocated since chunks were last trimmed */
     size_t block_count;
     int gc_suspend;

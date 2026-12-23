@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
   `codegen/compile`, or all that are in use with `codegen/auto` or the new `-g` (`--codegen`) flag.
   Loops are specialized for numbers, which are kept in registers.
 - Allocate small garbage collected objects from per-VM chunks with free lists by size. Disable with `JANET_NO_GC_POOL`.
+  This includes the contents of small arrays, so C code must not free or replace the `data` of a `JanetArray` itself.
 - Fix garbage value in the error message for bitwise operators with a right hand side out of range.
 - Give `loop` an `:into` to specify where to accumulate: `(let [arr @[1 2 3]] (loop [:into arr x :range [4 7]] x) arr)`
 

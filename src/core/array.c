@@ -40,7 +40,7 @@ static void janet_array_impl(JanetArray *array, int32_t capacity) {
     Janet *data = NULL;
     if (capacity > 0) {
         janet_vm.next_collection += capacity * sizeof(Janet);
-        data = (Janet *) array_allocate(sizeof(Janet), capacity);
+        data = janet_gcalloc_values(&array->gc, capacity);
         if (NULL == data) {
             JANET_OUT_OF_MEMORY;
         }
@@ -69,7 +69,7 @@ JanetArray *janet_array_n(const Janet *elements, int32_t n) {
     JanetArray *array = janet_gcalloc(JANET_MEMORY_ARRAY, sizeof(JanetArray));
     array->capacity = n;
     array->count = n;
-    array->data = array_allocate(sizeof(Janet), (size_t) n);
+    array->data = janet_gcalloc_values(&array->gc, n);
     if (!array->data) {
         JANET_OUT_OF_MEMORY;
     }
@@ -85,7 +85,7 @@ void janet_array_ensure(JanetArray *array, int32_t capacity, int32_t growth) {
     int64_t new_capacity = ((int64_t) capacity) * growth;
     if (new_capacity > MAX_ARRAY_CAPACITY) new_capacity = MAX_ARRAY_CAPACITY;
     capacity = (int32_t) new_capacity;
-    newData = janet_realloc(old, capacity * sizeof(Janet));
+    newData = janet_gcrealloc_values(&array->gc, old, array->capacity, capacity);
     if (NULL == newData) {
         JANET_OUT_OF_MEMORY;
     }
@@ -375,7 +375,7 @@ JANET_CORE_FN(cfun_array_trim,
     JanetArray *array = janet_getarray(argv, 0);
     if (array->count) {
         if (array->count < array->capacity) {
-            Janet *newData = janet_realloc(array->data, array->count * sizeof(Janet));
+            Janet *newData = janet_gcrealloc_values(&array->gc, array->data, array->capacity, array->count);
             if (NULL == newData) {
                 JANET_OUT_OF_MEMORY;
             }
@@ -384,7 +384,7 @@ JANET_CORE_FN(cfun_array_trim,
         }
     } else {
         array->capacity = 0;
-        janet_free(array->data);
+        janet_gcfree_values(&array->gc, array->data);
         array->data = NULL;
     }
     return argv[0];

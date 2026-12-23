@@ -2064,6 +2064,7 @@ int janet_init(void) {
     janet_vm.gc_last_chunk = NULL;
     janet_vm.gc_chunk_count = 0;
     janet_vm.gc_pool_live = 0;
+    janet_vm.gc_pool_values = 0;
     janet_vm.gc_pool_credit = 0;
     janet_vm.gc_mark_phase = 0;
 

@@ -861,7 +861,7 @@ static const uint8_t *unmarshal_one_env(
             if (length == 0) {
                 janet_panic("invalid funcenv length");
             }
-            env->as.values = array_allocate(sizeof(Janet), length);
+            env->as.values = janet_gcalloc_values(&env->gc, length);
             if (!env->as.values) {
                 JANET_OUT_OF_MEMORY;
             }

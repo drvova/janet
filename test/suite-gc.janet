@@ -90,6 +90,52 @@
     (assert (every? (seq [[i t] :pairs newer] (= newer (t i)))) "weak tables after older ones are gone")
     (assert (every? (seq [[i t] :pairs others] (= newer (t i)))) "weak tables in reused memory")))
 
+# Arrays that change their size, compared to tuples. Contents move once there are enough.
+(def rng (math/rng 7))
+(defn random [n] (math/rng-int rng n))
+(defn slice [xs from &opt to] (tuple/slice xs from to))
+(def arrays (seq [_ :range [0 60]] @[]))
+(def models (array/new-filled 60 []))
+(for step 0 20000
+  (def i (random 60))
+  (def xs (arrays i))
+  (def model (models i))
+  (def n (length model))
+  (put models i
+       (case (random 13)
+         0 (do (array/push xs step [step]) [;model step [step]])
+         1 (do (array/pop xs) (slice model 0 (max 0 (- n 1))))
+         2 (do (array/trim xs) model)
+         3 (do (array/ensure xs (+ 1 (random 24)) (+ 1 (random 3))) model)
+         4 (let [at (random (+ n 1))] (array/insert xs at :a step) [;(slice model 0 at) :a step ;(slice model at)])
+         5 (let [at (random (+ n 1)) k (random 5)] (array/remove xs at k) [;(slice model 0 at) ;(slice model (min n (+ at k)))])
+         6 (if (< n 20) (do (array/concat xs xs [step]) [;model ;model step]) (do (array/clear xs) []))
+         7 (do (array/fill xs step) (tuple ;(map (fn [_] step) model)))
+         8 (let [k (random 30)] (if (> k n) (put xs k k)) (if (> k n) [;model ;(array/new-filled (- k n)) k] model))
+         9 (do (put arrays i (array/slice xs)) model)
+         10 (do (put arrays i (array/new (random 20))) [])
+         11 (do (put arrays i (unmarshal (marshal xs))) model)
+         12 (do (put arrays i (array ;model)) model)))
+  (if (zero? (% step 500)) (gccollect))
+  (unless (= (tuple ;(arrays i)) (models i))
+    (assert false (string/format "array %q, expected %q" (arrays i) (models i)))
+    (break)))
+(assert (all = (map tuple/slice arrays) models) "arrays that change their size")
+
+# Variables of closures after the function has returned
+(defn make-counter [size start]
+  (def params (seq [i :range [0 size]] (symbol "v" i)))
+  (def bindings (mapcat |[(params $) (+ start $)] (range size)))
+  ((eval ~(fn [] (var total 0) (let ,(tuple/brackets ;bindings) (fn [] (+= total (+ 0 ,;params)))))) ))
+(def counters (seq [size :range [0 40] _ :range [0 5]] [size (make-counter size size)]))
+(for round 1 5
+  (gccollect)
+  (each [size counter] counters
+    (assert (= (counter) (* round (+ (* size size) (/ (* size (- size 1)) 2)))) (string "closure with " size " variables"))))
+(let [copies (map (fn [[size counter]] (unmarshal (marshal counter))) counters)]
+  (gccollect)
+  (assert (all (fn [[_ counter] copy] (= (counter) (copy))) counters copies) "copies of closures"))
+
 # Every thread has its own memory
 (when (dyn 'ev/thread)
   (def results (ev/thread-chan 4))

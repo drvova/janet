@@ -259,7 +259,7 @@ static void janet_env_detach(JanetFuncEnv *env) {
         if (env->offset <= 0) return;
         int32_t len = env->length; /* Maximum is 256 */
         size_t s = sizeof(Janet) * (size_t) len;
-        Janet *vmem = janet_malloc(s);
+        Janet *vmem = janet_gcalloc_values(&env->gc, len);
         janet_vm.next_collection += (uint32_t) s;
         if (NULL == vmem) {
             JANET_OUT_OF_MEMORY;
