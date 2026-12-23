@@ -155,6 +155,15 @@ void janet_def_addflags(JanetFuncDef *def);
 
 void janet_buffer_dtostr(JanetBuffer *buffer, double x);
 
+/* Write a number to out, and return how many bytes that took, which is at most 20 for integers.
+ *
+ * janet_write_number gives the same as "%.*g" for a precision of 15 or 17, except that integers
+ * up to 2^53 always have all of their digits. A fraction uses point as its decimal point, or the one
+ * of the current locale for NULL. Numbers with an exponent always use that of the locale. */
+int janet_write_uint64(uint8_t *out, uint64_t x);
+int janet_write_int64(uint8_t *out, int64_t x);
+int janet_write_number(uint8_t *out, size_t size, double x, int precision, const char *point);
+
 const char *janet_strerror(int e);
 
 const void *janet_strbinsearch(

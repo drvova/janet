@@ -39,64 +39,17 @@
 /* Temporary buffer size */
 #define BUFSIZE 64
 
-/* Preprocessor hacks */
-#define STR_HELPER(x) #x
-#define STR(x) STR_HELPER(x)
-
 static void number_to_string_b(JanetBuffer *buffer, double x) {
     janet_buffer_extra(buffer, BUFSIZE);
-    const char *fmt = (x == floor(x) &&
-                       x <= JANET_INTMAX_DOUBLE &&
-                       x >= JANET_INTMIN_DOUBLE) ? "%.0f" : ("%." STR(DBL_DIG) "g");
-    int count;
-    if (x == 0.0) {
-        /* Prevent printing of '-0' */
-        count = 1;
-        buffer->data[buffer->count] = '0';
-    } else {
-        count = snprintf((char *) buffer->data + buffer->count, BUFSIZE, fmt, x);
-    }
-    buffer->count += count;
-}
-
-/* expects non positive x */
-static int count_dig10(int32_t x) {
-    int result = 1;
-    for (;;) {
-        if (x > -10) return result;
-        if (x > -100) return result + 1;
-        if (x > -1000) return result + 2;
-        if (x > -10000) return result + 3;
-        x /= 10000;
-        result += 4;
-    }
+    /* Adding 0 prevents printing of '-0' */
+    buffer->count += janet_write_number(buffer->data + buffer->count, BUFSIZE, x + 0.0, DBL_DIG, NULL);
 }
 
 static int32_t integer_to_string_b(JanetBuffer *buffer, int32_t x) {
     janet_buffer_extra(buffer, BUFSIZE);
-    uint8_t *buf = buffer->data + buffer->count;
-    int32_t neg = 0;
-    int32_t len = 0;
-    if (x == 0) {
-        buf[0] = '0';
-        buffer->count++;
-        return 1;
-    }
-    if (x > 0) {
-        x = -x;
-    } else {
-        neg = 1;
-        *buf++ = '-';
-    }
-    len = count_dig10(x);
-    buf += len;
-    while (x) {
-        uint8_t digit = (uint8_t) - (x % 10);
-        *(--buf) = '0' + digit;
-        x /= 10;
-    }
-    buffer->count += len + neg;
-    return len + neg;
+    int32_t count = janet_write_int64(buffer->data + buffer->count, x);
+    buffer->count += count;
+    return count;
 }
 
 #define HEX(i) (((uint8_t *) janet_base64)[(i)])
@@ -1144,6 +1097,7 @@ void janet_buffer_format(
 #endif
                 if (++arg >= argc)
                     janet_panic("not enough values for format");
+            const char *spec = strfrmt;
             strfrmt = scanformat(strfrmt, form, width, precision);
             switch (*strfrmt++) {
 #ifdef JANET_PLAN9
@@ -1160,7 +1114,8 @@ void janet_buffer_format(
                 case 'd':
                 case 'i': {
                     int64_t n = janet_getinteger64(argv, arg);
-                    nb = snprintf(item, MAX_ITEM, form, n);
+                    if (strfrmt == spec + 1) nb = janet_write_int64((uint8_t *) item, n);
+                    else nb = snprintf(item, MAX_ITEM, form, n);
                     break;
                 }
                 case 'x':

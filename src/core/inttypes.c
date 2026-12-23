@@ -73,15 +73,13 @@ static void *int64_unmarshal(JanetMarshalContext *ctx) {
 }
 
 static void it_s64_tostring(void *p, JanetBuffer *buffer) {
-    char str[32];
-    snprintf(str, sizeof(str), "%" PRId64, *((int64_t *)p));
-    janet_buffer_push_cstring(buffer, str);
+    uint8_t str[20];
+    janet_buffer_push_bytes(buffer, str, janet_write_int64(str, *((int64_t *)p)));
 }
 
 static void it_u64_tostring(void *p, JanetBuffer *buffer) {
-    char str[32];
-    snprintf(str, sizeof(str), "%" PRIu64, *((uint64_t *)p));
-    janet_buffer_push_cstring(buffer, str);
+    uint8_t str[20];
+    janet_buffer_push_bytes(buffer, str, janet_write_uint64(str, *((uint64_t *)p)));
 }
 
 const JanetAbstractType janet_s64_type = {

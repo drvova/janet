@@ -46,6 +46,7 @@
 #include "util.h"
 #endif
 
+#include <locale.h>
 #include <math.h>
 #include <string.h>
 
@@ -531,10 +532,138 @@ int janet_scan_numeric(
 
 #endif
 
+/* Write an integer with a known number of digits in front of end */
+static void write_digits(uint8_t *end, uint64_t x, int count) {
+    static const char pairs[] =
+        "00010203040506070809101112131415161718192021222324"
+        "25262728293031323334353637383940414243444546474849"
+        "50515253545556575859606162636465666768697071727374"
+        "75767778798081828384858687888990919293949596979899";
+    for (; count >= 2; count -= 2) {
+        end -= 2;
+        memcpy(end, pairs + 2 * (x % 100), 2);
+        x /= 100;
+    }
+    if (count) *--end = (uint8_t)('0' + x);
+}
+
+static int count_digits(uint64_t x) {
+    int count = 1;
+    for (; x >= 10000; x /= 10000) count += 4;
+    return count + (x >= 10) + (x >= 100) + (x >= 1000);
+}
+
+int janet_write_uint64(uint8_t *out, uint64_t x) {
+    int count = count_digits(x);
+    write_digits(out + count, x, count);
+    return count;
+}
+
+int janet_write_int64(uint8_t *out, int64_t x) {
+    if (x >= 0) return janet_write_uint64(out, (uint64_t) x);
+    *out = '-';
+    return 1 + janet_write_uint64(out + 1, 0 - (uint64_t) x);
+}
+
+#ifdef __SIZEOF_INT128__
+
+/* Powers of ten from 10^-4, none of which is below its exact value */
+#define FRACTION_MIN_EXP10 (-4)
+#define FRACTION_MAX_EXP10 15
+static const double fraction_tens[] = {
+    1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+};
+
+/* Write a positive number that is not an integer, from 10^-4 up to 10^15. Returns 0 if it needs an exponent.
+ *
+ * Its digits are those of the integer x * 10^k. As x is a 53 bit integer divided by a power of 2,
+ * x * 10^k has at most 120 bits before that division, and so is rounded without any error. */
+static int write_fraction(uint8_t *out, double x, int precision, const char *point) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    int exp2 = (int)(bits >> 52) - 1023;
+    uint64_t mantissa = (bits & 0xFFFFFFFFFFFFFULL) | 0x10000000000000ULL;
+    int exp10 = (exp2 * 78913) >> 18; /* floor(exp2 * log10(2)) */
+    if (x >= fraction_tens[exp10 + 1 - FRACTION_MIN_EXP10]) exp10++;
+
+    unsigned __int128 scaled = mantissa;
+    uint64_t limit = 1;
+    for (int i = 0; i < precision; i++) limit *= 10;
+    int k = precision - 1 - exp10;
+    for (; k >= 8; k -= 8) scaled *= 100000000;
+    for (; k > 0; k--) scaled *= 10;
+    int shift = 52 - exp2;
+    unsigned __int128 half = (unsigned __int128) 1 << (shift - 1);
+    unsigned __int128 rest = scaled & (2 * half - 1);
+    uint64_t digits = (uint64_t)(scaled >> shift);
+    if (rest > half || (rest == half && (digits & 1))) digits++;
+    if (digits == limit) {
+        digits /= 10;
+        exp10++;
+    }
+    if (exp10 >= precision) return 0;
+
+    int count = precision;
+    while (digits % 10000 == 0) {
+        digits /= 10000;
+        count -= 4;
+    }
+    while (digits % 10 == 0) {
+        digits /= 10;
+        count--;
+    }
+    uint8_t *c = out;
+    size_t point_length = strlen(point);
+    if (exp10 < 0) {
+        *c++ = '0';
+        memcpy(c, point, point_length);
+        c += point_length;
+        for (int i = -1; i > exp10; i--) *c++ = '0';
+        write_digits(c + count, digits, count);
+        return (int)(c - out) + count;
+    }
+    int whole = exp10 + 1;
+    if (count <= whole) {
+        write_digits(c + count, digits, count);
+        memset(c + count, '0', whole - count);
+        return whole;
+    }
+    c += point_length;
+    write_digits(c + count, digits, count);
+    memmove(out, c, whole);
+    memcpy(out + whole, point, point_length);
+    return (int) point_length + count;
+}
+
+#endif
+
+int janet_write_number(uint8_t *out, size_t size, double x, int precision, const char *point) {
+    if (x == floor(x) && x <= JANET_INTMAX_DOUBLE && x >= JANET_INTMIN_DOUBLE) {
+        if (x == 0 && signbit(x)) {
+            memcpy(out, "-0", 2);
+            return 2;
+        }
+        return janet_write_int64(out, (int64_t) x);
+    }
+#ifdef __SIZEOF_INT128__
+    double magnitude = fabs(x);
+    if (magnitude >= fraction_tens[0] && magnitude < fraction_tens[FRACTION_MAX_EXP10 - FRACTION_MIN_EXP10]) {
+        int sign = x < 0;
+        if (NULL == point) point = localeconv()->decimal_point;
+        *out = '-';
+        int count = write_fraction(out + sign, magnitude, precision, point);
+        if (count) return sign + count;
+    }
+#else
+    (void) point;
+#endif
+    return snprintf((char *) out, size, "%.*g", precision, x);
+}
+
 void janet_buffer_dtostr(JanetBuffer *buffer, double x) {
 #define BUFSIZE 32
     janet_buffer_extra(buffer, BUFSIZE);
-    int count = snprintf((char *) buffer->data + buffer->count, BUFSIZE, "%.17g", x);
+    int count = janet_write_number(buffer->data + buffer->count, BUFSIZE, x, 17, ".");
 #undef BUFSIZE
     /* fix locale issues with commas */
     for (int i = 0; i < count; i++) {

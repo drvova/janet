@@ -151,4 +151,39 @@
          "?? at [bc] (index 2)\nstack [5]:\n  [0]: \"a\"\n  [1]: 1\n  [2]: true\n  [3]: {}\n  [4]: @[]\n")
         "pretty format should not eat explicit newlines")
 
+# Numbers have the same text as from printf in C, which formats with a width still use
+(defn check-number [x]
+  (def whole (and (= x (math/floor x)) (<= (math/abs x) 9007199254740992)))
+  (def short (string/format (if whole "%1.0f" "%1.15g") (+ x 0)))
+  (def long (string/format (if whole "%1.0f" "%1.17g") x))
+  (assert (= short (string x)) (string/format "string of %.17g" x))
+  (assert (= long (string/format "%j" x)) (string/format "jdn of %.17g" x))
+  (assert (= x (scan-number long)) (string/format "scanned %.17g" x))
+  (when whole
+    (assert (= (string/format "%1d" x) (string/format "%d" x)) (string/format "integer %.17g" x))))
+
+(each x [0 1 9 10 11 99 100 101 999 1000 9999 10000 10001 99999999 100000000 123456789012 9007199254740991 9007199254740992
+         9007199254740994 1e15 1e16 1e17 1e21 1e300 5e-324 0.5 0.1 0.25 1.5 3.14 0.3 (+ 0.1 0.2) (/ 1 3) (/ 2 3) 100.25 1234.5 0.001 0.0001
+         0.00012345 0.0001000000000000001 0.00009999999999999999 0.00001 1e-7 0.99999999999999989 0.9999999999999995 9.9999999999999982 9.99999999999999
+         99999.999999999985 999999999999999.5 999999999999999.375 99999999999999.95 100000000000000.5 1000000000000000.5 4503599627370495.5
+         # Halfway between two numbers of 15 digits
+         1.000000000000005 1000000000000.125 1000000000000.375 10000000000000.25 10000000000000.75 100000000000000.5 100000000000001.5]
+  (check-number x)
+  (if-not (zero? x) (check-number (- x))))
+(assert (= "0" (string (* -1 0))) "no negative zero")
+(assert (= "-0" (string/format "%j" (* -1 0))) "negative zero in jdn")
+(each x [math/nan math/inf (- math/inf)] (assert (= (string/format "%1.15g" x) (string x)) "not finite"))
+(def rng (math/rng 1234))
+(repeat 2000
+  (def x (* (math/rng-uniform rng) (math/pow 10 (- (math/rng-int rng 24) 6))))
+  (check-number x)
+  (check-number (- (/ (math/round (* 1000 x)) 1000)))
+  (check-number (/ (math/rng-int rng 2000000000) (blshift 1 (math/rng-int rng 31))))
+  (check-number (math/floor x)))
+(when (get root-env 'int/s64)
+  (each text ["0" "7" "-1" "9223372036854775807" "-9223372036854775808" "-10000000000"]
+    (assert (= text (string (int/s64 text))) text))
+  (each text ["0" "100" "18446744073709551615" "10000000000000000000"]
+    (assert (= text (string (int/u64 text))) text)))
+
 (end-suite)
