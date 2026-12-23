@@ -100,6 +100,14 @@ struct JanetGCChunk {
     uint32_t size_class;
 };
 
+/* The kinds of C functions that add their arguments to a buffer, by what these can be */
+typedef enum {
+    JANET_PUSH_ANY,
+    JANET_PUSH_BYTES,
+    JANET_PUSH_INTEGER,
+    JANET_PUSH_COUNT
+} JanetPush;
+
 struct JanetVM {
     /* Place for user data */
     void *user;
@@ -195,6 +203,7 @@ struct JanetVM {
     void *codegen_detach;
     void *codegen_native;
     void *codegen_slice;
+    void *codegen_push[JANET_PUSH_COUNT];
     void *codegen_compare;
     void *codegen_collect;
     void *codegen_find_get;

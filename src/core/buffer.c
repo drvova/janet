@@ -23,6 +23,7 @@
 #ifndef JANET_AMALG
 #include "features.h"
 #include <janet.h>
+#include "codegen.h"
 #include "gc.h"
 #include "util.h"
 #include "state.h"
@@ -447,6 +448,14 @@ JANET_CORE_FN(cfun_buffer_push,
     buffer_push_impl(buffer, argv, 1, argc);
     return argv[0];
 }
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_push_functions[JANET_PUSH_COUNT] = {
+    [JANET_PUSH_ANY] = cfun_buffer_push,
+    [JANET_PUSH_BYTES] = cfun_buffer_chars,
+    [JANET_PUSH_INTEGER] = cfun_buffer_u8
+};
+#endif
 
 JANET_CORE_FN(cfun_buffer_clear,
               "(buffer/clear buf)",

@@ -416,6 +416,10 @@ static void cg_jump_to(Codegen *c, Cond cc, Target target, int32_t pc) {
 /* Relative to the contents of a tuple */
 #define CG_TUPLE_LENGTH CG_TUPLE_FIELD(length)
 
+/* Relative to the contents of a string */
+#define CG_STRING_FIELD(field) \
+    ((int32_t) offsetof(JanetStringHead, field) - (int32_t) offsetof(JanetStringHead, data))
+
 /* Relative to the contents of a struct */
 #define CG_STRUCT_FIELD(field) \
     ((int32_t) offsetof(JanetStructHead, field) - (int32_t) offsetof(JanetStructHead, data))
@@ -1698,13 +1702,17 @@ static int cg_calls_native(const JanetFuncDef *def, int32_t pc) {
            janet_checktype(def->constants[CG_IE(load)], JANET_CFUNCTION);
 }
 
-/* If an instruction calls one of them */
-static int cg_calls_slice(const JanetFuncDef *def, int32_t pc) {
+/* Get the field of the VM with a stub that can run what an instruction calls in most cases, or 0.
+ * Such a stub gets the callee in rax. It either removes the pushed arguments and returns the value of the call
+ * in rax, or only sets the carry flag, and C code has to run the call. That includes all errors. */
+static int32_t cg_native_stub(const JanetFuncDef *def, int32_t pc) {
     if (!cg_calls_native(def, pc)) return 0;
     JanetCFunction fun = janet_unwrap_cfunction(def->constants[CG_IE(def->bytecode[pc - 1])]);
-    int index = 0;
-    while (index < CG_SLICE_FUNCTIONS && fun != cg_slice_function(index)) index++;
-    return index < CG_SLICE_FUNCTIONS;
+    for (int i = 0; i < CG_SLICE_FUNCTIONS; i++)
+        if (fun == cg_slice_function(i)) return CG_FIELD(JanetVM, codegen_slice);
+    for (int i = 0; i < JANET_PUSH_COUNT; i++)
+        if (fun == janet_push_functions[i]) return CG_FIELD(JanetVM, codegen_push[0]) + i * (int32_t) sizeof(void *);
+    return 0;
 }
 
 static void cg_call(Codegen *c, int32_t pc, int tail) {
@@ -1727,7 +1735,8 @@ static void cg_call(Codegen *c, int32_t pc, int tail) {
         cg_call_method(c, pc, tail, constant);
         cg_load_slot(c, RAX, slot);
     }
-    if (cg_calls_slice(c->def, pc)) {
+    int32_t stub = cg_native_stub(c->def, pc);
+    if (stub) {
         size_t is_entrance = 0;
         if (tail) {
             /* This is left to C code by JOP_RETURN */
@@ -1735,7 +1744,7 @@ static void cg_call(Codegen *c, int32_t pc, int tail) {
             cg_emit1(c, JANET_STACKFRAME_ENTRANCE);
             is_entrance = cg_jump_start(c, CC_NE);
         }
-        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_slice));
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, stub);
         size_t use_c = cg_jump_start(c, CC_B);
         if (tail) {
             cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_return));
@@ -3140,14 +3149,147 @@ static void cg_load_half_range(Codegen *c, SlowJumps *use_c, Reg reg, int32_t in
     cg_jump_here(c, is_nil);
 }
 
-/* If the callee in rax is a slice of an array or tuple that is small enough, remove the
- * pushed arguments and return its value in rax. Otherwise this only sets the carry flag,
- * and C code has to run the call. That includes all errors. */
-static void cg_stub_slice(Codegen *c) {
-    static const uint8_t save[] = { 0x50 };                     /* push rax */
+/* Get the address and number of pushed arguments, unless there are too many. Uses r9. */
+static void cg_load_arguments(Codegen *c, SlowJumps *use_c, Reg data, Reg argc) {
+    const Reg args = R9;
+    cg_op_rm(c, CG_MOVSXD_LOAD, args, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, data));
+    cg_op_rx(c, CG_W | CG_LEA, data, data, args, 3);
+    cg_op_rm(c, CG_MOV_LOAD, argc, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_op_rm(c, CG_CMP_LOAD, argc, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
+    cg_slow_if(c, use_c, CC_G);
+    cg_op_rr(c, 0x29, args, argc); /* sub argc, args */
+}
+
+/* The end of a stub for a C function that has pushed the callee on the machine stack.
+ * Its value has the pointer in rax. */
+static void cg_native_stub_end(Codegen *c, SlowJumps *use_c) {
     static const uint8_t return_value[] = { 0x59, 0xF8, 0xC3 }; /* pop rcx, clc, ret */
     static const uint8_t return_callee[] = { 0x58, 0xF9, 0xC3 }; /* pop rax, stc, ret */
-    const Reg items = RAX, length = RDX, start = RSI, end = RDI, data = R11, argc = R10, args = R9;
+    cg_op_rr(c, CG_W | CG_OR, RCX, RAX);
+    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
+    cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
+    cg_emit_bytes(c, return_value, sizeof(return_value));
+
+    cg_slow_here(c, use_c);
+    cg_emit_bytes(c, return_callee, sizeof(return_callee));
+}
+
+/* Longer texts are left to memcpy */
+#define CG_PUSH_LIMIT 256
+
+/* Run a JanetPush function as described at cg_native_stub if the buffer has enough space. Its
+ * count only changes at the end, so that C code can always start over. */
+static void cg_stub_push(Codegen *c, JanetPush kind) {
+    static const uint8_t save[] = { 0x50 }; /* push rax */
+    const Reg value = RAX, tag = RCX, rounded = RCX, length = RDX, space = RSI, to = RDI;
+    const Reg buffer = R8, word = R9, end = R10, item = R11;
+    SlowJumps use_c = { {0}, 0 };
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_mov_imm64(c, RCX, janet_wrap_cfunction(janet_push_functions[kind]).u64);
+    cg_op_rr(c, CG_W | CG_CMP, RCX, RAX);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_load_arguments(c, &use_c, item, end);
+    cg_op_rr(c, CG_TEST, end, end);
+    cg_slow_if(c, &use_c, CC_LE);
+    cg_op_rx(c, CG_W | CG_LEA, end, item, end, 3);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, value, item, 0);
+    cg_split_pointer(c, value, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_BUFFER));
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, value, buffer);
+    /* Memory that is not from the buffer itself can be in use behind its end */
+    cg_op_rm(c, CG_TEST_IMM, 0, buffer, CG_FIELD(JanetGCObject, flags));
+    cg_emit4(c, JANET_BUFFER_FLAG_NO_REALLOC);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rm(c, CG_MOVSXD_LOAD, to, buffer, CG_FIELD(JanetBuffer, count));
+    cg_op_rm(c, CG_MOV_LOAD, space, buffer, CG_FIELD(JanetBuffer, capacity));
+    cg_op_rr(c, 0x29, to, space); /* sub space, to */
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, to, buffer, CG_FIELD(JanetBuffer, data));
+
+    size_t next = c->count;
+    cg_op_rm(c, CG_W | CG_LEA, item, item, sizeof(Janet));
+    cg_op_rr(c, CG_W | CG_CMP, end, item);
+    size_t is_done = cg_jump_start(c, CC_E);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, value, item, 0);
+    if (kind != JANET_PUSH_INTEGER) {
+        cg_op_rr(c, CG_W | CG_MOV_STORE, value, tag);
+        cg_shift_imm(c, CG_W, CG_SHIFT_SHR, tag, 47);
+        cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_SUB, tag);
+        cg_emit4(c, CG_TAG(JANET_STRING));
+        cg_cmp_imm(c, tag, JANET_KEYWORD - JANET_STRING);
+        size_t not_string = cg_jump_start(c, CC_A);
+        cg_split_pointer(c, value, tag);
+        cg_op_rm(c, CG_MOV_LOAD, length, value, CG_STRING_FIELD(length));
+
+        /* Copy whole words. Strings start at a multiple of 8 bytes, so reading the last
+         * word cannot leave their page. */
+        size_t copy = c->count;
+        cg_cmp_imm(c, length, CG_PUSH_LIMIT);
+        cg_slow_if(c, &use_c, CC_A);
+        cg_op_rm(c, CG_LEA, rounded, length, 7);
+        cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_AND, rounded);
+        cg_emit1(c, -8);
+        cg_op_rr(c, CG_CMP, space, rounded);
+        cg_slow_if(c, &use_c, CC_G);
+        cg_op_rr(c, CG_TEST, rounded, rounded);
+        cg_jump_patch(c, cg_jump_start(c, CC_E), next);
+        size_t loop = c->count;
+        cg_op_rx(c, CG_W | CG_MOV_LOAD, word, value, rounded, 0);
+        c->code[c->count - 1] = (uint8_t) -8;
+        cg_op_rx(c, CG_W | CG_MOV_STORE, word, to, rounded, 0);
+        c->code[c->count - 1] = (uint8_t) -8;
+        cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, rounded);
+        cg_emit1(c, 8);
+        cg_jump_patch(c, cg_jump_start(c, CC_NE), loop);
+        cg_op_rr(c, 0x29, length, space); /* sub space, length */
+        cg_op_rr(c, CG_W | CG_ADD, length, to);
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next);
+
+        /* The words of another buffer have to be in its capacity */
+        cg_jump_here(c, not_string);
+        cg_cmp_imm(c, tag, JANET_BUFFER - JANET_STRING);
+        size_t not_buffer = cg_jump_start(c, CC_NE);
+        cg_split_pointer(c, value, tag);
+        cg_op_rr(c, CG_W | CG_CMP, buffer, value);
+        cg_slow_if(c, &use_c, CC_E);
+        cg_op_rm(c, CG_MOV_LOAD, length, value, CG_FIELD(JanetBuffer, count));
+        cg_op_rm(c, CG_W | CG_LEA, rounded, length, 7);
+        cg_op_rr(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_AND, rounded);
+        cg_emit1(c, -8);
+        cg_op_rm(c, CG_MOVSXD_LOAD, word, value, CG_FIELD(JanetBuffer, capacity));
+        cg_op_rr(c, CG_W | CG_CMP, word, rounded);
+        cg_slow_if(c, &use_c, CC_G);
+        cg_op_rm(c, CG_W | CG_MOV_LOAD, value, value, CG_FIELD(JanetBuffer, data));
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), copy);
+        cg_jump_here(c, not_buffer);
+    }
+    if (kind == JANET_PUSH_BYTES) {
+        cg_slow_if(c, &use_c, CC_ALWAYS);
+    } else {
+        /* Everything besides numbers is not equal to any integer */
+        cg_op_rr(c, CG_MOVQ_XMM_REG, 0, value);
+        cg_convert_int(c, &use_c, value, 0);
+        cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, space);
+        cg_emit1(c, 1);
+        cg_slow_if(c, &use_c, CC_S);
+        cg_op_rm(c, 0x88, value, to, 0); /* mov byte */
+        cg_op_rm(c, CG_W | CG_LEA, to, to, 1);
+        cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), next);
+    }
+
+    cg_jump_here(c, is_done);
+    cg_op_rm(c, CG_W | CG_SUB_LOAD, to, buffer, CG_FIELD(JanetBuffer, data));
+    cg_op_rm(c, CG_MOV_STORE, to, buffer, CG_FIELD(JanetBuffer, count));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, buffer, RAX);
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_BUFFER));
+    cg_native_stub_end(c, &use_c);
+}
+
+/* Slice an array or tuple as described at cg_native_stub, if it is small enough */
+static void cg_stub_slice(Codegen *c) {
+    static const uint8_t save[] = { 0x50 };                     /* push rax */
+    const Reg items = RAX, length = RDX, start = RSI, end = RDI, data = R11, argc = R10;
     SlowJumps is_slice = { {0}, 0 };
     SlowJumps use_c = { {0}, 0 };
     cg_emit_bytes(c, save, sizeof(save));
@@ -3159,13 +3301,7 @@ static void cg_stub_slice(Codegen *c) {
     cg_slow_if(c, &use_c, CC_ALWAYS);
 
     cg_slow_here(c, &is_slice);
-    cg_op_rm(c, CG_MOVSXD_LOAD, args, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
-    cg_op_rm(c, CG_W | CG_MOV_LOAD, data, CG_FIBER, CG_FIELD(JanetFiber, data));
-    cg_op_rx(c, CG_W | CG_LEA, data, data, args, 3);
-    cg_op_rm(c, CG_MOV_LOAD, argc, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
-    cg_op_rm(c, CG_CMP_LOAD, argc, CG_FIBER, CG_FIELD(JanetFiber, maxstack));
-    cg_slow_if(c, &use_c, CC_G);
-    cg_op_rr(c, 0x29, args, argc); /* sub argc, args */
+    cg_load_arguments(c, &use_c, data, argc);
     cg_op_rm(c, CG_LEA, RCX, argc, -1);
     cg_cmp_imm(c, RCX, 2);
     cg_slow_if(c, &use_c, CC_A);
@@ -3200,13 +3336,7 @@ static void cg_stub_slice(Codegen *c) {
     cg_slow_if(c, &use_c, CC_B);
     cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_ARRAY));
     cg_jump_here(c, done);
-    cg_op_rr(c, CG_W | CG_OR, RCX, RAX);
-    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
-    cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
-    cg_emit_bytes(c, return_value, sizeof(return_value));
-
-    cg_slow_here(c, &use_c);
-    cg_emit_bytes(c, return_callee, sizeof(return_callee));
+    cg_native_stub_end(c, &use_c);
 }
 
 /* Call the C function in rax with the pushed arguments, as janet_fiber_cframe and
@@ -3386,10 +3516,6 @@ typedef enum {
     MATCH_STRING, /* Strings with the pointer in rdx */
     MATCH_TUPLE   /* Tuples with the pointer in rdx */
 } MatchKind;
-
-/* Relative to the contents of a string */
-#define CG_STRING_FIELD(field) \
-    ((int32_t) offsetof(JanetStringHead, field) - (int32_t) offsetof(JanetStringHead, data))
 
 /* The registers for comparing contents */
 static void cg_match_save(Codegen *c) {
@@ -4396,6 +4522,11 @@ static int cg_ensure_stubs(void) {
     cg_stub_native(&c);
     size_t slice_offset = c.count;
     cg_stub_slice(&c);
+    size_t push_offsets[JANET_PUSH_COUNT];
+    for (int i = 0; i < JANET_PUSH_COUNT; i++) {
+        push_offsets[i] = c.count;
+        cg_stub_push(&c, (JanetPush) i);
+    }
     size_t collect_offset = c.count;
     cg_stub_transfer(&c, janet_vm_op_collect);
     size_t find_get_offset = c.count;
@@ -4438,6 +4569,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_detach = code + detach_offset;
     janet_vm.codegen_native = code + native_offset;
     janet_vm.codegen_slice = code + slice_offset;
+    for (int i = 0; i < JANET_PUSH_COUNT; i++) janet_vm.codegen_push[i] = code + push_offsets[i];
     janet_vm.codegen_collect = code + collect_offset;
     janet_vm.codegen_find_get = code + find_get_offset;
     janet_vm.codegen_find_in = code + find_in_offset;
@@ -4717,15 +4849,15 @@ static void cg_call_native(Codegen *c, int32_t pc, Target target) {
         count = cg_create_frames(c, pc, frames);
     }
     cg_load_slot(c, RAX, is_tail ? CG_ID(instr) : CG_IE(instr));
-    int may_slice = !cg_calls_native(def, origin) || cg_calls_slice(def, origin);
+    int32_t stub = cg_calls_native(def, origin) ? cg_native_stub(def, origin) : CG_FIELD(JanetVM, codegen_slice);
     size_t has_value = 0;
-    if (may_slice) {
-        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_slice));
+    if (stub) {
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, stub);
         has_value = cg_jump_start(c, CC_AE);
     }
     cg_split_pointer(c, RAX, RCX);
     cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_native));
-    if (may_slice) cg_jump_here(c, has_value);
+    if (stub) cg_jump_here(c, has_value);
 
     cg_mov_imm64(c, RCX, (uint64_t)(uintptr_t) c->machine_code);
     cg_cmp_mem_imm(c, RCX, CG_FIELD(JanetMachineCode, active), 0);

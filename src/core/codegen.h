@@ -26,6 +26,7 @@
 #ifndef JANET_AMALG
 #include "features.h"
 #include <janet.h>
+#include "state.h"
 #endif
 
 /* The backend emits x86-64 code for the System V calling convention and knows
@@ -143,6 +144,9 @@ extern const JanetCFunction janet_not_function;
 extern const JanetCFunction janet_slice_function;
 extern const JanetCFunction janet_tuple_slice_function;
 extern const JanetCFunction janet_array_slice_function;
+
+/* The functions that add their arguments to a buffer, from buffer.c */
+extern const JanetCFunction janet_push_functions[JANET_PUSH_COUNT];
 
 #endif
 

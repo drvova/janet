@@ -2040,6 +2040,55 @@
                    result))
     (assert (deep= ;results) (string/format "%n with %d" form n))))
 
+# Adding to buffers
+(def texts (map |(string/slice (string/repeat "0123456789abcdef" 20) 0 $) [0 1 7 8 9 15 16 17 100 255 256 257 300]))
+(def pushed
+  [;texts :keyword 'symbol @"" @"buffer" (buffer/new 100) (buffer (texts 8)) (buffer/push (buffer/new 9) "123456789") 0 65 255 256 -1 -300
+   2147483647 -2147483648 2147483648 -2147483649 1.5 math/nan math/inf nil true [1] @[1] {} print])
+(each name '[buffer/push buffer/push-string buffer/push-byte]
+  (def forms
+    ~[(fn [size start x] (def b (buffer/push-string (buffer/new size) start)) [(,name b x) (length b) b])
+      (fn [size start x] (def b (buffer/push-string (buffer/new size) start)) [(,name b x x "" x) b])
+      (fn [size start x] (def b (buffer/push-string (buffer/new size) start)) [(,name b 65 66 x) b])
+      (fn [size start x] (def b (buffer/push-string (buffer/new size) start)) (,name b x))
+      (fn [size start x] (def b (buffer/push-string (buffer/new size) start)) (defn add [x] (,name b x)) (add x) (add x) [(add x) b])])
+  (each form forms
+    (check-with (fn [x] (if (buffer? x) (buffer x) x)) form
+                ;(seq [size :in [0 300 1000] start :in ["" "abc"] x :in pushed] [size start x])))
+  (check-same ~(fn [x] [(,name x)]) [@"abc"] ["abc"] [nil] [@[]])
+  (check-same ~(fn [x y] [(,name x y)]) ["abc" "d"] [@[] 1] [nil nil])
+  (check-same ~(fn [n] (def b @"") (for i 0 n (,name b ,(if (= name 'buffer/push-string) "xyz" 'i))) b) [0] [1] [100] [5000]))
+(check-same '(fn [size] (def b (buffer/new size)) (buffer/push b "abc") (buffer/push b "x" b "-" b) (buffer/push-string b b "y" b) b) [0] [1000])
+# Arrays have the same fields as buffers
+(each name '[buffer/push buffer/push-string buffer/push-byte]
+  (check-same ~(fn [x] [(,name (array/ensure @[1 2] 100 1) x)]) [0] ["abc"])
+  # What comes before a wrong argument is added
+  (each f (pair ~(fn [b x y] [(,name b x y)]))
+    (def b (buffer/push (buffer/new 100) "abc"))
+    (def x (if (= name 'buffer/push-byte) 65 "A"))
+    (assert (not (first (protect (f b x nil)))) "wrong argument")
+    (assert (deep= @"abcA" b) (string name " before a wrong argument"))))
+
+# A jump to the call can bring another function
+(def either
+  {:arity 2 :slotcount 4 :constants [buffer/push buffer/clear]
+   :bytecode '[(ldc 2 1) (push 0) (jmpif 1 2) (ldc 2 0) (call 3 2) (ret 3)]})
+(each compile? [false true]
+  (def f (asm either))
+  (if compile? (codegen/compile f))
+  (assert (deep= @"" (f @"ab" true)) "other function")
+  (assert (deep= @"ab" (f @"ab" false)) "buffer/push"))
+
+# Memory behind the end of a buffer that does not own it is left alone
+(when (get root-env 'ffi/pointer-buffer)
+  (def [_ compiled] (pair '(fn [b x] [(buffer/push b x 65 "yz")])))
+  (def memory (buffer/new-filled 64 46))
+  (def pointer (ffi/read :ptr (ffi/write :ptr memory)))
+  (compiled (ffi/pointer-buffer pointer 64 2) "x")
+  (assert (= (string memory) (string "..xAyz" (string/repeat "." 58))) "memory behind the end")
+  (def full (ffi/pointer-buffer pointer 8 6))
+  (assert-error "pinned memory" (compiled full "x")))
+
 # Garbage is collected at the same time as without machine code
 (each form
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
