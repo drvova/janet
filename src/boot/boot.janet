@@ -1842,22 +1842,6 @@
     (put res (in ks kk) (in vs vk)))
   res)
 
-(defn get-in
-  ``
-  Use the keys `ks` to look up a nested value in `x`. If a value is
-  not found, will return `dflt` if provided, or `nil` otherwise.
-
-  `x` can be a suitable indexed, dictionary, or abstract type with a
-  `get` method.
-
-  `ks` can be an indexed or abstract type with `get` and `next`
-  methods.
-  ``
-  [x ks &opt dflt]
-  (var d x)
-  (loop [k :in ks :while (not (nil? d))] (set d (get d k)))
-  (if (= nil d) dflt d))
-
 (defmacro- in-path
   [x ks & body]
   ~(do

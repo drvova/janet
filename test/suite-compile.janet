@@ -211,4 +211,67 @@
 # Jump target overflow check
 (check-good-compile ~|(< ,;(seq [_ :range [0 11000]] 2)) "jump target overflow")
 
+# get-in with a literal path is compiled to a lookup for each key
+(defn- opcodes [compiled] (map first ((disasm compiled) :bytecode)))
+(assert (deep= '@[get get ret] (opcodes (fn [x a b] (get-in x [a b])))) "get-in without a call")
+(assert (index-of 'tcall (opcodes (fn [x p] (get-in x p)))) "get-in with a path that is not literal")
+(def nested {:a @[10 {:b "xy" :c false}] :n nil})
+(assert (= 10 (get-in nested [:a 0])) "get-in 1")
+(assert (= (chr "y") (get-in nested [:a 1 :b 1])) "get-in 2")
+(assert (= nil (get-in nested [:a 5 :b 1])) "get-in 3")
+(assert (= :none (get-in nested [:a 5 :b 1] :none)) "get-in 4")
+(assert (= false (get-in nested [:a 1 :c] :none)) "get-in 5")
+(assert (= :none (get-in nil [:a] :none)) "get-in 6")
+(assert (= nested (get-in nested [] :none)) "get-in 7")
+(assert (= :none (get-in nil [] :none)) "get-in 8")
+(assert (= nil (get-in 5 [:a :b])) "get-in 9")
+(assert (= 10 (get-in nested [;[:a 0]] :none)) "get-in with splice in path")
+(assert (= 10 (get-in ;[nested [:a 0]])) "get-in with splice")
+(assert (= :none (get-in nested [:a 7] ;[:none])) "get-in with spliced default")
+(assert-error "too many arguments" (get-in nested [:a] ;[1 2]))
+(assert-error "spliced path is too long" (get-in ;[nested [:a] 1] [2]))
+(each path [[:a 0] @[:a 0] {:x :a} "" (fiber/new (fn [] (yield :a) (yield 0)))]
+  (def expected (case (type path) :struct (nested :a) :string nested 10))
+  (assert (= expected (get-in nested path)) (string "get-in with path of type " (type path))))
+(def unused-path (fiber/new (fn [] (yield :b) (yield 0) (yield 1))))
+(assert (= nil (get-in nested unused-path)) "get-in with missing value")
+(assert (= 0 (fiber/last-value unused-path)) "path is not read after a missing value")
+(def false-path [:a 1 :c])
+(assert (= false (get-in nested false-path :none)) "get-in with path to false")
+(assert (= 10 (get-in nested (tuple :a 0) :none)) "get-in with call as path")
+(assert (table? (compile '(get-in {} [:a] 1 2))) "get-in with too many arguments")
+(def number-as-path 5)
+(assert-error "path without next method" (get-in nested number-as-path))
+(let [order @[]
+      note (fn [x] (array/push order x) x)]
+  (assert (= 10 (get-in (note nested) [(note :a) (note 0)] (note :none))) "get-in with calls")
+  (assert (deep= @[nested :a 0 :none] order) "get-in order"))
+
+# Variables in the path are read before the default value is evaluated
+(defn- change-in-default [x]
+  (var i 0)
+  (def found (get-in x [i 0] (do (++ i) :none)))
+  [found i])
+(assert (deep= [5 1] (change-in-default [[5] [6]])) "variable in path")
+(defn- captured-in-default [x]
+  (var i 0)
+  (def next-index (fn [] (++ i) :none))
+  (def found (get-in x [i i] (next-index)))
+  [found i])
+(assert (deep= [5 1] (captured-in-default [[5 6] [7 8]])) "captured variable in path")
+(var top-index 0)
+(assert (= 5 (get-in [[5] [6]] [top-index 0] (++ top-index))) "variable of the top level in path")
+
+# The result can be stored to a variable of the call
+(defn- target-in-call [x]
+  (var i 1)
+  (var d :none)
+  (set i (get-in x [i i]))
+  (set d (get-in x [7 0] d))
+  [i d])
+(assert (deep= [4 :none] (target-in-call [[1 2] [3 4]])) "target is used in call")
+(defn- target-is-x [x] (var y x) (set y (get-in y [1 0] y)) y)
+(assert (= 3 (target-is-x [1 [3]])) "target is the data")
+(assert (deep= [1 []] (target-is-x [1 []])) "target is the data and default")
+
 (end-suite)

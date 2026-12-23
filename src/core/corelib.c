@@ -1053,6 +1053,19 @@ static const uint32_t get_asm[] = {
     JOP_RETURN,
     JOP_RETURN | (2 << 8)
 };
+static const uint32_t get_in_asm[] = {
+    /* Reg 3: Iterator, Reg 4: Key */
+    JOP_LOAD_NIL | (3 << 8),
+    JOP_NEXT | (3 << 8) | (1 << 16) | (3 << 24),
+    JOP_JUMP_IF_NIL | (3 << 8) | (5 << 16),
+    JOP_IN | (4 << 8) | (1 << 16) | (3 << 24),
+    JOP_JUMP_IF_NIL | (0 << 8) | (4 << 16),
+    JOP_GET | (0 << 8) | (0 << 16) | (4 << 24),
+    JOP_JUMP | ((uint32_t)(-5) << 8),
+    JOP_JUMP_IF_NOT_NIL | (0 << 8) | (2 << 16),
+    JOP_RETURN | (2 << 8),
+    JOP_RETURN | (0 << 8)
+};
 static const uint32_t put_asm[] = {
     JOP_PUT | (1 << 16) | (2 << 24),
     JOP_RETURN
@@ -1250,6 +1263,17 @@ JanetTable *janet_core_env(JanetTable *replacements) {
                          "\n"
                          "`x` can be a bytes, indexed, dictionary, fiber, or "
                          "abstract type with a suitable `get` method."));
+    janet_quick_asm(env, JANET_FUN_GET_IN,
+                    "get-in", 3, 2, 3, 5, get_in_asm, sizeof(get_in_asm),
+                    JDOC("(get-in x ks &opt dflt)\n\n"
+                         "Use the keys `ks` to look up a nested value in `x`. If a value is "
+                         "not found, will return `dflt` if provided, or `nil` otherwise.\n"
+                         "\n"
+                         "`x` can be a suitable indexed, dictionary, or abstract type with a "
+                         "`get` method.\n"
+                         "\n"
+                         "`ks` can be an indexed or abstract type with `get` and `next` "
+                         "methods."));
     janet_quick_asm(env, JANET_FUN_PUT,
                     "put", 3, 3, 3, 3, put_asm, sizeof(put_asm),
                     JDOC("(put x key val)\n\n"

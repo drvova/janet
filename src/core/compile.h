@@ -79,6 +79,8 @@ typedef enum {
 #define JANET_FUN_CMP 31
 #define JANET_FUN_CANCEL 32
 #define JANET_FUN_DIVIDE_FLOOR 33
+/* No function optimizer, as this depends on the form of the call. See janetc_get_in. */
+#define JANET_FUN_GET_IN 34
 
 /* Compiler typedefs */
 typedef struct JanetCompiler JanetCompiler;

@@ -983,6 +983,69 @@ static int macroexpand1(
     return 1;
 }
 
+/* Check for a call to get-in with a path like [a b] */
+static int is_literal_get_in(JanetSlot fun, const Janet *form) {
+    int32_t length = janet_tuple_length(form);
+    if (!(fun.flags & JANET_SLOT_CONSTANT) || !janet_checktype(fun.constant, JANET_FUNCTION)) return 0;
+    if ((janet_unwrap_function(fun.constant)->def->flags & JANET_FUNCDEF_FLAG_TAG) != JANET_FUN_GET_IN) return 0;
+    if ((length != 3 && length != 4) || !janet_checktype(form[2], JANET_TUPLE)) return 0;
+    const Janet *path = janet_unwrap_tuple(form[2]);
+    return janet_tuple_length(path) > 0 && (janet_tuple_flag(path) & JANET_TUPLE_FLAG_BRACKETCTOR);
+}
+
+/* Look up one key after the other, without making a tuple for the path. This needs no check for a missing
+ * value in between, as getting anything from nil results in nil. */
+static JanetSlot janetc_get_in(JanetFopts opts, const Janet *form, JanetSlot fun) {
+    JanetCompiler *c = opts.compiler;
+    JanetFopts subopts = janetc_fopts_default(c);
+    const Janet *path = janet_unwrap_tuple(form[2]);
+    int has_default = janet_tuple_length(form) == 4;
+    JanetSlot *args = janetc_toslots(c, form + 1, 1);
+    JanetSlot *keys = janetc_toslots(c, path, janet_tuple_length(path));
+    int is_chain = !has_spliced(args) && !has_spliced(keys);
+    if (!is_chain) {
+        janet_v_push(args, janetc_maker(subopts, keys, JOP_MAKE_TUPLE));
+    } else if (has_default) {
+        /* The default value is evaluated after the path, and could change a variable in it */
+        for (int32_t i = 0; i < janet_v_count(keys); i++) {
+            if (keys[i].flags & (JANET_SLOT_MUTABLE | JANET_SLOT_REF)) {
+                JanetSlot copy = janetc_farslot(c);
+                janetc_copy(c, copy, keys[i]);
+                keys[i] = copy;
+            }
+        }
+    }
+    if (has_default) {
+        JanetSlot *rest = janetc_toslots(c, form + 3, 1);
+        if (is_chain && has_spliced(rest)) {
+            is_chain = 0;
+            janet_v_push(args, janetc_maker(subopts, keys, JOP_MAKE_TUPLE));
+        }
+        janet_v_push(args, rest[0]);
+        janet_v_free(rest);
+    }
+    if (!is_chain) return janetc_call(opts, args, fun, form);
+
+    const JanetFunOptimizer *get = janetc_funopt(JANET_FUN_GET);
+    int32_t last = janet_v_count(keys) - 1;
+    JanetSlot found = args[0];
+    if (last > 0) {
+        found = janetc_farslot(c);
+        for (int32_t i = 0; i < last; i++)
+            janetc_emit_sss(c, JOP_GET, found, i ? found : args[0], keys[i], 1);
+    }
+    JanetSlot *get_args = NULL;
+    janet_v_push(get_args, found);
+    janet_v_push(get_args, keys[last]);
+    if (has_default) janet_v_push(get_args, args[1]);
+    JanetSlot ret = get->optimize(opts, get_args);
+    janet_v_free(get_args);
+    if (last > 0) janetc_freeslot(c, found);
+    janetc_freeslots(c, args);
+    janetc_freeslots(c, keys);
+    return ret;
+}
+
 /* Compile a single value */
 JanetSlot janetc_value(JanetFopts opts, Janet x) {
     JanetSlot ret;
@@ -1027,7 +1090,9 @@ JanetSlot janetc_value(JanetFopts opts, Janet x) {
                 } else {
                     /* Function calls */
                     JanetSlot head = janetc_value(subopts, tup[0]);
-                    ret = janetc_call(opts, janetc_toslots(c, tup + 1, janet_tuple_length(tup) - 1), head, tup);
+                    ret = is_literal_get_in(head, tup)
+                          ? janetc_get_in(opts, tup, head)
+                          : janetc_call(opts, janetc_toslots(c, tup + 1, janet_tuple_length(tup) - 1), head, tup);
                     janetc_freeslot(c, head);
                 }
                 ret.flags &= ~JANET_SLOT_SPLICED;
