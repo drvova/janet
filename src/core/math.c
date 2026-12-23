@@ -330,6 +330,10 @@ JANET_CORE_FN(janet_not, "(not x)", "Returns the boolean inverse of x.") {
     return janet_wrap_boolean(!janet_truthy(argv[0]));
 }
 
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_not_function = janet_not;
+#endif
+
 static double janet_gcd(double x, double y) {
     if (isnan(x) || isnan(y)) {
 #ifdef NAN

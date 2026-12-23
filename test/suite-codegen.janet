@@ -179,6 +179,89 @@
   (each fib fibers (assert (= [1 nil nil []] (resume fib)) "tuple at the end of the stack"))
   (assert (= (f 1) (g 1)) "tuple after missing arguments"))
 
+# not is a single instruction, also as part of a condition
+(let [values [nil false true 0 1 -0 math/nan math/inf "" "a" :a 'a [] @[] {} @{} @"" (int/s64 0) print inc (fiber/current)]]
+  (each form
+    '[(fn caller [xs] (def out @[]) (each x xs (array/push out (not x))) out)
+      (fn caller [xs] (def f (fn [x] (not x))) (def out @[]) (each x xs (array/push out (f x))) out)
+      (fn caller [xs] (def f (fn [x] (not (not x)))) (def out @[]) (each x xs (array/push out (f x) (not (not x)))) out)
+      (fn caller [xs] (def f (fn [x] (def n (not x)) [n x])) (def out @[]) (each x xs (array/push out (in (f x) 0))) out)
+      (fn caller [xs] (def out @[]) (each x xs (array/push out (if (not x) 1 2) (if-not (not x) 1 2) (and (not x) x) (or (not x) x))) out)
+      (fn caller [xs] (def out @[]) (each x xs (def n (not x)) (if n (array/push out n) (array/push out [n]))) out)
+      (fn caller [xs] (def out @[]) (each x xs (array/push out (= (not x) true) (not= (not x) x) (= x (not x)) (= false (not x)))) out)
+      (fn caller [xs] (def out @[]) (each x xs (var y x) (set y (not y)) (while (not y) (set y (not y)) (array/push out :again)) (array/push out y)) out)
+      (fn caller [xs] (var i 0) (while (not (= i (length xs))) (++ i)) (var n 0.5) (each x xs (if (not (< n 9)) (-- n) (++ n))) [i n])
+      (fn caller [xs] (def out @[]) (each x xs (array/push out (or (type x) 1) (or (not x) 1) (and (type x) 1) (if (type x) 1 2) (if-not (type x) 1 2))) out)
+      (fn caller [xs] (def out @[]) (for i 0 9 (array/push out (or (math/floor i) 1) (and (math/floor i) 1) (if-not (math/floor i) 1 2))) out)
+      (fn caller [xs] (map not xs))
+      (fn caller [xs] (filter not xs))]
+    (check-same form [values] [(reverse values)] [[]])))
+
+(each jump '[jmpif jmpno]
+  (def make (fn [] (asm ~{:arity 1 :slotcount 3 :constants [,not ,type ,math/abs]
+                          :bytecode [(push 0) (ldc 1 0) (call 2 1) (,jump 2 2) (ldi 2 5)
+                                     (push 0) (ldc 1 1) (call 0 1) (,jump 0 2) (ldi 0 6)
+                                     (ldi 1 -3) (push 1) (ldc 1 2) (call 1 1) (,jump 1 2) (ldi 1 7)
+                                     (push3 0 1 2) (mktup 0) (ret 0)]})))
+  (def [f g] [(make) (codegen/compile (make))])
+  # Also as part of its caller
+  (def h (codegen/compile (eval ~(fn [x] (def r (,(make) x)) r))))
+  (each x [nil false true 0 "a"]
+    (repeat 3 (assert (= (f x) (g x) (h x)) (string/format "%n after C functions with %n" jump x)))))
+
+# Calls of C functions, whose frames are created in machine code
+(defn- show-stack [] (map |[($ :name) ($ :c) ($ :tail) ($ :pc)] (debug/stack (fiber/current))))
+(each form
+  '[(fn caller [f & xs] (def r (f ;xs)) [r r])
+    (fn caller [f & xs] (f ;xs))
+    (fn caller [f & xs] (var t xs) (def g (fn [] (set t [t]) t)) (def r (f ;xs)) [r (g) (g) t])
+    (do (def kept @[]) (defn- tail [f xs] (var t xs) (array/push kept (fn [] (set t [t]) t)) (f ;xs))
+      (fn caller [f & xs] (array/clear kept) (def r (tail f xs)) [r (map |($) kept) (map |($) kept)]))
+    (do (defn- tail [f xs] (f ;xs)) (fn caller [f & xs] (var r nil) (for i 0 3 (set r [r (tail f xs)])) r))
+    (fn caller [f & xs] (def out @[]) (for i 0 3 (array/push out (f ;xs) i)) out)]
+  (check-same form
+              [string] [string 1 2 3] [string ;(range 200)] [array 1 2] [tuple] [not] [not 1] [not 1 2] [type 1]
+              [error 5] [error] [string/slice "abc" 1] [string/slice "abc" 7] [string/slice 5] [scan-number "0x10"]
+              [string/replace-all "a" (fn [x] (string x x)) "banana"] [string/replace-all "a" (fn [x] (error x)) "banana"]
+              [peg/match ~(cmt (<- 1) ,(fn [x] [x (length (debug/stack (fiber/current)))])) "a"]
+              [peg/match ~(cmt (<- 1) ,(fn [x] (error [x]))) "a"]
+              [:+ (int/s64 1) 2] [:nothing (int/s64 1)] [:+ (int/s64 1) "a"] [:+] [:foo {:foo string} 1] [:foo {:foo not}] [:foo {:foo not} 1]
+              [length nil] [setdyn :codegen-test 5] [dyn :codegen-test] [int/s64 "a"]))
+(each form '[(fn caller [show] (def r (show)) r)
+             (fn caller [show] (def r (string/replace-all "a" (fn [&] (string/format "%n" (show))) "xax")) r)
+             (fn caller [show] (string/replace-all "a" (fn [&] (string/format "%n" (show))) "xax"))
+             (do (defn- tail [show] (string/replace-all "a" (fn [&] (string/format "%n" (show))) "xax"))
+               (fn caller [show] (def r (tail show)) [r r]))]
+  (check-same form [show-stack]))
+# Functions that suspend the fiber leave their frame
+(each form '[(fn caller [] (def r (ev/sleep 0)) (def s (ev/sleep 0)) [r s 1])
+             (fn caller [] (ev/sleep 0))
+             (do (defn- tail [c] (def g (fn [] c)) (ev/take c)) (fn caller [] (def c (ev/chan 1)) (ev/spawn (ev/give c 7)) (def r (tail c)) [r (ev/count c)]))]
+  (def [f g] (pair form))
+  (repeat 3 (assert (= (string/format "%n" (f)) (string/format "%n" (g))) (string/format "%n" form))))
+# The stack grows or ends at every possible depth
+(each form '[(fn deeper [n] (if (= n 0) (not (string 1 2 3 4 5 6 7 8 9 10)) [n (deeper (- n 1))]))
+             (fn deeper [n] (if (= n 0) (string 1 2 3 4 5 6 7 8 9 10) [n (deeper (- n 1))]))
+             (fn deeper [n] (if (= n 0) (string/replace-all "a" (fn [x] (string x x)) "banana") [n (deeper (- n 1))]))]
+  (def [f g] (pair form))
+  (loop [n :range [0 150]]
+    (assert (deep= (resume (fiber/new (fn [] (f n)))) (resume (fiber/new (fn [] (g n))))) (string/format "%n at depth %d" form n)))
+  (loop [limit :range [1 150]]
+    (defn run [f]
+      (def fib (fiber/new (fn [] (f 20)) :e))
+      (fiber/setmaxstack fib limit)
+      (def value (resume fib))
+      [(string/format "%n" value) (length (debug/stack fib))])
+    (assert (= (run f) (run g)) (string/format "%n with a stack limit of %d" form limit))))
+# Garbage of C functions gets collected, without help from other instructions
+(each [form f] [['(fn [f n kept] (put kept (f 1000) 1) (for i 0 n (f 1000)) (length kept)) buffer/new]
+                ['(fn [f n kept] (put kept (f 1000) 1) (for i 0 n (buffer/new 1000)) (length kept)) buffer/new]
+                ['(do (defn- tail [f n] (f n)) (fn [f n kept] (put kept (f 1000) 1) (for i 0 n (tail f 1000)) (length kept))) buffer/new]
+                ['(fn [f n kept] (put kept (:make f 1000) 1) (for i 0 n (:make f 1000)) (length kept)) {:make (fn [_ n] (buffer/new n))}]]
+  (def g (codegen/compile (eval form)))
+  (g f 10 (table/weak-keys 1))
+  (assert (= 0 (g f 100000 (table/weak-keys 1))) (string/format "%n collects garbage" form)))
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])
@@ -752,6 +835,8 @@
   (check-warm form [[[1 2]] [["a" :a]] [[(int/s64 1)]]] [typed-values]))
 (check-warm '(fn caller [x y] (var s 0) (for i 0 5 (set s (type))) s) [[1 2]] [1 2])
 (check-warm '(fn caller [x y] (var s 0) (for i 0 5 (set s (type x y))) s) [[1 2]] [1 2])
+(check-warm '(fn caller [& xs] (var s 0) (for i 0 5 (set s (not ;xs))) s) [[1]] [1 2])
+(check-warm '(fn caller [f x] (var s 0) (for i 0 5 (set s (f x))) s) [[not 1] [not nil] [type 1] [inc 1]] [not false])
 # All of these know the constant in slot 2 only on some paths, or not any more
 (def type-comparisons
   '[[@[(push 0) (ldc 1 0) (call 1 1) (ldc 2 1) (eq 1 1 2) (ret 1)] 0]
