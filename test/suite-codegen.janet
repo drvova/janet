@@ -1553,7 +1553,7 @@
 # The instruction that calls fiber/new can call something else after a jump
 (defn jump-target [] 1)
 (def jump
-  '{:arity 2 :slotcount 4 
+  '{:arity 2 :slotcount 4
     :bytecode @[(push 0) (movn 2 1) (jmpif 1 2) (ldc 2 0) (call 3 2) (ret 3)]})
 (each f [(asm (put (table ;(kvs jump)) :constants [fiber/new]))
          (codegen/compile (asm (put (table ;(kvs jump)) :constants [fiber/new])))]
