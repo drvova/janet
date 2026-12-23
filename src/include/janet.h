@@ -2051,6 +2051,9 @@ JANET_API int32_t janet_sorted_keys(const JanetKV *dict, int32_t cap, int32_t *i
 /* VM functions */
 JANET_API int janet_init(void);
 JANET_API void janet_deinit(void);
+/* For a process that exits right after: only runs the finalizers of abstract values, and leaves
+ * the memory of the VM to the operating system. The VM cannot be used afterwards. */
+JANET_API void janet_finalize(void);
 JANET_API JanetVM *janet_vm_alloc(void);
 JANET_API JanetVM *janet_local_vm(void);
 JANET_API void janet_vm_free(JanetVM *vm);

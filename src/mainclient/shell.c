@@ -1283,12 +1283,10 @@ int main(int argc, char **argv) {
     /* Run the fiber in an event loop */
     status = janet_loop_fiber(fiber);
 
-    /* Deinitialize vm */
-
 #if !defined(JANET_SIMPLE_GETLINE)
     savehistory();
 #endif
-    janet_deinit();
+    janet_finalize();
     janet_line_deinit();
 
     return status;

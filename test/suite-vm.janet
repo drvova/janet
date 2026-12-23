@@ -138,5 +138,26 @@
 (assert (= :hi (cancel fc :hi)) "cancel resume 3")
 (assert (= :error (fiber/status fc)) "cancel resume 4")
 
+# Calls of data structures with one argument, also as the last call of a function
+(defn- call-data [x k] (def y (x k)) y)
+(defn- tail-call-data [x k] (x k))
+(each call [call-data tail-call-data]
+  (each xs [@[:a :b :c] [:a :b :c]]
+    (assert (deep= [:a :c] [(call xs 0) (call xs 2)]) "call sequence")
+    (each k [-1 3 0.5 math/nan math/inf nil :a "0"]
+      (assert (= [false (string "expected integer key for " (type xs) " in range [0, 3), got " (string/format "%v" k))]
+                 (protect (call xs k)))
+              (string/format "call %v with %v" xs k))))
+  (def with-proto (table/setproto @{:a 1 0 false} @{:a 3 :b 2}))
+  (assert (deep= [1 2 false nil] [(call with-proto :a) (call with-proto :b) (call with-proto 0) (call with-proto :c)]) "call table")
+  (assert (nil? (call with-proto nil)) "call table with nil")
+  (assert (= 5 (call {:x 5} :x)) "call struct")
+  (assert (= 98 (call "abc" 1)) "call string")
+  (assert (= 98 (call @"abc" 1)) "call buffer")
+  (assert (= 7 (call (quote x) {(quote x) 7})) "call symbol"))
+(each xs [@[1 2] [1 2] @{0 1}]
+  (assert-error "call without arguments" (xs))
+  (assert-error "call with two arguments" (xs 0 1)))
+
 (end-suite)
 

@@ -274,4 +274,64 @@
 (assert (= 3 (target-is-x [1 [3]])) "target is the data")
 (assert (deep= [1 []] (target-is-x [1 []])) "target is the data and default")
 
+# Functions with many instructions, blocks, slots, constants and closures. The bitsets of the
+# optimizer can be on the stack or not.
+(defn- branches [n]
+  (eval ~(fn [x] (var y 0) ,;(seq [i :range [0 n]] ~(if (= x ,i) (set y ,(* 3 i)) (++ y))) y)))
+(each n [1 30 31 32 33 500 1100]
+  (def chain (branches n))
+  (assert (= n (chain -1)) (string n " branches, none taken"))
+  (assert (= (+ (* 3 (dec n))) (chain (dec n))) (string n " branches, last one taken")))
+(defn- locals [n]
+  (def names (seq [i :range [0 n]] (symbol "v" i)))
+  (eval ~(fn [x] ,;(seq [i :range [0 n]] ~(def ,(names i) (+ x ,i))) (if x [,;names]) (+ ,;names))))
+(each n [2 31 32 33 200 300 1100]
+  (assert (= (/ (* n (dec n)) 2) ((locals n) 0)) (string n " local variables")))
+(defn- constants [n]
+  (eval ~(fn [] [,;(seq [i :range [0 n]] (string "constant " i))])))
+(defn- closures [n]
+  (eval ~(fn [] (if nil (fn [] :unused)) [,;(seq [i :range [0 n]] ~(fn [] ,i))])))
+(each n [1 32 33 1023 1024 1025 1100]
+  (assert (deep= (tuple ;(seq [i :range [0 n]] (string "constant " i))) ((constants n))) (string n " constants")))
+(each n [1 32 33 255]
+  (assert (deep= (range n) (map |($) ((closures n)))) (string n " closures")))
+
+# Keywords with a meaning for the compiler
+(def keyword-env (make-env))
+(defn- run-form [form] ((compile form keyword-env "source")))
+(defn- entry-keys [name] (sorted (keys (keyword-env name))))
+(defn- lint-messages [form]
+  (def messages @[])
+  (compile form keyword-env "source" messages)
+  (map |[($ 0) ($ 3)] messages))
+(run-form '(def old :deprecated "text" 1))
+(run-form '(def older {:deprecated :strict} 1))
+(run-form '(var changing 5))
+(run-form '(defmacro form-and-lints [& _] [tuple ~',(dyn *macro-form*) (type (dyn *macro-lints*))]))
+(assert (deep= @[:deprecated :doc :source-map :value] (entry-keys 'old)) "keys of def")
+(assert (= "text" ((keyword-env 'old) :doc)) "doc of def")
+(assert (deep= @[:ref :source-map] (entry-keys 'changing)) "keys of var")
+(assert (deep= @[5] ((keyword-env 'changing) :ref)) "ref of var")
+(assert (deep= @[:doc :macro :source-map :value] (entry-keys 'form-and-lints)) "keys of macro")
+(assert (deep= ['(form-and-lints 7) :nil] (run-form '(form-and-lints 7))) "macro form without lints")
+(assert (deep= @[[:normal "old is deprecated"]] (lint-messages 'old)) "deprecated")
+(assert (deep= @[[:strict "older is deprecated"]] (lint-messages 'older)) "strictly deprecated")
+(assert (deep= @[[:strict "binding x is unused"]] (lint-messages '(fn [] (def x 1) nil))) "unused")
+(assert (deep= @[] (lint-messages '(fn [] (def x :unused 1) nil))) "marked as unused")
+(assert (deep= @[] (lint-messages '(fn [] (var x :unused 1) nil))) "variable marked as unused")
+(assert (deep= @[[:strict "binding x is shadowing a binding"]] (lint-messages '(fn [x] (def x (+ x 1)) x))) "shadowing")
+(assert (deep= @[] (lint-messages '(fn [x] (def x :shadow (+ x 1)) x))) "marked as shadowing")
+(assert (deep= @[[:normal "macro tag is ignored in inner scopes"]] (lint-messages '(fn [] (def x :macro 1) x))) "macro tag")
+(defn- instruction-count [level]
+  (put keyword-env :optimize level)
+  (length (disasm (compile '(do (def x 1) (def y (+ x 2)) (+ y 3)) keyword-env "source") :bytecode)))
+(assert (< (instruction-count 1) (instruction-count 0)) "level of optimization")
+(put keyword-env :optimize nil)
+(put keyword-env :redef true)
+(run-form '(def replaced 1))
+(run-form '(defn get-replaced [] replaced))
+(run-form '(def replaced 2))
+(assert (deep= @[:redef :ref :source-map] (entry-keys 'replaced)) "keys of def that can change")
+(assert (= 2 (run-form '(get-replaced))) "function uses the new definition")
+
 (end-suite)

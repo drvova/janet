@@ -294,7 +294,7 @@ JANET_CORE_FN(os_exit,
         status = EXIT_FAILURE;
     }
     int force = (argc >= 2 && janet_truthy(argv[1]));
-    janet_deinit();
+    janet_finalize();
     if (force) {
 #ifdef JANET_PLAN9
         exits(nil);

@@ -145,6 +145,23 @@ typedef enum {
     JANET_PUSH_COUNT
 } JanetPush;
 
+/* Keywords that the compiler looks up or stores for most forms. See janet_known_names. */
+enum {
+    JANET_KNOWN_DEPRECATED,
+    JANET_KNOWN_DOC,
+    JANET_KNOWN_MACRO,
+    JANET_KNOWN_MACRO_FORM,
+    JANET_KNOWN_MACRO_LINTS,
+    JANET_KNOWN_OPTIMIZE,
+    JANET_KNOWN_REDEF,
+    JANET_KNOWN_REF,
+    JANET_KNOWN_SHADOW,
+    JANET_KNOWN_SOURCE_MAP,
+    JANET_KNOWN_UNUSED,
+    JANET_KNOWN_VALUE,
+    JANET_KNOWN_COUNT
+};
+
 struct JanetVM {
     /* Place for user data */
     void *user;
@@ -202,6 +219,9 @@ struct JanetVM {
     /* What (fiber/status x) returns for each JanetFiberStatus. These are roots as well. */
     Janet status_keywords[JANET_STATUS_ALIVE + 1];
 
+    /* The keywords for JANET_KNOWN_*, also roots. Looking up one of these needs no hashing. */
+    Janet known_keywords[JANET_KNOWN_COUNT];
+
     /* Immutable value cache */
     const uint8_t **cache;
     uint32_t cache_capacity;
@@ -212,6 +232,7 @@ struct JanetVM {
     /* Garbage collection */
     void *blocks;
     void *weak_blocks;
+    void *abstract_blocks; /* All that can have a finalizer, besides threaded abstracts */
     void *permanent_blocks; /* See janet_gc_make_permanent */
     size_t gc_permanent_bytes; /* Live bytes of permanent blocks, without those that have changed */
     size_t gc_permanent_pool; /* Bytes in chunks used by permanent blocks */

@@ -433,7 +433,7 @@ void janet_gc_change_block(JanetGCObject *mem) {
      (1u << JANET_MEMORY_STRUCT) | (1u << JANET_MEMORY_TABLE) | (1u << JANET_MEMORY_FUNCTION) | \
      (1u << JANET_MEMORY_FUNCDEF))
 
-void janet_gc_make_permanent(const void *previous) {
+void janet_gc_make_permanent(const void *previous, const void *previous_abstract) {
     JanetGCObject *kept = NULL;
     JanetGCObject *permanent = NULL;
     JanetGCObject **kept_link = &kept;
@@ -462,6 +462,8 @@ void janet_gc_make_permanent(const void *previous) {
     janet_vm.permanent_blocks = permanent;
     for (JanetGCObject *mem = janet_vm.weak_blocks; NULL != mem; mem = mem->data.next)
         janet_gc_always_mark(mem);
+    for (JanetGCObject *mem = janet_vm.abstract_blocks; mem != previous_abstract; mem = mem->data.next)
+        janet_gc_always_mark(mem);
 }
 
 /* Stacks with the usual capacity are kept when their fibers are freed, as most programs
@@ -488,6 +490,15 @@ static void janet_gc_free_stacks(void) {
         void *next = *(void **) janet_vm.gc_stacks;
         janet_free(janet_vm.gc_stacks);
         janet_vm.gc_stacks = next;
+    }
+}
+
+static void janet_finalize_abstract(JanetAbstractHead *head) {
+    if (head->type->gcperthread) {
+        janet_assert(!head->type->gcperthread(head->data, head->size), "per-thread finalizer failed");
+    }
+    if (head->type->gc) {
+        janet_assert(!head->type->gc(head->data, head->size), "finalizer failed");
     }
 }
 
@@ -526,16 +537,9 @@ static void janet_deinit_block(JanetGCObject *mem) {
         case JANET_MEMORY_BUFFER:
             janet_buffer_deinit((JanetBuffer *) mem);
             break;
-        case JANET_MEMORY_ABSTRACT: {
-            JanetAbstractHead *head = (JanetAbstractHead *)mem;
-            if (head->type->gcperthread) {
-                janet_assert(!head->type->gcperthread(head->data, head->size), "per-thread finalizer failed");
-            }
-            if (head->type->gc) {
-                janet_assert(!head->type->gc(head->data, head->size), "finalizer failed");
-            }
-        }
-        break;
+        case JANET_MEMORY_ABSTRACT:
+            janet_finalize_abstract((JanetAbstractHead *) mem);
+            break;
         case JANET_MEMORY_FUNCENV: {
             JanetFuncEnv *env = (JanetFuncEnv *)mem;
             if (0 == env->offset)
@@ -775,7 +779,9 @@ void janet_sweep() {
 
     /* Free blocks */
     janet_gc_free_stacks();
-    janet_vm.gc_pool_live = janet_sweep_list(&janet_vm.weak_blocks);
+    /* Abstracts first, so that their finalizers can still read other blocks */
+    janet_vm.gc_pool_live = janet_sweep_list(&janet_vm.abstract_blocks);
+    janet_vm.gc_pool_live += janet_sweep_list(&janet_vm.weak_blocks);
     janet_vm.gc_pool_live += janet_sweep_list(&janet_vm.blocks);
     janet_vm.gc_pool_live += janet_vm.gc_pool_values + janet_vm.gc_permanent_pool;
 
@@ -822,10 +828,14 @@ static void *janet_gc_add_block(JanetVM *vm, JanetGCObject *mem, enum JanetMemor
     /* Prepend block to heap list */
     vm->next_collection += size;
     vm->block_count++;
-    if (type < JANET_MEMORY_TABLE_WEAKK) {
+    if ((uint32_t) type - 1 < JANET_MEMORY_TABLE_WEAKK - 1) {
         /* normal heap */
         mem->data.next = vm->blocks;
         vm->blocks = mem;
+    } else if (type == JANET_MEMORY_NONE) {
+        /* janet_abstract_begin */
+        mem->data.next = vm->abstract_blocks;
+        vm->abstract_blocks = mem;
     } else {
         /* weak heap */
         mem->data.next = vm->weak_blocks;
@@ -1058,8 +1068,8 @@ static void janet_clear_list(void **list) {
     *list = NULL;
 }
 
-/* Free all allocated memory */
-void janet_clear_memory(void) {
+/* Finalize what this thread shares with other threads */
+static void janet_release_threaded_abstracts(void) {
 #ifdef JANET_EV
     JanetKV *items = janet_vm.threaded_abstracts.data;
     for (int32_t i = 0; i < janet_vm.threaded_abstracts.capacity; i++) {
@@ -1073,6 +1083,19 @@ void janet_clear_memory(void) {
         }
     }
 #endif
+}
+
+void janet_finalize(void) {
+    janet_release_threaded_abstracts();
+    for (JanetGCObject *mem = janet_vm.abstract_blocks; NULL != mem; mem = mem->data.next) {
+        if (janet_gc_type(mem) == JANET_MEMORY_ABSTRACT) janet_finalize_abstract((JanetAbstractHead *) mem);
+    }
+}
+
+/* Free all allocated memory */
+void janet_clear_memory(void) {
+    janet_release_threaded_abstracts();
+    janet_clear_list(&janet_vm.abstract_blocks);
     janet_clear_list(&janet_vm.weak_blocks);
     janet_clear_list(&janet_vm.blocks);
     janet_clear_list(&janet_vm.permanent_blocks);

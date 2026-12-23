@@ -81,5 +81,20 @@
 
 (assert-error "cannot print to 3" (xprintf 3 "123"))
 
+# Files that are not closed are written when they are collected, and at the end of the process
+(def unclosed (string "unclosed-" (os/getpid) ".txt"))
+(defn- write-unclosed [text] (file/write (file/open unclosed :w) text) nil)
+(write-unclosed "collected")
+(gccollect)
+(assert (= "collected" (string (slurp unclosed))) "unclosed file is written when collected")
+(def janet (dyn *executable*))
+(def run (filter next (string/split " " (os/getenv "SUBRUN" ""))))
+(eachp [text ending] {"at end" "nil" "at exit" "(os/exit 3)" "at forced exit" "(os/exit 3 true)"}
+  (def code
+    (string/format "(def f (file/open %v :w)) (file/write f %v) (gccollect) %s" unclosed text ending))
+  (assert (= (= ending "nil") (zero? (os/execute [;run janet "-e" code] :p))) (string "status " text))
+  (assert (= text (string (slurp unclosed))) (string "unclosed file is written " text)))
+(os/rm unclosed)
+
 (end-suite)
 

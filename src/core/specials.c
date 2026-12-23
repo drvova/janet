@@ -25,6 +25,7 @@
 #include <janet.h>
 #include "compile.h"
 #include "util.h"
+#include "state.h"
 #include "vector.h"
 #include "emit.h"
 #endif
@@ -362,7 +363,7 @@ static JanetTable *handleattr(JanetCompiler *c, const char *kind, int32_t argn, 
                 janet_table_put(tab, attr, janet_wrap_true());
                 break;
             case JANET_STRING:
-                janet_table_put(tab, janet_ckeywordv("doc"), attr);
+                janet_table_put(tab, janet_vm.known_keywords[JANET_KNOWN_DOC], attr);
                 break;
             case JANET_STRUCT:
                 janet_table_merge_struct(tab, janet_unwrap_struct(attr));
@@ -493,16 +494,16 @@ static int varleaf(
             janet_array_push(ref, janet_wrap_nil());
         }
 
-        janet_table_put(entry, janet_ckeywordv("ref"), janet_wrap_array(ref));
-        janet_table_put(entry, janet_ckeywordv("source-map"),
+        janet_table_put(entry, janet_vm.known_keywords[JANET_KNOWN_REF], janet_wrap_array(ref));
+        janet_table_put(entry, janet_vm.known_keywords[JANET_KNOWN_SOURCE_MAP],
                         janet_wrap_tuple(janetc_make_sourcemap(c)));
         janet_table_put(c->env, janet_wrap_symbol(sym), janet_wrap_table(entry));
         refslot = janetc_cslot(janet_wrap_array(ref));
         janetc_emit_ssu(c, JOP_PUT_INDEX, refslot, s, 0, 0);
         return 1;
     } else {
-        int no_unused = reftab && reftab->count && janet_truthy(janet_table_get_keyword(reftab, "unused"));
-        int no_shadow = reftab && reftab->count && janet_truthy(janet_table_get_keyword(reftab, "shadow"));
+        int no_unused = reftab && reftab->count && janet_truthy(janet_table_get(reftab, janet_vm.known_keywords[JANET_KNOWN_UNUSED]));
+        int no_shadow = reftab && reftab->count && janet_truthy(janet_table_get(reftab, janet_vm.known_keywords[JANET_KNOWN_SHADOW]));
         uint32_t def_flags = 0;
         if (no_unused) def_flags |= JANET_DEFFLAG_NO_UNUSED;
         if (no_shadow) def_flags |= JANET_DEFFLAG_NO_SHADOWCHECK;
@@ -513,7 +514,7 @@ static int varleaf(
 static void check_metadata_lint(JanetCompiler *c, JanetTable *attr_table) {
     if (!(c->scope->flags & JANET_SCOPE_TOP) && attr_table && attr_table->count) {
         /* A macro is a normal lint, other metadata is a strict lint */
-        if (janet_truthy(janet_table_get_keyword(attr_table, "macro"))) {
+        if (janet_truthy(janet_table_get(attr_table, janet_vm.known_keywords[JANET_KNOWN_MACRO]))) {
             janetc_lintf(c, JANET_C_LINT_NORMAL, "macro tag is ignored in inner scopes");
         }
     }
@@ -550,11 +551,11 @@ static int defleaf(
     int is_redef = 0;
     if (c->scope->flags & JANET_SCOPE_TOP) {
         entry = janet_table_clone(tab);
-        janet_table_put(entry, janet_ckeywordv("source-map"),
+        janet_table_put(entry, janet_vm.known_keywords[JANET_KNOWN_SOURCE_MAP],
                         janet_wrap_tuple(janetc_make_sourcemap(c)));
 
         is_redef = c->is_redef;
-        if (is_redef) janet_table_put(entry, janet_ckeywordv("redef"), janet_wrap_true());
+        if (is_redef) janet_table_put(entry, janet_vm.known_keywords[JANET_KNOWN_REDEF], janet_wrap_true());
 
         if (is_redef) {
             JanetBinding binding = janet_resolve_ext(c->env, sym);
@@ -565,17 +566,17 @@ static int defleaf(
                 ref = janet_array(1);
                 janet_array_push(ref, janet_wrap_nil());
             }
-            janet_table_put(entry, janet_ckeywordv("ref"), janet_wrap_array(ref));
+            janet_table_put(entry, janet_vm.known_keywords[JANET_KNOWN_REF], janet_wrap_array(ref));
             JanetSlot refslot = janetc_cslot(janet_wrap_array(ref));
             janetc_emit_ssu(c, JOP_PUT_INDEX, refslot, s, 0, 0);
         } else {
-            JanetSlot valsym = janetc_cslot(janet_ckeywordv("value"));
+            JanetSlot valsym = janetc_cslot(janet_vm.known_keywords[JANET_KNOWN_VALUE]);
             JanetSlot tabslot = janetc_cslot(janet_wrap_table(entry));
             janetc_emit_sss(c, JOP_PUT, tabslot, valsym, s, 0);
         }
     }
-    int no_unused = tab && tab->count && janet_truthy(janet_table_get_keyword(tab, "unused"));
-    int no_shadow = is_redef || (tab && tab->count && janet_truthy(janet_table_get_keyword(tab, "shadow")));
+    int no_unused = tab && tab->count && janet_truthy(janet_table_get(tab, janet_vm.known_keywords[JANET_KNOWN_UNUSED]));
+    int no_shadow = is_redef || (tab && tab->count && janet_truthy(janet_table_get(tab, janet_vm.known_keywords[JANET_KNOWN_SHADOW])));
     uint32_t def_flags = 0;
     if (no_unused) def_flags |= JANET_DEFFLAG_NO_UNUSED;
     if (no_shadow) def_flags |= JANET_DEFFLAG_NO_SHADOWCHECK;

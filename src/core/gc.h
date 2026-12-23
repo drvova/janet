@@ -132,14 +132,15 @@ void janet_gcfree_values(JanetGCObject *owner, void *values);
  * NULL if there is no memory. */
 Janet *janet_gcalloc_stack(int32_t capacity);
 
-/* Never free what was allocated since previous was the first of janet_vm.blocks, and skip it in
- * each collection. That needs no check when marking, as these blocks stay marked as reachable.
- * They can only refer to each other, to roots, and to symbols and keywords of any age.
+/* Never free what was allocated since previous was the first of janet_vm.blocks, and
+ * previous_abstract of janet_vm.abstract_blocks, and skip it in each collection. That needs
+ * no check when marking, as these blocks stay marked as reachable. They can only refer to
+ * each other, to roots, and to symbols and keywords of any age.
  *
  * Blocks of a type that can change without notice are not permanent, but are always marked.
  * Tables and function definitions are as well from their first change on, so call
  * janet_gc_change before one can refer to something else. */
-void janet_gc_make_permanent(const void *previous);
+void janet_gc_make_permanent(const void *previous, const void *previous_abstract);
 void janet_gc_change_block(JanetGCObject *mem);
 #define janet_gc_change(m) do { \
         if (janet_gc_header(m)->flags & JANET_MEM_UNCHANGED) janet_gc_change_block(janet_gc_header(m)); \

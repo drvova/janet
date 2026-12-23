@@ -739,4 +739,10 @@
   (while (and (fiber/can-resume? endless-task) (< (- (os/clock) start) 5)) (ev/sleep 0.005))
   (assert (not (fiber/can-resume? endless-task)) "interrupt nested fibers"))
 
+# A file that is still open is written when its thread ends
+(def unclosed (string "unclosed-thread-" (os/getpid) ".txt"))
+(ev/do-thread (def f (file/open unclosed :w)) (setdyn :unclosed f) (file/write f "from thread") nil)
+(assert (= "from thread" (string (slurp unclosed))) "unclosed file of a thread")
+(os/rm unclosed)
+
 (end-suite)

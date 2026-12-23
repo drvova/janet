@@ -962,9 +962,9 @@ static int macroexpand1(
     /* Set env */
     fiberp->env = c->env;
     int lock = janet_gclock();
-    Janet mf_kw = janet_ckeywordv("macro-form");
+    Janet mf_kw = janet_vm.known_keywords[JANET_KNOWN_MACRO_FORM];
     janet_table_put(c->env, mf_kw, x);
-    Janet ml_kw = janet_ckeywordv("macro-lints");
+    Janet ml_kw = janet_vm.known_keywords[JANET_KNOWN_MACRO_LINTS];
     if (c->lints) {
         janet_table_put(c->env, ml_kw, janet_wrap_array(c->lints));
     }
@@ -1318,8 +1318,8 @@ static void janetc_init(JanetCompiler *c, JanetTable *env, const uint8_t *where,
     c->current_mapping.line = -1;
     c->current_mapping.column = -1;
     c->lints = lints;
-    c->is_redef = janet_truthy(janet_table_get_keyword(c->env, "redef"));
-    c->optimize = to_optimization_level(janet_table_get_keyword(c->env, "optimize"));
+    c->is_redef = janet_truthy(janet_table_get(c->env, janet_vm.known_keywords[JANET_KNOWN_REDEF]));
+    c->optimize = to_optimization_level(janet_table_get(c->env, janet_vm.known_keywords[JANET_KNOWN_OPTIMIZE]));
     /* Init result */
     c->result.error = NULL;
     c->result.status = JANET_COMPILE_OK;

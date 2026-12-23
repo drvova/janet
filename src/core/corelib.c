@@ -1410,6 +1410,7 @@ JanetTable *janet_core_env(JanetTable *replacements) {
 
     JanetTable *dict = janet_core_lookup_table(replacements);
     const void *previous = janet_vm.blocks;
+    const void *previous_abstract = janet_vm.abstract_blocks;
 
     /* Unmarshal bytecode */
     Janet marsh_out = janet_unmarshal_core(janet_core_image, janet_core_image_size, dict);
@@ -1443,7 +1444,7 @@ JanetTable *janet_core_env(JanetTable *replacements) {
         Janet value = dict->data[i].value;
         if (!janet_checktype(value, JANET_CFUNCTION) && !janet_checktype(value, JANET_NIL)) janet_gcroot(value);
     }
-    janet_gc_make_permanent(previous);
+    janet_gc_make_permanent(previous, previous_abstract);
 
     return env;
 }

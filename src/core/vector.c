@@ -26,11 +26,15 @@
 #include "util.h"
 #endif
 
+/* Most vectors in the compiler stay smaller than this */
+#define JANET_V_MIN_CAPACITY 16
+
 /* Grow the buffer dynamically. Used for push operations. */
 void *janet_v_grow(void *v, int32_t increment, int32_t itemsize) {
     int32_t dbl_cur = (NULL != v) ? 2 * janet_v__cap(v) : 0;
     int32_t min_needed = janet_v_count(v) + increment;
     int32_t m = dbl_cur > min_needed ? dbl_cur : min_needed;
+    if (m < JANET_V_MIN_CAPACITY) m = JANET_V_MIN_CAPACITY;
     size_t newsize = ((size_t) itemsize) * m + sizeof(int32_t) * 2;
     int32_t *p = (int32_t *) janet_srealloc(v ? janet_v__raw(v) : 0, newsize);
     if (!v) p[1] = 0;

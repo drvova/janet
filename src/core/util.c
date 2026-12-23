@@ -118,6 +118,22 @@ const char *const janet_status_names[16] = {
     "alive"
 };
 
+/* In the order of JANET_KNOWN_* */
+const char *const janet_known_names[JANET_KNOWN_COUNT] = {
+    "deprecated",
+    "doc",
+    "macro",
+    "macro-form",
+    "macro-lints",
+    "optimize",
+    "redef",
+    "ref",
+    "shadow",
+    "source-map",
+    "unused",
+    "value"
+};
+
 /* Hash 64 bits into 32 with MurmurHash3's finalizer step, then high half */
 int32_t janet_hash_u64(uint64_t h) {
     h ^= h >> 33;
@@ -470,7 +486,7 @@ const void *janet_strbinsearch(
 /* Add sourcemapping and documentation to a binding table */
 static void janet_add_meta(JanetTable *table, const char *doc, const char *source_file, int32_t source_line) {
     if (doc) {
-        janet_table_put(table, janet_ckeywordv("doc"), janet_cstringv(doc));
+        janet_table_put(table, janet_vm.known_keywords[JANET_KNOWN_DOC], janet_cstringv(doc));
     }
     if (source_file && source_line) {
         Janet triple[3];
@@ -478,14 +494,14 @@ static void janet_add_meta(JanetTable *table, const char *doc, const char *sourc
         triple[1] = janet_wrap_integer(source_line);
         triple[2] = janet_wrap_integer(1);
         Janet value = janet_wrap_tuple(janet_tuple_n(triple, 3));
-        janet_table_put(table, janet_ckeywordv("source-map"), value);
+        janet_table_put(table, janet_vm.known_keywords[JANET_KNOWN_SOURCE_MAP], value);
     }
 }
 
 /* Add a def to an environment */
 void janet_def_sm(JanetTable *env, const char *name, Janet val, const char *doc, const char *source_file, int32_t source_line) {
     JanetTable *subt = janet_table(2);
-    janet_table_put(subt, janet_ckeywordv("value"), val);
+    janet_table_put(subt, janet_vm.known_keywords[JANET_KNOWN_VALUE], val);
     janet_add_meta(subt, doc, source_file, source_line);
     janet_table_put(env, janet_csymbolv(name), janet_wrap_table(subt));
 }
@@ -498,7 +514,7 @@ void janet_var_sm(JanetTable *env, const char *name, Janet val, const char *doc,
     JanetArray *array = janet_array(1);
     JanetTable *subt = janet_table(2);
     janet_array_push(array, val);
-    janet_table_put(subt, janet_ckeywordv("ref"), janet_wrap_array(array));
+    janet_table_put(subt, janet_vm.known_keywords[JANET_KNOWN_REF], janet_wrap_array(array));
     janet_add_meta(subt, doc, source_file, source_line);
     janet_table_put(env, janet_csymbolv(name), janet_wrap_table(subt));
 }
@@ -703,10 +719,10 @@ JanetBinding janet_binding_from_entry(Janet entry) {
         return binding;
     entry_table = janet_unwrap_table(entry);
 
-    Janet deprecate = janet_table_get_keyword(entry_table, "deprecated");
-    int macro = janet_truthy(janet_table_get_keyword(entry_table, "macro"));
-    Janet value = janet_table_get_keyword(entry_table, "value");
-    Janet ref = janet_table_get_keyword(entry_table, "ref");
+    Janet deprecate = janet_table_get(entry_table, janet_vm.known_keywords[JANET_KNOWN_DEPRECATED]);
+    int macro = janet_truthy(janet_table_get(entry_table, janet_vm.known_keywords[JANET_KNOWN_MACRO]));
+    Janet value = janet_table_get(entry_table, janet_vm.known_keywords[JANET_KNOWN_VALUE]);
+    Janet ref = janet_table_get(entry_table, janet_vm.known_keywords[JANET_KNOWN_REF]);
 
     if (janet_checktype(deprecate, JANET_KEYWORD)) {
         JanetKeyword depkw = janet_unwrap_keyword(deprecate);
@@ -722,7 +738,7 @@ JanetBinding janet_binding_from_entry(Janet entry) {
     }
 
     int ref_is_valid = janet_checktype(ref, JANET_ARRAY);
-    int redef = ref_is_valid && janet_truthy(janet_table_get_keyword(entry_table, "redef"));
+    int redef = ref_is_valid && janet_truthy(janet_table_get(entry_table, janet_vm.known_keywords[JANET_KNOWN_REDEF]));
 
     if (macro) {
         binding.value = redef ? ref : value;

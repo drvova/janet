@@ -91,6 +91,7 @@ static inline void byteset_init(uint32_t set[8], JanetByteView view) {
 }
 
 /* Utils */
+extern const char *const janet_known_names[];
 uint32_t janet_hash_mix(uint32_t input, uint32_t more);
 int32_t janet_hash_u64(uint64_t h);
 

@@ -124,17 +124,30 @@ typedef struct {
     int32_t next[2];
 } BytecodeBB;
 
+/* Most functions are small, so their bitsets fit in an array of this many words on the stack */
+#define SMALL_BITSET 32
+
+/* Get a cleared bitset, which is small if that is large enough. Pass both to bitset_deinit after use. */
+static uint32_t *bitset_init(uint32_t *small, int32_t words) {
+    uint32_t *bitset = words > SMALL_BITSET ? array_allocate(sizeof(uint32_t), words) : small;
+    memset(bitset, 0, (size_t) words * sizeof(uint32_t));
+    return bitset;
+}
+
+static void bitset_deinit(uint32_t *small, uint32_t *bitset) {
+    if (bitset != small) janet_free(bitset);
+}
+
 /* Generate a bitmap for all instructions that are leaders
  * of basic blocks. Use this either to construct basic blocks
  * or quickly iterate over them. */
-static uint32_t *janet_bytecode_leader_bitmap(JanetFuncDef *def) {
+static uint32_t *janet_bytecode_leader_bitmap(JanetFuncDef *def, uint32_t *small) {
     uint32_t *code = def->bytecode;
     int32_t *codes = (int32_t *)code;
     int32_t len = def->bytecode_length;
     int32_t words = ((len - 1) / 32) + 1;
-    uint32_t *leaders = array_allocate(sizeof(uint32_t), words);
     janet_assert(words >= 0, "bad len");
-    memset(leaders, 0, (size_t) words * sizeof(uint32_t));
+    uint32_t *leaders = bitset_init(small, words);
     int did_jump = 1; /* pc=0 is a leader */
     uint32_t target = 0;
     for (int32_t pc = 0; pc < len; pc++) {
@@ -172,7 +185,8 @@ static BytecodeBB *janet_bytecode_basic_blocks(JanetFuncDef *def, int32_t *n_blo
     uint32_t *code = def->bytecode;
     int32_t *codes = (int32_t *)code;
     /* Allocate array of blocks to return */
-    uint32_t *bitmap = janet_bytecode_leader_bitmap(def);
+    uint32_t small[SMALL_BITSET];
+    uint32_t *bitmap = janet_bytecode_leader_bitmap(def, small);
     int32_t len = def->bytecode_length;
     int32_t words = ((len - 1) / 32) + 1;
     int32_t block_count = 0;
@@ -241,7 +255,7 @@ static BytecodeBB *janet_bytecode_basic_blocks(JanetFuncDef *def, int32_t *n_blo
         }
         janet_assert(j < block_count, "did not find next block");
     }
-    janet_free(bitmap);
+    bitset_deinit(small, bitmap);
     *n_blocks = block_count;
     return blocks;
 }
@@ -826,8 +840,8 @@ void janet_bytecode_dead_code(JanetFuncDef *def) {
     int32_t *codes = (int32_t *)code;
     int32_t len = def->bytecode_length;
     int32_t words = ((len - 1) / 32) + 1;
-    uint32_t *visited_bitmap = array_allocate(sizeof(uint32_t), words);
-    memset(visited_bitmap, 0, words * sizeof(uint32_t));
+    uint32_t small[SMALL_BITSET];
+    uint32_t *visited_bitmap = bitset_init(small, words);
     janet_v_push(pcstack, 0);
     while (janet_v_count(pcstack)) {
         int32_t pc = janet_v_last(pcstack);
@@ -864,7 +878,7 @@ void janet_bytecode_dead_code(JanetFuncDef *def) {
             code[pc] = JOP_NOOP;
         }
     }
-    janet_free(visited_bitmap);
+    bitset_deinit(small, visited_bitmap);
     janet_v_free(pcstack);
 }
 
@@ -894,8 +908,8 @@ void janet_bytecode_remove_unused_closures(JanetFuncDef *def) {
     uint32_t *code = def->bytecode;
     int32_t words = ((def->defs_length - 1) >> 5) + 1;
     janet_assert(words > 0, "bad length");
-    uint32_t *bitset = array_allocate(sizeof(uint32_t), words);
-    memset(bitset, 0, words * sizeof(uint32_t));
+    uint32_t small[SMALL_BITSET];
+    uint32_t *bitset = bitset_init(small, words);
     for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
         uint32_t E = code[pc] >> 16;
         switch (code[pc] & 0x7F) {
@@ -943,7 +957,7 @@ void janet_bytecode_remove_unused_closures(JanetFuncDef *def) {
         /* TODO - recalculate closure bitset and do more optimization */
     }
 
-    janet_free(bitset);
+    bitset_deinit(small, bitset);
 }
 
 /* Remove unused constants from the constant buffer */
@@ -952,8 +966,8 @@ void janet_bytecode_remove_unused_constants(JanetFuncDef *def) {
     uint32_t *code = def->bytecode;
     int32_t words = ((def->constants_length - 1) >> 5) + 1;
     janet_assert(words > 0, "bad length");
-    uint32_t *bitset = array_allocate(sizeof(uint32_t), words);
-    memset(bitset, 0, words * sizeof(uint32_t));
+    uint32_t small[SMALL_BITSET];
+    uint32_t *bitset = bitset_init(small, words);
 
     /* Quirk: We rely on the first N constants being the named arguments of a function for warnings
      * while making function calls. Preserve these in the case we have named arguments so we don't get
@@ -1009,7 +1023,7 @@ void janet_bytecode_remove_unused_constants(JanetFuncDef *def) {
         janet_free(constant_remaps);
     }
 
-    janet_free(bitset);
+    bitset_deinit(small, bitset);
 }
 
 /* Remove all noops while preserving jumps and debugging information.
@@ -1028,6 +1042,13 @@ void janet_bytecode_remove_noops(JanetFuncDef *def) {
         }
     }
     pc_map[def->bytecode_length] = new_bytecode_length;
+
+    /* Symbols without any instructions can also be dropped when there are no noops */
+    if (new_bytecode_length == (uint32_t) def->bytecode_length) {
+        rewrite_symbolmap(def, pc_map);
+        janet_sfree(pc_map);
+        return;
+    }
 
     /* Linear scan rewrite bytecode and sourcemap. Also fix jumps. */
     int32_t j = 0;
@@ -1384,15 +1405,12 @@ void janet_bytecode_movopt_full(JanetFuncDef *def, BytecodeBB *blocks, int32_t n
     /* Allocate nblocks bitmaps */
     int32_t wordlen = ((def->slotcount - 1) >> 5) + 1;
     janet_assert(wordlen > 0, "bad len");
-    uint32_t **bitsets = array_allocate(sizeof(uint32_t *), nblocks);
-    for (int32_t block_i = 0; block_i < nblocks; block_i++) {
-        bitsets[block_i] = array_allocate(sizeof(uint32_t), wordlen);
-        memset(bitsets[block_i], 0, wordlen * sizeof(uint32_t));
-    }
+    uint32_t small[SMALL_BITSET];
+    uint32_t *bitsets = bitset_init(small, nblocks * wordlen);
 
     /* Find all local block inputs */
     for (int32_t block_i = 0; block_i < nblocks; block_i++) {
-        janet_bytecode_movopt_basic_block(def, blocks[block_i], bitsets[block_i], 1);
+        janet_bytecode_movopt_basic_block(def, blocks[block_i], bitsets + block_i * wordlen, 1);
     }
 
     /* Propagate inputs to predecessors */
@@ -1403,10 +1421,11 @@ void janet_bytecode_movopt_full(JanetFuncDef *def, BytecodeBB *blocks, int32_t n
             for (int j = 0; j < 2; j++) {
                 int32_t block_next = blocks[block_i].next[j];
                 if (block_next != -1) {
+                    uint32_t *bitset = bitsets + block_i * wordlen;
                     for (int32_t i = 0; i < wordlen; i++) {
-                        uint32_t before = bitsets[block_i][i];
-                        bitsets[block_i][i] |= bitsets[block_next][i];
-                        if (before != bitsets[block_i][i]) recur = 1;
+                        uint32_t before = bitset[i];
+                        bitset[i] |= bitsets[block_next * wordlen + i];
+                        if (before != bitset[i]) recur = 1;
                     }
                 }
             }
@@ -1415,14 +1434,10 @@ void janet_bytecode_movopt_full(JanetFuncDef *def, BytecodeBB *blocks, int32_t n
 
     /* Remove extra writes */
     for (int32_t block_i = 0; block_i < nblocks; block_i++) {
-        janet_bytecode_movopt_basic_block(def, blocks[block_i], bitsets[block_i], 0);
+        janet_bytecode_movopt_basic_block(def, blocks[block_i], bitsets + block_i * wordlen, 0);
     }
 
-    /* Cleanup */
-    for (int32_t block_i = 0; block_i < nblocks; block_i++) {
-        janet_free(bitsets[block_i]);
-    }
-    janet_free(bitsets);
+    bitset_deinit(small, bitsets);
 }
 
 /* Rename slots to normalize code and reduce def->slotcount */
@@ -1431,7 +1446,7 @@ void janet_bytecode_compact_slots(JanetFuncDef *def) {
     if (def->slotcount > 256) return;
     /* Remap: old slot -> new slot */
     /* Invert: new slot -> old slot */
-    int32_t *remap = array_allocate(sizeof(int32_t), def->slotcount * 2);
+    int32_t remap[2 * 256];
     int32_t *invert = remap + def->slotcount;
     uint32_t *code = def->bytecode;
     int32_t len = def->bytecode_length;
@@ -1557,7 +1572,6 @@ void janet_bytecode_compact_slots(JanetFuncDef *def) {
     def->symbolmap_length = smout;
     if (greatest + 1 > next_slot) next_slot = greatest + 1;
     def->slotcount = next_slot;
-    janet_free(remap);
 }
 
 /*

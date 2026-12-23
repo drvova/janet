@@ -415,8 +415,22 @@ static Janet janet_method_invoke(Janet method, int32_t argc, Janet *argv) {
  * Assumes that the arguments are on the fiber stack. */
 static Janet call_nonfn(JanetFiber *fiber, Janet callee) {
     int32_t argc = fiber->stacktop - fiber->stackstart;
+    Janet *argv = fiber->data + fiber->stackstart;
     fiber->stacktop = fiber->stackstart;
-    return janet_method_invoke(callee, argc, fiber->data + fiber->stacktop);
+    if (argc == 1) {
+        /* The most common cases of janet_in */
+        int32_t index;
+        if (janet_checktype(callee, JANET_ARRAY)) {
+            JanetArray *array = janet_unwrap_array(callee);
+            if (vm_seq_index(argv[0], array->count, &index)) return array->data[index];
+        } else if (janet_checktype(callee, JANET_TUPLE)) {
+            const Janet *tuple = janet_unwrap_tuple(callee);
+            if (vm_seq_index(argv[0], janet_tuple_length(tuple), &index)) return tuple[index];
+        } else if (janet_checktype(callee, JANET_TABLE)) {
+            return janet_table_get(janet_unwrap_table(callee), argv[0]);
+        }
+    }
+    return janet_method_invoke(callee, argc, argv);
 }
 
 /* Method lookup could potentially handle tables specially... */
@@ -2201,6 +2215,7 @@ int janet_init(void) {
     /* Garbage collection */
     janet_vm.blocks = NULL;
     janet_vm.weak_blocks = NULL;
+    janet_vm.abstract_blocks = NULL;
     janet_vm.permanent_blocks = NULL;
     janet_vm.gc_permanent_bytes = 0;
     janet_vm.gc_permanent_pool = 0;
@@ -2265,6 +2280,10 @@ int janet_init(void) {
     for (int i = 0; i <= JANET_STATUS_ALIVE; i++) {
         janet_vm.status_keywords[i] = janet_ckeywordv(janet_status_names[i]);
         janet_gcroot(janet_vm.status_keywords[i]);
+    }
+    for (int i = 0; i < JANET_KNOWN_COUNT; i++) {
+        janet_vm.known_keywords[i] = janet_ckeywordv(janet_known_names[i]);
+        janet_gcroot(janet_vm.known_keywords[i]);
     }
 
     /* Traversal */
