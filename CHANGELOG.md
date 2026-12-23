@@ -4,7 +4,8 @@ All notable changes to this project will be documented in this file.
 ## 1.43.2
 - Add the `codegen/` module to compile functions to x86-64 machine code at runtime. Compile single functions with
   `codegen/compile`, or all that are in use with `codegen/auto` or the new `-g` (`--codegen`) flag.
-  Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
+  Loops are specialized for numbers, which are kept in registers, and use integers as indices without
+  checking them again. Patterns from `peg/compile` can be compiled as well.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
 - Make `string/format` faster, above all for `%s` with a width or precision and text between the values.

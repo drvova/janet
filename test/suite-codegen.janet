@@ -2631,6 +2631,146 @@
   (def full (ffi/pointer-buffer pointer 8 6))
   (assert-error "pinned memory" (compiled full "x")))
 
+# Indices that certainly have no fraction are converted without a check for one
+(def indexed-data
+  [[] @[] [1 2 3] @[1 2 3] @[[4 5] @[6] {0 7}] {0 1 1 2 -1 3 0.5 4 4294967296 5} @{0 1 1 2 -1 3 0.5 4 4294967296 5} "abc" @"abc" :abc nil 1
+   (range 70)])
+(each index
+  '[0 1 2 -1 32767 2147483647 2147483648 -2147483648 4294967296 4294967297 9007199254740993 1e300 -1e300 0.5 1.5 -0.5
+    (* 1e300 1e300) (- (* 1e300 1e300) (* 1e300 1e300)) (* -1 0) (/ 4 2) (/ 1 2) (div 5 2) (div 1 0) (mod 5 3) (mod -5 0) (% -5 3) (% 5 0)
+    (math/floor 1.5) (math/trunc -1.5) (math/ceil 0.5) (math/round 1e10) (math/sqrt 2) (- 0.5) (+ 0.5 0.5)
+    (+ n 1) (- n 1) (* n 2) (* n 0.5) (- 2 n) (div n 2) (mod n 2) (% n 2) (math/floor n) (math/abs n)
+    (/ n 2) (/ 3 n) (+ (/ 3 n) 1) (math/sqrt n) (+ (math/sqrt n) 1) (if (= n 1) 1 0.5) (if (= n 1) 0.5 1) (if (= n 1) 1 2) (if (= n 1) 1 n) (if (= n 1) nil 1) (if (= n 1) "a" 1)
+    (do (var i 0) (while (and (< i n) (< i 5)) (+= i 1)) i)
+    (do (var i 0) (while (and (< i n) (< i 5)) (+= i 0.5)) i)
+    (do (var i 0) (when (= n 2) (set i 0.5)) i)
+    (do (var i 0) (def f (fn [] (set i 0.5))) (when (= n 2) (f)) i)
+    (do (var i 0) (def f (fn [x] (set i x))) (f n) (+ i 1))]
+  (def arglists (seq [data :in indexed-data n :in [0 1 2 3 0.5 1.5 -1 -0.0 math/inf math/nan 1e10]] [data n]))
+  (check-same ~(fn [data n] (def index ,index) (get data index)) ;arglists)
+  (check-same ~(fn [data n] (def index ,index) (in data index)) ;arglists)
+  (check-same ~(fn [data n] (def index ,index) (data index)) ;arglists)
+  (check-same ~(fn [data n] (def out @[]) (for k 0 3 (def index ,index) (array/push out index (get data index))) out) ;arglists)
+  (check-same ~(fn [data n] (def out @[]) (for k 0 3 (def index ,index) (array/push out (in data index))) out) ;arglists)
+  (def small (filter (fn [[data n]] (and (or (not (indexed? data)) (< (length data) 60)) (not= n 1e10))) arglists))
+  # Arrays grow up to the index, so leave out large ones
+  (unless (index-of index '[32767 2147483647 (math/round 1e10)])
+    (check-changing ~(fn [data n] (def index ,index) (put data index :new) data) ;small)
+    (check-changing ~(fn [data n] (for k 0 3 (def index ,index) (put data index k)) data) ;small)))
+
+# Methods of operands can return anything
+(def fraction-table
+  (table/setproto @{}
+                  @{:+ (fn [& _] 0.5) :r+ (fn [& _] 1.5) :- (fn [& _] 0.5) :r- (fn [& _] 1.5) :* (fn [& _] 0.5) :r* (fn [& _] "x")
+                    :div (fn [& _] 0.5) :rdiv (fn [& _] nil) :mod (fn [& _] 0.5) :rmod (fn [& _] 1.5) :% (fn [& _] 0.5) :r% (fn [& _] 1.5)}))
+(each op '[+ - * div mod %]
+  (each operands '[[x 2] [2 x]]
+    (check-same ~(fn [data x] (get data (,op ,;operands)))
+                ;(seq [x :in [fraction-table (if-let [s (get root-env 'int/s64)] ((s :value) 1) 1) 1 2.5 "a" nil]] [@[1 2 3 4 5] x]))
+    (check-same ~(fn [data x] (var last nil) (for i 0 3 (def two 2) (set last (get data (+ i (,op ,;operands))))) last)
+                ;(seq [x :in [fraction-table 1 2.5 "a" nil]] [@[1 2 3 4 5] x]))))
+
+# The same for functions that are inlined, and for C functions that are only known from earlier calls
+(defn index-times [x y] (* x y))
+(defn index-floor [f x] (def index (f x)) (def index2 (f index)) [(get [1 2 3 4 5] index) (get [1 2 3 4 5] index2)])
+(check-same ~(fn [data x] (def index (,index-times 2 x)) (get data index))
+            ;(seq [x :in [fraction-table 1 2 0.5 0.6 "a" nil]] [@[1 2 3 4 5] x]))
+(check-same ~(fn [data x] (var last nil) (for i 0 3 (def index (,index-times i x)) (set last [last (get data index)])) last)
+            ;(seq [x :in [fraction-table 1 2 0.5 0.6 "a" nil]] [@[1 2 3 4 5] x]))
+(def index-floor-compiled (codegen/compile (fn [f x] (def index (f x)) (def index2 (f index)) [(get [1 2 3 4 5] index) (get [1 2 3 4 5] index2)])))
+(for i 0 3000 (index-floor-compiled math/floor 1.5))
+(each f [math/floor math/sqrt math/abs (fn [x] 0.5) (fn [x] :a) {1.5 0.5 0.5 0.5} not type]
+  (each x [0 1 1.5 2 "a" nil]
+    (assert (= (outcome index-floor [f x]) (outcome index-floor-compiled [f x])) (string/format "%q of %q" f x))))
+
+(defn index-with [start] (var f start) [(fn [g] (set f g)) (fn [x y] (def index (f x)) (def index2 (f index)) [(get [1 2 3 4 5] index) (get [1 2 3 4 5] index2)])])
+(defn index-half [x &opt y] 0.5)
+(each start [math/floor math/trunc index-times index-half length]
+  (def [set-interpreted interpreted] (index-with start))
+  (def [set-compiled compiled] (index-with start))
+  (codegen/compile compiled)
+  (for i 0 3000 (protect (compiled (if (= start length) [1] 1.5) 0)))
+  (each f [math/floor math/sqrt (fn [x] 0.5) (fn [x] :a) {1.5 0.5 0.5 0.5} not index-half index-times]
+    (set-interpreted f)
+    (set-compiled f)
+    (each x [0 1 1.5 2 "a" nil]
+      (assert (= (outcome interpreted [x 1]) (outcome compiled [x 1])) (string/format "%q of %q" f x)))))
+
+(do
+  (def [bytecode compiled] (pair '(fn [f g] (def a (f 0)) (def b (g 0)) [a b])))
+  (for i 0 3000 (compiled [1] [2]))
+  (defn lower [i] (fiber/setmaxstack (fiber/current) 1) i)
+  (each f [lower [1] @[1] {0 1}]
+    (def results (seq [g :in [bytecode compiled]] (def fib (fiber/new (fn [] (g f [2])) :e)) [(resume fib) (fiber/status fib)]))
+    (assert (deep= ;results) (string/format "maximum size of the stack: %q" results))))
+
+# Items next to the end of an array, with and without space left
+(each capacity [2 3 4 20]
+  (each index [-1 0 1 2 3]
+    (each form ~[(fn [a] (put a ,index :x)) (fn [a] (def i ,index) (put a i :x)) (fn [a] (for i 0 1 (put a (+ i ,index) :x)))]
+      (def results
+        (seq [f :in (pair form)]
+          (def a (array/new capacity))
+          (array/push a 1 2)
+          (def result (try (f a) ([err] err)))
+          (string/format "%q %q" (if (= a result) :same result) a)))
+      (assert (= ;results) (string/format "%q with %d: %q" form capacity results)))))
+
+# Results of comparisons that are only used by the next jump, or by something else as well
+(each form
+  '[(fn [a b] (if (< a b) 1 2))
+    (fn [a b] (def x (< a b)) (if x [x 1] [x 2]))
+    (fn [a b] (def x (< a b)) (if x 1 x))
+    (fn [a b] (def x (< a b)) (if x x 1))
+    (fn [a b] (def x (= a b)) (def f (fn [] x)) (if x (f) [(f)]))
+    (fn [a b] (var x nil) (def f (fn [] x)) (set x (= a b)) (if x (f) [(f)]))
+    (fn [a b] (var x false) (def f (fn [y] (set x y))) (f a) (if x 1 2))
+    (fn [a b] (var x true) (def f (fn [y] (set x y))) (for i 0 3 (if x (f b) (f a))) x)
+    (fn [a b] (and (< a b) (> b 1) (= a 1)))
+    (fn [a b] (or (< a b) (> b 1) (= a 1)))
+    (fn [a b] (not (and (< a b) (not= b 1))))
+    (fn [a b] (var x 0) (var last nil) (while (set last (< x a)) (+= x 1) (if (or (= x b) (> x 5)) (break))) [x last])
+    (fn [a b] (var x 0) (var last nil) (while (and (< x a) (< x 5)) (set last (= x b)) (if last (+= x 2) (+= x 1))) [x last])
+    (fn [a b] (var last :none) (for i 0 3 (def x (= i a)) (if x (set last x)) (def y (< i b)) (if y (set last [last y]))) last)
+    (fn [a b] (var n 0) (for i 0 3 (if (and (< i a) (< ([1 2 3] i) b)) (++ n))) n)
+    (fn [a b] (var x (< a b)) (for i 0 3 (if x (set x (< b i)) (set x i))) x)
+    (fn [a b] (label out (for i 0 5 (if (= i a) (return out [:a i])) (if (> i b) (return out [:b i])))))]
+  (check-same form ;(seq [a :in [0 1 2 3 1.5 "a" nil math/nan] b :in [0 1 2 4 "b" nil math/nan]] [a b])))
+
+# What is certain about a slot does not outlast its changes by handwritten bytecode
+(defn check-assembly [bytecode arglists &opt constants]
+  (def results
+    (seq [compile? :in [false true]]
+      (def f (asm {:arity 2 :slotcount 8 :constants (or constants []) :bytecode bytecode}))
+      (if compile? (codegen/compile f))
+      (map (fn [args] (outcome f args)) arglists)))
+  (assert (deep= ;results) (string/format "%q: %q" bytecode results)))
+(def assembly-args [[@[1 2 3] 0.5] [@[1 2 3] 1] [@[1 2 3] nil] [[1 2 3] false] [{1 2} true]])
+(check-assembly '[(ldi 2 1) (jmpif 1 2) (movn 2 1) (get 3 0 2) (ret 3)] assembly-args)
+(check-assembly '[(ldi 2 1) (jmpif 1 2) (movf 1 2) (get 3 0 2) (ret 3)] assembly-args)
+(check-assembly '[(ldt 2) (jmpif 1 2) (movn 2 1) (jmpif 2 2) (ret 0) (ret 2)] assembly-args)
+(check-assembly '[(ldi 2 0) (ldi 3 3) (get 4 0 2) (addim 2 2 1) (lt 5 2 3) (jmpif 5 -3) (ret 5)] assembly-args)
+(check-assembly '[(ldi 2 0) (ldi 3 3) (lt 5 2 3) (jmpif 5 2) (ret 5) (addim 2 2 1) (jmp -4)] assembly-args)
+# Values that were already pushed belong to the next call that is not replaced
+(check-assembly '[(push 1) (push 1) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
+(check-assembly '[(jmpno 1 2) (push 1) (push 1) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
+(check-assembly '[(ldi 3 1) (push 3) (ldc 2 0) (call 4 2) (jmpno 1 2) (push 1) (push 3) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
+(check-assembly '[(ldi 3 1) (push 3) (push 3) (mktup 4) (push 3) (ldc 2 0) (call 2 2) (ret 2)] assembly-args [[1 2 3]])
+
+# Calls that are replaced still respect the maximum size of the stack, also after it changes
+(each form
+  '[(fn [n] (def a (n 0)) (n a))
+    (fn [n] (var x 0) (for i 0 3 (set x ([0 1 2] i)) (set x ([2 1 0] x))) x)
+    (fn [n] (def a ([1 2 3] 0)) (fiber/setmaxstack (fiber/current) 1) (def b ([1 2 3] a)) [a b])
+    (fn [n] (var x 0) (for i 0 3 (set x ([0 1 2] i)) (if (= i 1) (fiber/setmaxstack (fiber/current) 1))) x)]
+  (def results
+    (seq [f :in (pair form) size :range [1 60 1]]
+      (def fib (fiber/new (fn [] (f @[0 1])) :e))
+      (fiber/setmaxstack fib size)
+      (def value (resume fib))
+      [(fiber/status fib) value]))
+  (assert (deep= (slice results 0 59) (slice results 59)) (string/format "%q" form)))
+
 # Garbage is collected at the same time as without machine code
 (each form
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
