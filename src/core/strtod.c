@@ -48,6 +48,9 @@
 
 #include <float.h>
 #include <locale.h>
+#ifdef __GLIBC__
+#include <langinfo.h>
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -574,8 +577,17 @@ int janet_scan_numeric(
 
 #endif
 
-/* Write an integer with a known number of digits in front of end */
-static void write_digits(uint8_t *end, uint64_t x, int count) {
+/* The decimal point of the current locale. localeconv prepares everything else about the locale as well. */
+static const char *locale_point(void) {
+#ifdef __GLIBC__
+    return nl_langinfo(RADIXCHAR);
+#else
+    return localeconv()->decimal_point;
+#endif
+}
+
+/* Write the last digits of an integer in front of end, and return what is left of it */
+static uint64_t write_digits(uint8_t *end, uint64_t x, int count) {
     static const char pairs[] =
         "00010203040506070809101112131415161718192021222324"
         "25262728293031323334353637383940414243444546474849"
@@ -586,7 +598,11 @@ static void write_digits(uint8_t *end, uint64_t x, int count) {
         memcpy(end, pairs + 2 * (x % 100), 2);
         x /= 100;
     }
-    if (count) *--end = (uint8_t)('0' + x);
+    if (count) {
+        *--end = (uint8_t)('0' + x % 10);
+        x /= 10;
+    }
+    return x;
 }
 
 static int count_digits(uint64_t x) {
@@ -682,8 +698,12 @@ static int write_fraction(uint8_t *out, double x, int precision, const char *poi
 int janet_write_fixed(uint8_t *out, double x, int precision) {
 #ifdef __SIZEOF_INT128__
     if (precision > 19) return 0;
-    uint64_t power = 1;
-    for (int i = 0; i < precision; i++) power *= 10;
+    static const uint64_t powers[] = {
+        1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000,
+        100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000,
+        100000000000000000, 1000000000000000000, 10000000000000000000ULL
+    };
+    uint64_t power = powers[precision];
     /* All digits have to fit in 64 bits */
     if (!(x * (double) power < 1e19)) return 0;
     uint64_t bits;
@@ -702,13 +722,15 @@ int janet_write_fixed(uint8_t *out, double x, int precision) {
         digits = (uint64_t)(scaled >> shift);
         if (rest > half || (rest == half && (digits & 1))) digits++;
     }
-    int whole = janet_write_uint64(out, digits / power);
-    if (!precision) return whole;
-    const char *point = localeconv()->decimal_point;
-    size_t point_length = strlen(point);
-    memcpy(out + whole, point, point_length);
-    int count = whole + (int) point_length + precision;
-    write_digits(out + count, digits % power, precision);
+    int whole = count_digits(digits) - precision;
+    if (whole < 1) whole = 1;
+    int count = whole;
+    if (precision) {
+        for (const char *point = locale_point(); *point; point++) out[count++] = (uint8_t) *point;
+        count += precision;
+        digits = write_digits(out + count, digits, precision);
+    }
+    write_digits(out + whole, digits, whole);
     return count;
 #else
     (void) out;
@@ -730,7 +752,7 @@ int janet_write_number(uint8_t *out, size_t size, double x, int precision, const
     double magnitude = fabs(x);
     if (magnitude >= fraction_tens[0] && magnitude < fraction_tens[FRACTION_MAX_EXP10 - FRACTION_MIN_EXP10]) {
         int sign = x < 0;
-        if (NULL == point) point = localeconv()->decimal_point;
+        if (NULL == point) point = locale_point();
         *out = '-';
         int count = write_fraction(out + sign, magnitude, precision, point);
         if (count) return sign + count;

@@ -149,6 +149,13 @@
 (buffer/format-at start-buf 50 "aa%dbb" 32)
 (assert (= (string start-buf) (string (string/repeat "x" 50) "aa32bb"  (string/repeat "x" 44)))
         "buffer/format-at 1")
+(each [expected fmt & args]
+  [["7" "%d" 7] ["  7" "%3d" 7] ["7  " "%-3d" 7] ["-07" "%03d" -7] ["1.50" "%.2f" 1.5] ["ff" "%x" 255] ["0.1" "%g" 0.1]
+   ["ab" "%s" "ab"] [" ab" "%3s" "ab"] ["a" "a"] ["ab" "ab"] ["%" "%%"] ["1 2" "%d %d" 1 2] [(string/repeat " " 40) "%40s" ""]]
+  (def buf (buffer/new-filled 60 (chr "x")))
+  (buffer/format-at buf 10 fmt ;args)
+  (assert (= (string buf) (string (string/repeat "x" 10) expected (string/repeat "x" (- 50 (length expected)))))
+          (string "text after buffer/format-at " fmt)))
 (assert
   (deep=
     (buffer/format @"" "%j" [1 2 3 :a :b :c])

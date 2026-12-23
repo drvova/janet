@@ -295,6 +295,37 @@ JANET_CORE_FN(cfun_string_frombytes,
     return janet_wrap_string(janet_string_end(buf));
 }
 
+/* Swap the case of the ASCII letters among 8 bytes that are at most 25 after first */
+static uint64_t swap_case_word(uint64_t word, uint8_t first) {
+    const uint64_t ones = 0x0101010101010101ULL, high = 0x80 * ones;
+    /* Sums of 7 bit numbers cannot carry into the next byte, and set the high bit from a limit on */
+    uint64_t low = word & ~high;
+    uint64_t from_first = low + (0x80 - first) * ones;
+    uint64_t after_last = low + (0x80 - first - 26) * ones;
+    uint64_t letters = from_first & ~after_last & ~word & high;
+    return word ^ (letters >> 2); /* 0x20 */
+}
+
+static inline Janet swap_case(JanetByteView view, uint8_t first) {
+    uint8_t *buf = janet_string_begin(view.len);
+    if (view.len < 8) {
+        for (int32_t i = 0; i < view.len; i++) {
+            uint8_t c = view.bytes[i];
+            buf[i] = (uint8_t)(c - first) < 26 ? c ^ 0x20 : c;
+        }
+    } else {
+        /* The last 8 bytes can overlap with those before */
+        for (int32_t i = 0; i < view.len; i += 8) {
+            uint64_t word;
+            if (i > view.len - 8) i = view.len - 8;
+            memcpy(&word, view.bytes + i, 8);
+            word = swap_case_word(word, first);
+            memcpy(buf + i, &word, 8);
+        }
+    }
+    return janet_wrap_string(janet_string_end(buf));
+}
+
 JANET_CORE_FN(cfun_string_asciilower,
               "(string/ascii-lower str)",
               "Returns a new string where all bytes are replaced with the "
@@ -302,16 +333,7 @@ JANET_CORE_FN(cfun_string_asciilower,
               "case check, meaning no unicode support.") {
     janet_fixarity(argc, 1);
     JanetByteView view = janet_getbytes(argv, 0);
-    uint8_t *buf = janet_string_begin(view.len);
-    for (int32_t i = 0; i < view.len; i++) {
-        uint8_t c = view.bytes[i];
-        if (c >= 65 && c <= 90) {
-            buf[i] = c + 32;
-        } else {
-            buf[i] = c;
-        }
-    }
-    return janet_wrap_string(janet_string_end(buf));
+    return swap_case(view, 'A');
 }
 
 JANET_CORE_FN(cfun_string_asciiupper,
@@ -321,16 +343,7 @@ JANET_CORE_FN(cfun_string_asciiupper,
               "case check, meaning no unicode support.") {
     janet_fixarity(argc, 1);
     JanetByteView view = janet_getbytes(argv, 0);
-    uint8_t *buf = janet_string_begin(view.len);
-    for (int32_t i = 0; i < view.len; i++) {
-        uint8_t c = view.bytes[i];
-        if (c >= 97 && c <= 122) {
-            buf[i] = c - 32;
-        } else {
-            buf[i] = c;
-        }
-    }
-    return janet_wrap_string(janet_string_end(buf));
+    return swap_case(view, 'a');
 }
 
 JANET_CORE_FN(cfun_string_reverse,

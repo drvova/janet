@@ -286,5 +286,55 @@
 (each fmt ["%------d" "%123d" "%.123f" "%5" "%.2y"]
   (assert-error (string "invalid format " fmt) (string/format fmt 1)))
 
+# Every byte at every position of strings with up to 20 bytes
+(defn swap-slowly [text letter]
+  (string/from-bytes ;(map |(if (<= letter $ (+ letter 25)) (bxor $ 0x20) $) text)))
+(for size 0 21
+  (for start 0 256
+    (def text (string/from-bytes ;(seq [i :range [0 size]] (% (+ start (* i 13)) 256))))
+    (assert (= (swap-slowly text (chr "a")) (string/ascii-upper text)) (string/format "ascii-upper %q" text))
+    (assert (= (swap-slowly text (chr "A")) (string/ascii-lower text)) (string/format "ascii-lower %q" text))))
+(assert (= "KEY" (string/ascii-upper :key) (string/ascii-upper 'key) (string/ascii-upper @"key")) "ascii-upper of other types")
+
+# Strings in formats
+(def long-text (string/repeat "abc" 100))
+(each [expected fmt & args]
+  [["abc" "%s" "abc"] ["" "%s" ""] ["key" "%s" :key] ["sym" "%s" 'sym] ["buf" "%s" @"buf"]
+   [long-text "%s" long-text] [(string "<" long-text ">") "<%s>" (buffer long-text)]
+   ["   ab|ab   |" "%5s|%-5s|" "ab" "ab"] ["abc" "%2s" "abc"] ["ab" "%.2s" "abc"] ["abc" "%.9s" "abc"] ["" "%.0s" "abc"] ["" "%.s" "abc"]
+   ["   ab" "%5.2s" "abc"] ["ab   " "%-5.2s" "abc"] ["   ab" "%5.2s" @"abc"]
+   [(string/slice long-text 0 99) "%.99s" long-text] [(string/repeat " " 99) "%99s" ""]
+   ["a%b" "a%%b"] ["%" "%%"] ["%%" "%%%%"] [" % " " %% "] ["" ""] ["x" "x"] ["xy" "xy"] ["1 2" "%d %d" 1 2] ["1, 2." "%d, %d." 1 2] ["1x" "%dx" 1]
+   ["  -7|-7  |-0007" "%4d|%-4d|%05d" -7 -7 -7] ["           123456789|123456789           " "%20d|%-20d" 123456789 123456789]
+   ["0.00 0.01 -0.50 10.00 9.99" "%.2f %.2f %.2f %.2f %.2f" 0 0.005000001 -0.5 9.999 9.99] ["0 1 -0.0 0.05" "%.0f %.0f %.1f %.2f" 0.5 0.51 -0.01 0.05]]
+  (assert (= expected (string/format fmt ;args)) (string/format "format %q" fmt)))
+(assert (= "   ab" (string/format "%+5s" "ab")) "sign for a string")
+(for precision 1 22
+  (assert (= (string "-0.5" (string/repeat "0" (dec precision))) (string/format (string "%." precision "f") -0.5)) "half with every precision")
+  (assert (= (string "1.25" (string/repeat "0" precision)) (string/format (string "%." (+ 2 precision) "f") 1.25)) "digits with every precision"))
+(each fmt ["%s" "%5s" "%.1s" "%-5s"]
+  (assert-error (string "embedded zero " fmt) (string/format fmt "a\0b"))
+  (assert-error (string "number for " fmt) (string/format fmt 1))
+  (assert-error (string "nothing for " fmt) (string/format fmt)))
+(each fmt ["%5s" "%-5s"]
+  (assert (= (string/repeat "a" 255) (string/format fmt (string/repeat "a" 255))) "longest string with a width")
+  (assert-error "too long with a width" (string/format fmt (string/repeat "a" 256))))
+(let [self @"abc"]
+  (buffer/format self "%s%s%5s" self self self)
+  (assert (= "abcabcabcabcabcabcabcabc" (string self)) "buffer/format on self"))
+
+# Formatting leaves the memory after a buffer from elsewhere alone
+(when-let [pointer-buffer (get-in root-env ['ffi/pointer-buffer :value])
+           malloc (get-in root-env ['ffi/malloc :value])]
+  (def memory (malloc 64))
+  (def whole (pointer-buffer memory 64 64))
+  (each [expected fmt x] [["7" "%d" 7] ["  7" "%3d" 7] ["7  " "%-3d" 7] ["007" "%03d" 7] ["ab" "%s" "ab"] ["1.50" "%.2f" 1.5]]
+    (buffer/fill whole (chr "."))
+    (buffer/format (pointer-buffer memory 64 0) fmt x)
+    (assert (= (string expected (string/repeat "." (- 64 (length expected)))) (string whole)) (string "memory after " fmt)))
+  # and needs no more of it than the text
+  (assert (= "123" (string (buffer/format (pointer-buffer memory 4 0) "%d" 123))) "small buffer from elsewhere")
+  ((get-in root-env ['ffi/free :value]) memory))
+
 (end-suite)
 
