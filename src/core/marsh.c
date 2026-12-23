@@ -908,6 +908,7 @@ static const uint8_t *unmarshal_one_def(
          * if unmarshalling fails. */
         JanetFuncDef *def = janet_gcalloc(JANET_MEMORY_FUNCDEF, sizeof(JanetFuncDef));
         def->machine_code = NULL;
+        def->interpreted = 0;
         def->environments_length = 0;
         def->defs_length = 0;
         def->constants_length = 0;

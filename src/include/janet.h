@@ -1189,6 +1189,7 @@ struct JanetFuncDef {
     int32_t named_args_count;
 
     JanetMachineCode *machine_code; /* NULL if only interpreted */
+    uint32_t interpreted; /* Calls and passes through loops with automatic compilation */
 };
 
 /* A function environment */

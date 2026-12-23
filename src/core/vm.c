@@ -111,11 +111,18 @@
     } \
 } while (0)
 #define vm_auto_compile(func) do { \
-    if (janet_vm.codegen_auto && !(func)->def->machine_code) janet_codegen_called((func)->def); \
+    if (janet_vm.codegen_auto && !(func)->def->machine_code) janet_codegen_used((func)->def); \
+} while (0)
+#define vm_auto_compile_loop() do { \
+    if (janet_vm.codegen_auto) { \
+        vm_auto_compile(func); \
+        vm_enter_compiled(); \
+    } \
 } while (0)
 #else
 #define vm_enter_compiled()
 #define vm_auto_compile(func)
+#define vm_auto_compile_loop()
 #endif
 
 /* Handle certain errors in main vm loop */
@@ -149,6 +156,14 @@
     } \
 } while (0)
 #endif
+
+/* Loops always contain a jump that does not go forwards */
+#define vm_jump(OFFSET) do { \
+    int32_t offset = (OFFSET); \
+    vm_maybe_auto_suspend(offset <= 0); \
+    pc += offset; \
+    if (offset <= 0) vm_auto_compile_loop(); \
+} while (0)
 
 /* Templates for certain patterns in opcodes */
 #define vm_binop_immediate(op)\
@@ -1091,14 +1106,12 @@ switched:
     vm_pcnext();
 
     VM_OP(JOP_JUMP)
-    vm_maybe_auto_suspend(DS <= 0);
-    pc += DS;
+    vm_jump(DS);
     vm_next();
 
     VM_OP(JOP_JUMP_IF)
     if (janet_truthy(stack[A])) {
-        vm_maybe_auto_suspend(ES <= 0);
-        pc += ES;
+        vm_jump(ES);
     } else {
         pc++;
     }
@@ -1108,15 +1121,13 @@ switched:
     if (janet_truthy(stack[A])) {
         pc++;
     } else {
-        vm_maybe_auto_suspend(ES <= 0);
-        pc += ES;
+        vm_jump(ES);
     }
     vm_next();
 
     VM_OP(JOP_JUMP_IF_NIL)
     if (janet_checktype(stack[A], JANET_NIL)) {
-        vm_maybe_auto_suspend(ES <= 0);
-        pc += ES;
+        vm_jump(ES);
     } else {
         pc++;
     }
@@ -1126,8 +1137,7 @@ switched:
     if (janet_checktype(stack[A], JANET_NIL)) {
         pc++;
     } else {
-        vm_maybe_auto_suspend(ES <= 0);
-        pc += ES;
+        vm_jump(ES);
     }
     vm_next();
 

@@ -276,60 +276,82 @@ static void *cg_grow(void *mem, size_t *capacity, size_t needed, size_t itemsize
  * Assembler
  */
 
-static void cg_emit_bytes(Codegen *c, const void *bytes, size_t n) {
-    c->code = cg_grow(c->code, &c->capacity, c->count + n, 1);
-    memcpy(c->code + c->count, bytes, n);
+#define CG_CODE_CAPACITY 4096 /* To start with */
+
+/* Get space for the next n bytes. Inlined as it is used several times per instruction. */
+static inline uint8_t *cg_emit(Codegen *c, size_t n) {
+    size_t start = c->count;
     c->count += n;
+    if (c->count > c->capacity)
+        c->code = cg_grow(c->code, &c->capacity, c->count + CG_CODE_CAPACITY / 2, 1);
+    return c->code + start;
+}
+
+static void cg_emit_bytes(Codegen *c, const void *bytes, size_t n) {
+    memcpy(cg_emit(c, n), bytes, n);
 }
 
 static void cg_emit1(Codegen *c, int byte) {
-    uint8_t b = (uint8_t) byte;
-    cg_emit_bytes(c, &b, 1);
+    *cg_emit(c, 1) = (uint8_t) byte;
 }
 
 static void cg_emit4(Codegen *c, int32_t x) {
-    cg_emit_bytes(c, &x, 4);
+    memcpy(cg_emit(c, 4), &x, 4);
 }
 
 static void cg_emit8(Codegen *c, uint64_t x) {
-    cg_emit_bytes(c, &x, 8);
+    memcpy(cg_emit(c, 8), &x, 8);
 }
 
 /* Opcodes are written as in the processor manuals, such as 0xF20F58 for addsd.
  * CG_W requests a 64 bit operand size. */
 #define CG_W 0x1000000
 
-static void cg_emit_opcode(Codegen *c, int op, int reg, int index, int base) {
+/* Emit an opcode and up to 4 bytes that follow it, of which the lowest comes first */
+static void cg_emit_opcode(Codegen *c, int op, int reg, int index, int base, uint32_t operand, int operand_size) {
+    uint64_t bytes = 0;
+    int bits = 0;
     int prefix = (op >> 16) & 0xFF;
     int rex = ((op & CG_W) ? 8 : 0) | (reg >> 3 << 2) | (index >> 3 << 1) | (base >> 3);
-    if (prefix) cg_emit1(c, prefix);
-    if (rex) cg_emit1(c, 0x40 | rex);
-    if (op & 0xFF00) cg_emit1(c, op >> 8);
-    cg_emit1(c, op);
+    if (prefix) {
+        bytes = (uint64_t) prefix;
+        bits = 8;
+    }
+    if (rex) {
+        bytes |= (uint64_t)(0x40 | rex) << bits;
+        bits += 8;
+    }
+    if (op & 0xFF00) {
+        bytes |= (uint64_t)((op >> 8) & 0xFF) << bits;
+        bits += 8;
+    }
+    bytes |= (uint64_t)(op & 0xFF) << bits;
+    bits += 8;
+    bytes |= (uint64_t) operand << bits;
+    cg_emit8(c, bytes);
+    c->count -= (size_t)(4 - bits / 8 + 4 - operand_size);
 }
 
 /* op with a register, or an opcode extension, and a second register */
 static void cg_op_rr(Codegen *c, int op, int reg, int rm) {
-    cg_emit_opcode(c, op, reg, 0, rm);
-    cg_emit1(c, 0xC0 | (reg & 7) << 3 | (rm & 7));
+    cg_emit_opcode(c, op, reg, 0, rm, (uint32_t)(0xC0 | (reg & 7) << 3 | (rm & 7)), 1);
 }
 
 /* op with a register, or an opcode extension, and memory at base + disp */
 static void cg_op_rm(Codegen *c, int op, int reg, Reg base, int32_t disp) {
     int is_short = disp >= -128 && disp < 128;
-    cg_emit_opcode(c, op, reg, 0, base);
-    cg_emit1(c, (is_short ? 0x40 : 0x80) | (reg & 7) << 3 | (base & 7));
-    if ((base & 7) == RSP) cg_emit1(c, 0x24);
-    if (is_short) cg_emit1(c, disp);
-    else cg_emit4(c, disp);
+    uint32_t operand = (uint32_t)((is_short ? 0x40 : 0x80) | (reg & 7) << 3 | (base & 7));
+    int size = 1;
+    if ((base & 7) == RSP) operand |= 0x24 << 8 * size++;
+    if (is_short) operand |= (uint32_t)(disp & 0xFF) << 8 * size++;
+    cg_emit_opcode(c, op, reg, 0, base, operand, size);
+    if (!is_short) cg_emit4(c, disp);
 }
 
 /* op with a register and memory at base + (index << scale) */
 static void cg_op_rx(Codegen *c, int op, int reg, Reg base, Reg index, int scale) {
-    cg_emit_opcode(c, op, reg, index, base);
-    cg_emit1(c, 0x44 | (reg & 7) << 3);
-    cg_emit1(c, scale << 6 | (index & 7) << 3 | (base & 7));
-    cg_emit1(c, 0);
+    uint32_t modes = (uint32_t)(0x44 | (reg & 7) << 3 | (scale << 6 | (index & 7) << 3 | (base & 7)) << 8);
+    cg_emit_opcode(c, op, reg, index, base, modes, 3); /* With a displacement of 0 */
 }
 
 #define CG_MOV_LOAD (0x8B)
@@ -576,6 +598,16 @@ static void cg_set_remove(SlotSet *set, int32_t slot) {
 
 static int cg_set_has(const SlotSet *set, int32_t slot) {
     return slot >= 0 && slot < CG_TRACKED_SLOTS && ((set->bits[slot >> 6] >> (slot & 63)) & 1);
+}
+
+/* The first slot of a set from slot on, or -1 */
+static int32_t cg_set_next(const SlotSet *set, int32_t slot) {
+    while (slot < CG_TRACKED_SLOTS) {
+        uint64_t rest = set->bits[slot >> 6] >> (slot & 63);
+        if (rest) return slot + __builtin_ctzll(rest);
+        slot = (slot | 63) + 1;
+    }
+    return -1;
 }
 
 /* These return if the first set has changed */
@@ -5574,8 +5606,8 @@ static int cg_allocate_registers(Codegen *c) {
     int xmm = CG_XMM_FIRST;
     while (xmm <= CG_XMM_LAST) {
         int32_t best = -1;
-        for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++)
-            if (cg_set_has(&numbers, slot) && !c->registers[slot] && (best < 0 || weights[slot] > weights[best]))
+        for (int32_t slot = cg_set_next(&numbers, 0); slot >= 0; slot = cg_set_next(&numbers, slot + 1))
+            if (!c->registers[slot] && (best < 0 || weights[slot] > weights[best]))
                 best = slot;
         if (best < 0) break;
         c->registers[best] = (uint8_t) xmm++;
@@ -5637,7 +5669,7 @@ static void cg_allocate_arrays(Codegen *c) {
     for (int i = 0; i < CG_ARRAY_COUNT; i++) {
         int32_t best = -1;
         for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++)
-            if (!cg_set_has(&excluded, slot) && gains[slot] > guards && (best < 0 || gains[slot] > gains[best]))
+            if (gains[slot] > guards && !cg_set_has(&excluded, slot) && (best < 0 || gains[slot] > gains[best]))
                 best = slot;
         c->arrays[i] = best;
         cg_set_add(&excluded, best);
@@ -5929,8 +5961,8 @@ static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
 /* Check and load everything that specialized code takes for granted */
 static void cg_compile_guard(Codegen *c, int32_t pc) {
     c->offsets[TO_LOOP_GUARD][pc] = (uint32_t) c->count;
-    for (int32_t slot = 0; slot < CG_TRACKED_SLOTS; slot++) {
-        if (!cg_set_has(c->numbers + pc, slot)) continue;
+    const SlotSet *numbers = c->numbers + pc;
+    for (int32_t slot = cg_set_next(numbers, 0); slot >= 0; slot = cg_set_next(numbers, slot + 1)) {
         int xmm = c->registers[slot];
         cg_op_rm(c, CG_MOVSD_LOAD, xmm, CG_STACK, CG_SLOT(slot));
         cg_op_rr(c, CG_UCOMISD, xmm, xmm);
@@ -7272,21 +7304,15 @@ int janet_codegen_compile(JanetFuncDef *def) {
     return ok;
 }
 
-static int cg_has_loop(const JanetFuncDef *def) {
-    for (int32_t pc = 0; pc < def->bytecode_length; pc++) {
-        int32_t next[2];
-        int count = cg_successors(def, pc, next);
-        if (count && next[0] <= pc) return 1;
-    }
-    return 0;
-}
+/* Calls and passes through loops after which a function gets compiled. Both what compiling costs
+ * and what it saves for each of them grow with the size of the function, and this is about where
+ * they are equal. */
+#define CG_USES_BEFORE_COMPILING 100
 
-void janet_codegen_called(JanetFuncDef *def) {
+void janet_codegen_used(JanetFuncDef *def) {
+    if (++def->interpreted < CG_USES_BEFORE_COMPILING) return;
+    def->interpreted = 0;
     if (janet_vm.sandbox_flags & JANET_SANDBOX_FFI_JIT) return;
-    if (!(def->gc.flags & JANET_FUNCDEF_GCFLAG_CALLED)) {
-        def->gc.flags |= JANET_FUNCDEF_GCFLAG_CALLED;
-        if (!cg_has_loop(def)) return;
-    }
     cg_compile_def(def);
 }
 
@@ -8731,9 +8757,9 @@ JANET_CORE_FN(cfun_codegen_code,
 
 JANET_CORE_FN(cfun_codegen_auto,
               "(codegen/auto &opt enable)",
-              "Set if the current thread compiles functions to machine code when it calls them, "
-              "including those from the core library. As many functions run only once, those without a loop "
-              "are compiled upon their second call. Patterns from `peg/compile` are compiled after matching enough text. "
+              "Set if the current thread compiles functions to machine code when it uses them, "
+              "including those from the core library. As many functions run only a few times, they "
+              "are compiled after a number of calls and passes through their loops. Patterns from `peg/compile` are compiled after matching enough text. "
               "Off by default. Returns the current setting.") {
     janet_arity(argc, 0, 1);
     if (argc == 1) {

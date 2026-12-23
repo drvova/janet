@@ -3,7 +3,8 @@ All notable changes to this project will be documented in this file.
 
 ## 1.43.2
 - Add the `codegen/` module to compile functions to x86-64 machine code at runtime. Compile single functions with
-  `codegen/compile`, or all that are in use with `codegen/auto` or the new `-g` (`--codegen`) flag.
+  `codegen/compile`, or all that are used often with `codegen/auto` or the new `-g` (`--codegen`) flag.
+  Functions can change to machine code in the middle of a loop.
   Loops are specialized for numbers, which are kept in registers, and use integers as indices without
   checking them again. Pointers to the arrays that a loop uses most are kept in registers, too.
   Patterns from `peg/compile` can be compiled as well.

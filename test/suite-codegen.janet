@@ -2319,6 +2319,14 @@
 (with-dyns [:err err] (trace copied) (assert (= 2 (traced copied 1)) "traced")  (untrace copied))
 (assert (string/find "trace" err) "trace output")
 
+(defn outcome-with-stack
+  "Like outcome, and with the slots of all frames after an error"
+  [f args]
+  (def fib (fiber/new (fn [] (f ;args)) :a))
+  (def value (resume fib))
+  (def slots (if (= :error (fiber/status fib)) (map (fn [frame] (map (fn [x] (if (function? x) :function x)) (get frame :slots []))) (debug/stack fib))))
+  (mask-addresses (string/format "%q %q %q" (fiber/status fib) value slots)))
+
 # Automatic compilation
 (codegen/auto true)
 (assert (= true (codegen/auto)) "auto is on")
@@ -2327,16 +2335,52 @@
 (assert (nil? (codegen/code once)) "auto waits for calls")
 (once 1)
 (assert (nil? (codegen/code once)) "auto ignores one call")
-(once 1)
-(assert (codegen/code once) "auto compiles after two calls")
-(looping 1)
-(assert (codegen/code looping) "auto compiles loops at once")
+(repeat 1000 (once 1))
+(assert (codegen/code once) "auto compiles after many calls")
+(assert (= 1 (looping 2)) "auto result of a short loop")
+(assert (nil? (codegen/code looping)) "auto ignores short loops")
+(assert (= 499500 (looping 1000)) "auto result of a long loop")
+(assert (codegen/code looping) "auto compiles within a loop")
 (assert (= 3 (once 2) (looping 3)) "auto result")
-(filter odd? (range 9))
+(repeat 1000 (filter odd? (range 9)))
 (assert (codegen/code filter) "auto compiles core library")
-(def fiber-body (eval '(fn [] (for i 0 3 (yield i)))))
-(assert (deep= @[0 1 2] (seq [x :in (fiber/new fiber-body :yi)] x)) "auto with fiber")
+(def fiber-body (eval '(fn [] (for i 0 1000 (yield i)))))
+(assert (deep= (range 1000) (seq [x :in (fiber/new fiber-body :yi)] x)) "auto with fiber")
 (assert (codegen/code fiber-body) "auto compiles fiber")
+
+# Functions change to machine code within a loop, whatever their variables contain by then
+(each [form & arglists]
+  '[[(fn [n xs] (var s 0) (for i 0 n (+= s (* i (in xs (% i 3)))) (put xs 3 i)) [s xs]) [1000 @[1 2 3]] [1000 @{0 1 1 2 2 3}] [0 @[1]]]
+    [(fn [n x] (var s 0) (var i 0) (while (< i n) (++ i) (set s (if (= i 700) x (if (number? s) (+ s i) i)))) [s i]) [1000 nil] [701 "a"] [700 :b]]
+    [(fn [n x] (var s 0) (var i 0) (while (not= i n) (++ i) (if (= i 500) (+= s x)) (+= s 1)) s) [1000 nil] [1000 5] [400 nil]]
+    [(fn [n x] (var s 0) (for i 0 n (for j 0 i (if (> j 5) (break)) (+= s (* i j)))) [s x]) [100 1] [3 1]]
+    [(fn [n x] (def out @[]) (var a 0) (defn add [k] (+= a k)) (for i 0 n (add i) (if (zero? (% i 50)) (array/push out a (fn [] i)))) [a (length out) ((last out))]) [500 1]]
+    [(fn [n x] (var s 0) (for i 0 n (try (if (= 0 (% i 7)) (error i) (+= s 1)) ([e] (+= s e)))) s) [300 1]]
+    [(fn [n x] (var s 0) (each v (range n) (+= s v)) (eachp [k v] {:a 1 :b 2} (+= s v)) s) [1000 1]]
+    [(fn [n x] (var s nil) (for i 0 n (set s [i s]) (if (= 0 (% i 60)) (set s nil))) s) [500 1]]
+    [(fn [n x] (var i 0) (while (when (< i n) (++ i))) i) [1000 1]]
+    [(fn [n x] (var i 0) (forever (++ i) (if (> i n) (break)) (if (= i x) (x i))) i) [1000 1] [1000 600] [1000 nil]]
+    [(fn [n x] (def b @"") (for i 0 n (buffer/push b (if (even? i) "a" 66)) (def [p q] [i (length b)]) (assert (= (+ p 1) q))) (string b)) [300 1]]]
+  (each args arglists
+    (def results
+      (seq [automatic :in [false true]]
+        (def f (eval form))
+        (def arguments (map (fn [x] (if (array? x) (array/slice x) (if (table? x) (table/clone x) x))) args))
+        (codegen/auto automatic)
+        (def result (outcome-with-stack f arguments))
+        (codegen/auto true)
+        result))
+    (assert (= ;results) (string/format "changing to machine code: %q with %q: %q" form args results))))
+(def stopped (eval '(fn [n] (var s 0) (for i 0 n (+= s i)) s)))
+(debug/fbreak stopped 0)
+(def stopped-fiber (fiber/new (fn [] (stopped 1000)) :a))
+(resume stopped-fiber)
+(assert (= :debug (fiber/status stopped-fiber)) "breakpoint")
+(assert (= 499500 (resume stopped-fiber)) "loop of a function with a breakpoint")
+(assert (nil? (codegen/code stopped)) "no machine code with a breakpoint")
+(debug/unfbreak stopped 0)
+(assert (= 499500 (stopped 1000)) "loop after removing the breakpoint")
+(assert (codegen/code stopped) "machine code after removing the breakpoint")
 (codegen/auto false)
 (def not-compiled (eval '(fn [x] x)))
 (repeat 3 (not-compiled 1))
@@ -2705,13 +2749,6 @@
     (assert (deep= ;results) (string/format "maximum size of the stack: %q" results))))
 
 # Loops keep arrays in registers, whatever else a variable contains before or after that
-(defn outcome-with-stack
-  "Like outcome, and with the slots of all frames after an error"
-  [f args]
-  (def fib (fiber/new (fn [] (f ;args)) :a))
-  (def value (resume fib))
-  (def slots (if (= :error (fiber/status fib)) (map (fn [frame] (map (fn [x] (if (function? x) :function x)) (get frame :slots []))) (debug/stack fib))))
-  (mask-addresses (string/format "%q %q %q" (fiber/status fib) value slots)))
 (defn check-stack [form & arglists]
   (def [bytecode compiled] (pair form))
   (each args arglists
@@ -2754,6 +2791,13 @@
     (fn [x y] (var s 0) (var t 0) (while (< s 9) (set t s) (set s (+ 1 s)) (set s (+ 1 s))) [s t])
     (fn [x y] (var s 0) (var t 0) (while (< s 9) (set t (/ s 2)) (set t (/ 1 t)) (set s (+ 1 s)) (set t (- t 1))) (x [s t]))]
   (check-stack form ;array-args))
+
+# Numbers in loops of functions with many variables
+(each others [0 20 55 60 63 64 70 120 130 200]
+  (def fillers (seq [i :range [0 others]] ~(def ,(symbol "v" i) (x ,i))))
+  (def form ~(fn [n x] (var s 0) ,;fillers (var t 1) (var u 2)
+               (for i 0 n (+= s i) (+= t (* 2 s)) (+= u (- t i)) (if (= 0 (% i 5)) (x i)) (-= t u)) [s t u ,;(map |(in $ 1) fillers)]))
+  (check-same form [20 (range 200)] [20 (tuple ;(range 200))] [3 (fn [i] (* i i))]))
 
 # The registers belong to C functions that call compiled ones
 (def sort-keys (codegen/compile (fn [x] (var s 0) (for i 0 3 (+= s (x 0)) (+= s (x 1)) (+= s (length x))) s)))
