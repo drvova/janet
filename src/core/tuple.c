@@ -24,6 +24,7 @@
 #include "features.h"
 #include <janet.h>
 #include "symcache.h"
+#include "codegen.h"
 #include "gc.h"
 #include "util.h"
 #endif
@@ -85,6 +86,10 @@ JANET_DEFINE_SLICE(tuple, ind,
                    "`start` or `end` is out of range, an error is "
                    "raised.",
                    JanetView, janet_getindexed, items, return janet_wrap_tuple(janet_tuple_n(view.items, view.len)))
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_tuple_slice_function = cfun_tuple_slice;
+#endif
 
 JANET_CORE_FN(cfun_tuple_type,
               "(tuple/type tup)",

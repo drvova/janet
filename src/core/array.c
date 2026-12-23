@@ -23,6 +23,7 @@
 #ifndef JANET_AMALG
 #include "features.h"
 #include <janet.h>
+#include "codegen.h"
 #include "gc.h"
 #include "util.h"
 #include "state.h"
@@ -245,6 +246,10 @@ JANET_CORE_FN(cfun_array_ensure,
 JANET_DEFINE_SLICE(array, ind,
                    "Same as `tuple/slice`, but returns an array.",
                    JanetView, janet_getindexed, items, JANET_COPY_COLLECTION(JanetArray, janet_array, janet_wrap_array, view.items, view.len))
+
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_array_slice_function = cfun_array_slice;
+#endif
 
 JANET_CORE_FN(cfun_array_concat,
               "(array/concat arr & parts)",

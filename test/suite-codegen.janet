@@ -365,6 +365,27 @@
     (assert (deep= (array/new-filled 12 19999) a) "contents of an array")
     (assert (and (= 18 (length t)) (all |(and (= 19999 (t $)) (= a (t [$]))) (range 9))) "contents of a table")))
 
+# Slices of all sizes, with all kinds of arguments, in all places where they can be called
+(let [items [1 :b "c" [4 5] 0.5 nil true '[7] @{} math/nan]
+      values (mapcat |[(tuple ;$) (array ;$) (tuple/brackets ;$)]
+                     [[] [1] [1 :b] (slice items) (range 19) (range 20) (range 21) (range 22) (range 60)])
+      others ["abcdef" @"abcdef" :abc 'abc nil 5 {:a 1} @{} print (int/s64 1)]
+      ranges [[] [nil] [0] [1] [-1] [-2] [3] [100] [-100] [0.5] [math/nan] [math/inf] [-0] ["1"] [2147483647] [-2147483648] [1e10]
+              [nil nil] [nil 2] [1 nil] [0 0] [1 -1] [1 -2] [2 1] [-3 -2] [0 -1] [0 21] [0 100] [0 -100] [1 0.5] [0 :a] [0 2147483647] [19 21] [40 -1]
+              [0 1 2] [0 1 nil]]]
+  (each name '[slice tuple/slice array/slice]
+    (each form [~(fn [x r] (case (length r) 0 (do (def y (,name x)) [y]) 1 (do (def y (,name x (r 0))) [y]) 2 (do (def y (,name x (r 0) (r 1))) [y])))
+                ~(fn [x r] (case (length r) 0 (,name x) 1 (,name x (r 0)) 2 (,name x (r 0) (r 1)) (,name x ;r)))
+                ~(fn [x r] (def f (fn [x a b] (,name x a b))) [(f x (get r 0) (get r 1)) x])
+                ~(fn [x r] (def out @[]) (each f [,name ,name length ,name] (array/push out (if (= f length) (f x) (f x ;r)))) out)
+                ~(fn [x r] (def y (,name x ;r)) (if (array? y) (do (array/push y 1) (put y 0 2) (put y 30 3))) [y x (get {y 1} y) (get {(tuple ;x) 1} y) (type y) (length y)])]
+      (check-same form ;(seq [x :in [;values ;others] r :in ranges] [x r])))))
+
+# Slices without much space on the stack
+(check-same '(fn [n] (defn deep [i] (if (= i 0) (length (slice [1 2 3] 1)) (+ 1 (deep (- i 1)))))
+               (def f (fiber/new (fn [] (deep n)) :e)) (fiber/setmaxstack f 200) (def r (resume f)) [(fiber/status f) r])
+            ;(map tuple (range 40)))
+
 # Recursion, tail calls and loops
 (check-same '(fn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) [20])
 (check-same '(fn count-down [n] (if (pos? n) (count-down (- n 1)) :done)) [100000])

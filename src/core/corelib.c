@@ -405,6 +405,10 @@ JANET_CORE_FN(janet_core_slice,
     }
 }
 
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_slice_function = janet_core_slice;
+#endif
+
 JANET_CORE_FN(janet_core_range,
               "(range & args)",
               "Create an array of values [start, end) with a given step. "

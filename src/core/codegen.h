@@ -130,6 +130,11 @@ extern const JanetCFunction janet_math_functions[JANET_INTRINSIC_TYPE];
 extern const JanetCFunction janet_type_function;
 extern const JanetCFunction janet_not_function;
 
+/* The functions that copy a part of an array or tuple, from corelib.c, tuple.c and array.c */
+extern const JanetCFunction janet_slice_function;
+extern const JanetCFunction janet_tuple_slice_function;
+extern const JanetCFunction janet_array_slice_function;
+
 #endif
 
 /* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the
