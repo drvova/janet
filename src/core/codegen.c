@@ -1711,6 +1711,7 @@ static int32_t cg_native_stub(const JanetFuncDef *def, int32_t pc) {
     for (int i = 0; i < CG_SLICE_FUNCTIONS; i++)
         if (fun == cg_slice_function(i)) return CG_FIELD(JanetVM, codegen_slice);
     if (fun == janet_string_function) return CG_FIELD(JanetVM, codegen_string);
+    if (fun == janet_array_push_function) return CG_FIELD(JanetVM, codegen_array_push);
     for (int i = 0; i < JANET_PUSH_COUNT; i++)
         if (fun == janet_push_functions[i]) return CG_FIELD(JanetVM, codegen_push[0]) + i * (int32_t) sizeof(void *);
     return 0;
@@ -3335,6 +3336,55 @@ static void cg_stub_string(Codegen *c) {
     cg_native_stub_end(c, &use_c);
 }
 
+/* Add values to an array as described at cg_native_stub. If it has no space left, only a single value
+ * can be added. */
+static void cg_stub_array_push(Codegen *c) {
+    static const uint8_t save[] = { 0x50 }; /* push rax */
+    const Reg array = RAX, count = RCX, tag = RCX, total = RDX, to = RSI, value = RDI, argc = R10, data = R11;
+    SlowJumps use_c = { {0}, 0 };
+    cg_emit_bytes(c, save, sizeof(save));
+    cg_mov_imm64(c, RCX, janet_wrap_cfunction(janet_array_push_function).u64);
+    cg_op_rr(c, CG_W | CG_CMP, RCX, RAX);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_load_arguments(c, &use_c, data, argc);
+    cg_op_rr(c, CG_TEST, argc, argc);
+    cg_slow_if(c, &use_c, CC_LE);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, array, data, CG_SLOT(0));
+    cg_split_pointer(c, array, tag);
+    cg_cmp_imm(c, tag, CG_TAG(JANET_ARRAY));
+    cg_slow_if(c, &use_c, CC_NE);
+
+    /* The arguments include the array */
+    cg_op_rm(c, CG_MOV_LOAD, count, array, CG_FIELD(JanetArray, count));
+    cg_op_rx(c, CG_LEA, total, count, argc, 0);
+    c->code[c->count - 1] = (uint8_t) -1;
+    cg_op_rm(c, CG_CMP_LOAD, total, array, CG_FIELD(JanetArray, capacity));
+    size_t has_space = cg_jump_start(c, CC_BE);
+    cg_cmp_imm(c, argc, 2);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_VM, CG_FIELD(JanetVM, codegen_grow_array));
+    cg_slow_if(c, &use_c, CC_B);
+    /* That only keeps the array and its count */
+    cg_load_arguments(c, &use_c, data, argc);
+    cg_op_rm(c, CG_LEA, total, count, 1);
+    cg_jump_here(c, has_space);
+
+    cg_op_rm(c, CG_MOV_STORE, total, array, CG_FIELD(JanetArray, count));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, to, array, CG_FIELD(JanetArray, data));
+    cg_op_rx(c, CG_W | CG_LEA, to, to, count, 3);
+    size_t loop = c->count;
+    cg_op_rr(c, CG_ALU_IMM8, CG_ALU_IMM_SUB, argc);
+    cg_emit1(c, 1);
+    size_t done = cg_jump_start(c, CC_E);
+    cg_op_rx(c, CG_W | CG_MOV_LOAD, value, data, argc, 3);
+    cg_op_rx(c, CG_W | CG_MOV_STORE, value, to, argc, 3);
+    c->code[c->count - 1] = (uint8_t) -8;
+    cg_jump_patch(c, cg_jump_start(c, CC_ALWAYS), loop);
+    cg_jump_here(c, done);
+    cg_mov_imm64(c, RCX, janet_nanbox_tag(JANET_ARRAY));
+    cg_native_stub_end(c, &use_c);
+}
+
 /* Slice an array or tuple as described at cg_native_stub, if it is small enough */
 static void cg_stub_slice(Codegen *c) {
     static const uint8_t save[] = { 0x50 };                     /* push rax */
@@ -4572,6 +4622,8 @@ static int cg_ensure_stubs(void) {
     }
     size_t string_offset = c.count;
     cg_stub_string(&c);
+    size_t array_push_offset = c.count;
+    cg_stub_array_push(&c);
     size_t collect_offset = c.count;
     cg_stub_transfer(&c, janet_vm_op_collect);
     size_t find_get_offset = c.count;
@@ -4615,6 +4667,7 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_native = code + native_offset;
     janet_vm.codegen_slice = code + slice_offset;
     janet_vm.codegen_string = code + string_offset;
+    janet_vm.codegen_array_push = code + array_push_offset;
     for (int i = 0; i < JANET_PUSH_COUNT; i++) janet_vm.codegen_push[i] = code + push_offsets[i];
     janet_vm.codegen_collect = code + collect_offset;
     janet_vm.codegen_find_get = code + find_get_offset;

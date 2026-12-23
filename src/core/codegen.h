@@ -151,6 +151,9 @@ extern const JanetCFunction janet_array_slice_function;
 /* The functions that add their arguments to a buffer, from buffer.c */
 extern const JanetCFunction janet_push_functions[JANET_PUSH_COUNT];
 
+/* The function that adds its arguments to an array, from array.c */
+extern const JanetCFunction janet_array_push_function;
+
 #endif
 
 /* Build the value of a JOP_MAKE_* instruction, implemented in vm.c. Never runs the

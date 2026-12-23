@@ -2139,6 +2139,45 @@
   (assert (deep= @"" (f @"ab" true)) "other function")
   (assert (deep= @"ab" (f @"ab" false)) "buffer/push"))
 
+# Adding to arrays
+(defn make-array [count capacity] (def a (array/new capacity)) (for i 0 count (put a i i)) a)
+(def array-sizes (seq [count :in [0 1 2 5 100] free :in [0 1 2 3 50]] [count (+ count free)]))
+(each form
+  '[(fn [count capacity x] (def a (make-array count capacity)) [(array/push a x) (length a) (= a (array/push a x)) a])
+    (fn [count capacity x] (def a (make-array count capacity)) (array/push a) a)
+    (fn [count capacity x] (def a (make-array count capacity)) [(array/push a x 1) (length a) a])
+    (fn [count capacity x] (def a (make-array count capacity)) [(array/push a x 1 nil [x] false) (length a) a])
+    (fn [count capacity x] (def a (make-array count capacity)) (array/push a x))
+    (fn [count capacity x] (def a (make-array count capacity)) [(array/push a ;(range 40)) x])
+    (fn [count capacity x] (def a (make-array count capacity)) (defn add [x] (array/push a x)) (add x) (add x) [(add x) a])
+    (fn [count capacity x] (def a (make-array count capacity)) (array/push a a) [(length a) (= a (last a)) (length (last a))])]
+  (check-same form ;(seq [[count capacity] :in array-sizes x :in [7 nil "text"]] [count capacity x])))
+(check-same '(fn [n] (def a @[]) (for i 0 n (array/push a [i])) a) [0] [1] [100] [5000])
+(check-same '(fn [n] (def a @[]) (for i 0 n (array/push a [i] i)) a) [0] [1] [100] [5000])
+(check-same '(fn [] [(array/push)]) [])
+# The array of the call before is still behind the arguments
+(check-same '(fn [a] (array/push a 1) [(array/push)]) [@[]])
+(check-same '(fn [x] [(array/push x)]) [[]] [nil] [@"b"] [1] [@{}])
+(check-same '(fn [x y] [(array/push x y)]) [[] 1] [nil 1] [@"b" 1] [1 1] [@{} 1] ["" 1] [math/nan 1])
+(each f (pair '(fn [a x] (def b (array/push a x)) [(= a b)]))
+  (def a (array/new 2))
+  (repeat 3000 (f a a))
+  (assert (and (= 3000 (length a)) (all |(= a $) a)) "array in itself")
+  # Trimmed and cleared arrays have their own memory or none
+  (assert (deep= @[1 2 3 4] (do (def b (array/trim (array/push (array/new 9) 1 2 3))) (f b 4) b)) "trimmed array")
+  (assert (deep= @[4] (do (def b (array/clear @[1 2 3])) (f b 4) b)) "cleared array")
+  (assert (deep= @[4] (do (def b (array/trim @[])) (f b 4) b)) "trimmed empty array")
+  # What is added stays alive, and so does the array
+  (def kept @[])
+  (for i 0 300 (f kept [i (string i)]) (if (zero? (% i 7)) (gccollect)))
+  (assert (deep= (seq [i :range [0 300]] [i (string i)]) kept) "garbage collection"))
+(each compile? [false true]
+  (def f (asm ~{:arity 2 :slotcount 4 :constants [,array/push ,array/clear]
+                :bytecode [(ldc 2 1) (push 0) (jmpif 1 2) (ldc 2 0) (call 3 2) (ret 3)]}))
+  (if compile? (codegen/compile f))
+  (assert (deep= @[] (f @[1] true)) "other function")
+  (assert (deep= @[1] (f @[1] false)) "array/push"))
+
 # Strings of a single value
 (def string-values
   [0 -1 7 255 100000 9007199254740991 1e15 1e300 -1e-300 0.5 (/ 1 3) -2.25 (* -1 0) math/nan math/inf (- math/inf) nil true false
@@ -2183,6 +2222,7 @@
   '[(fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last [i weak i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last '[]) (set last [i]) (set last [i i i i i i i i i i i i]) (++ i)) i)
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (string i)) (++ i)) i)
+    (fn caller [weak n] (var last @[]) (var i 0) (while (and (< i n) (pos? (length weak))) (array/push last i) (if (> (length last) 20) (set last @[])) (++ i)) i)
     (fn caller [weak n] (defn go [i last] (if (and (< i n) (pos? (length weak))) (go (+ i 1) (string i)) i)) (go 0 nil))
     (fn caller [weak n] (var last nil) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (string "a")) (set last (string :abc)) (set last (string true)) (++ i)) i)
     (fn caller [weak n] (var last nil) (defn make [x] (fn [] x)) (var i 0) (while (and (< i n) (pos? (length weak))) (set last (make i)) (++ i)) i)

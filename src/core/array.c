@@ -225,6 +225,10 @@ JANET_CORE_FN(cfun_array_push,
     return argv[0];
 }
 
+#ifdef JANET_CODEGEN
+const JanetCFunction janet_array_push_function = cfun_array_push;
+#endif
+
 JANET_CORE_FN(cfun_array_ensure,
               "(array/ensure arr capacity growth)",
               "Ensures that the memory backing the array `arr` is large "

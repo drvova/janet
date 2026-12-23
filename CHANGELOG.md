@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
+- Run `array/push` in machine code.
 - Compile `get-in` with a literal path, such as `(get-in x [:a 0])`, to a lookup for each key.
 - Speed up common number formats of `string/format`, such as `%d`, `%5x` and `%.2f`.
 - Reuse patterns that are written in a call to `peg/match` and similar functions, so that they can become machine code.
