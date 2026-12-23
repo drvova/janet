@@ -132,6 +132,10 @@ struct JanetVM {
     /* How many VM stacks have been entered */
     int stackn;
 
+    /* What stackn is while no C function is running on top of the interpreter loop of the
+     * last janet_continue. Only then can that loop go on with another fiber. */
+    int switch_stackn;
+
     /* If this flag is true, suspend on function calls and backwards jumps.
      * When this occurs, this flag will be reset to 0. */
     volatile JanetAtomicInt auto_suspend;
@@ -239,6 +243,9 @@ struct JanetVM {
     void *codegen_grow_array;
     void *codegen_grow_table;
     void *codegen_find_next;
+    void *codegen_enter_fiber;
+    void *codegen_leave_fiber;
+    void *codegen_finish_fiber;
     void *codegen_length;
     void *codegen_tuple;
     void *codegen_array;

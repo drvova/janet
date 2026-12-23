@@ -1043,6 +1043,7 @@ struct JanetFiber {
     void *ev_state; /* Extra data for ev callback state. On windows, first element must be OVERLAPPED. */
     void *supervisor_channel; /* Channel to push self to when complete */
 #endif
+    JanetFiber *parent; /* The fiber to go on with after this one, if both run in the same interpreter loop */
 };
 
 /* Mark if a stack frame is a tail call for debugging */

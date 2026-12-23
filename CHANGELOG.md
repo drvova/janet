@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers. Patterns from `peg/compile` can be compiled as well.
 - Turn numbers into text without `snprintf` in most cases, which makes `string` of a number
   2 to 8 times as fast.
+- Switch directly between fibers instead of starting another interpreter loop for each `resume`,
+  which makes loops over generators more than twice as fast in machine code.
 - Make `try`, `defer` and loops over generators cheaper. Run `fiber/status` in machine code, and use
   the stacks of dead fibers again.
 - Make calls of data structures such as `(row i)` about as fast as `(in row i)` in machine code.

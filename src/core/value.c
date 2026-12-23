@@ -127,6 +127,14 @@ Janet janet_next(Janet ds, Janet key) {
     return janet_next_impl(ds, key, 0);
 }
 
+/* The key after resuming a fiber to iterate over it, which is nil if it cannot be resumed again. */
+Janet janet_fiber_next_key(JanetSignal sig) {
+    int is_done = sig == JANET_SIGNAL_OK ||
+                  sig == JANET_SIGNAL_ERROR ||
+                  (sig >= JANET_SIGNAL_USER0 && sig <= JANET_SIGNAL_USER4);
+    return is_done ? janet_wrap_nil() : janet_wrap_integer(0);
+}
+
 Janet janet_next_impl(Janet ds, Janet key, int is_interpreter) {
     JanetType t = janet_type(ds);
     switch (t) {
@@ -215,18 +223,7 @@ Janet janet_next_impl(Janet ds, Janet key, int is_interpreter) {
                 }
             }
             janet_vm.fiber->child = NULL;
-            if (sig == JANET_SIGNAL_OK ||
-                    sig == JANET_SIGNAL_ERROR ||
-                    sig == JANET_SIGNAL_USER0 ||
-                    sig == JANET_SIGNAL_USER1 ||
-                    sig == JANET_SIGNAL_USER2 ||
-                    sig == JANET_SIGNAL_USER3 ||
-                    sig == JANET_SIGNAL_USER4) {
-                /* Fiber cannot be resumed, so discard last value. */
-                return janet_wrap_nil();
-            } else {
-                return janet_wrap_integer(0);
-            }
+            return janet_fiber_next_key(sig);
         }
     }
     return janet_wrap_nil();

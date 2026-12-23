@@ -1283,6 +1283,168 @@
   (assert (deep= @[["inner0" ["inner0"]] @[3 2 1] "inner0inner0" ["inner1" ["inner1"]] @[3 2 1] "inner1inner1"] (f 2))
           "garbage collection in fibers"))
 
+# Signals go to the closest fiber that handles them, and leave the others suspended
+(defn signal-name [s] (if (= s 0) :dead (keyword (get ["error" "debug" "pending"] (- s 1) (if (< s 12) (string "user" (- s 4)) (if (= s 12) "interrupted" "suspended"))))))
+(def user-signals [0 1 2 3 4 5 6 7 8 9])
+(each [bytecode compiled]
+  [(pair '(fn caller [masks sig]
+            (def fibers @[])
+            (defn layer [i]
+              (if (= i (length masks))
+                (case sig
+                  :error (do (error :value) 1)
+                  :yield (do (yield :value) 1)
+                  :native (do (array/pop 7) 1)
+                  :callback (do (string/replace "a" (fn [x] (error :value)) "a") 1)
+                  :return :value
+                  (do (signal sig :value) 1))
+                (let [f (fiber/new (fn [] (def r (layer (+ i 1))) [i r]) (in masks i))]
+                  (array/push fibers f)
+                  (resume f))))
+            (def outer (fiber/new (fn [] (layer 0)) :a))
+            (def result (resume outer))
+            [(fiber/status outer) result (map fiber/status fibers) (map fiber/last-value fibers)
+             (if (fiber/can-resume? outer) (resume outer :again)) (map fiber/status fibers)]))]
+  (each masks [[:t] [:e] [:y :e] [:e :y] [:y :y] [:t :i :e] [:e :t :y] [:u :y :yi] [:yi :y :y] [:0 :3 :9] [:9 :e :0] [:a :d :r] [:d :a :p] [:w :r :y]]
+    (each sig [:error :yield :native :callback :return ;user-signals]
+      (def expect (bytecode masks sig))
+      # What handles it follows from the masks
+      (def number (cond (number? sig) (+ sig 4) (= sig :yield) 3 (= sig :return) 0 1))
+      (def sets {:t [1 4 5 6 7 8] :e [1] :y [3] :i [] :yi [3] :u (range 4 14) :0 [4] :3 [7] :9 [13] :d [2] :r [12] :w [13] :p [] :a (range 0 14)})
+      (each result [expect (compiled masks sig) (compiled masks sig)]
+        (assert (deep= expect result) (string/format "signal %q with %q: %q and %q" sig masks expect result))
+        (def statuses (in result 2))
+        (if (= number 0)
+          (assert (all |(= $ :dead) statuses) "all return")
+          (do
+            (def handler (find-index |(index-of number (sets (in masks $))) (reverse (range (length masks)))))
+            (def suspended (if handler (+ handler 1) (length masks)))
+            (assert (all |(= $ (signal-name number)) (slice statuses (- (length masks) suspended))) (string/format "status of suspended fibers %q %q %q" masks sig statuses))
+            (assert (all |(= $ :dead) (slice statuses 0 (- (length masks) suspended))) (string/format "status of finished fibers %q %q %q" masks sig statuses))))))))
+
+# What new and suspended fibers receive, and what loops over them see
+(def switch-callers
+  '[(fn caller [x] (def f (fiber/new (fn [a] [a (yield [a 1]) (yield 2) (yield)]))) [(resume f x) (resume f 5) (resume f) (resume f x) (fiber/status f)])
+    (fn caller [x] (def f (fiber/new (fn [& a] [a (yield a)]))) [(resume f x) (resume f x)])
+    (fn caller [x] (def f (fiber/new (fn [&opt a] [a]))) (resume f x))
+    (fn caller [x] (def f (fiber/new (fn [] [x]))) [(resume f 4) (fiber/last-value f)])
+    (fn caller [x] (seq [y :in (coro (yield x) (yield nil) (yield false) 7)] y))
+    (fn caller [x] (seq [s :range [0 10]] (def f (fiber/new (fn [] (yield x) (signal s 5) (yield 6)) :a)) (var i 0) (seq [y :in f :until (< 5 (++ i))] [y (fiber/status f)])))
+    (fn caller [x] (seq [y :in (coro (each z (coro (yield 1) (each w (coro (yield x) 3) (yield [w]))) (yield {:z z})))] y))
+    (fn caller [x] (def f (coro (yield 1) (yield 2) (yield 3) (yield 4))) (def out @[]) (each y f (array/push out y) (if (= y 2) (break))) (each y f (array/push out y)) [out (next f) (next f nil) (in f 0)])
+    (fn caller [x] (def out @[]) (for i 0 6 (def f (coro (yield i) (error x))) (array/push out (resume f) (try (resume f) ([e] [e])) (fiber/status f))) out)
+    (fn caller [x] (var s 0) (for i 0 20 (def f (coro (for k 0 i (yield (* 1.5 k))))) (each y f (+= s y))) s)
+    (fn caller [x] (def f (fiber/new (fn [] (def g (fiber/new (fn [] (+ 1 (signal 3 x))) :e)) (resume g)) :3)) [(resume f) (resume f 6) (fiber/status f)])
+    (fn caller [x] (def f (coro (yield 1))) [(resume f) (try (cancel f x) ([e] [e])) (fiber/status f)])
+    (fn caller [x] (def me (fiber/current)) (def f (coro (resume me))) (try (resume f) ([e] [e (fiber/status f)])))
+    (fn caller [x] (def f (fiber/new (fn [] (signal 2 x)) :2)) (resume f) (resume (fiber/new (fn [] (propagate [x] f)) :a)))
+    (fn caller [x] (try (string/replace-all "a" (fn [c] (yield x)) "xaya") ([e] (string/slice e -16))))
+    (fn caller [x] (string/replace-all "a" (fn [c] (string (length (seq [y :in (coro (yield 1) (yield 2))] y)) (try (error c) ([e] e)))) "xaya"))
+    (fn caller [x] (try (resume x) ([e] (type e))))
+    (fn caller [x] (def f (coro 1)) (resume f) (try (resume f) ([e] e)))])
+(each form switch-callers
+  (check-warm form [[1] [nil] ["text"] [[1 2]]] [1] [nil]))
+(let [[bytecode compiled] (pair (in switch-callers 0))]
+  (each f [bytecode compiled]
+    (assert (= [[7 1] 2 nil [7 5 nil 7] :dead] (f 7)) "values of a fiber")))
+(let [[bytecode compiled] (pair (in switch-callers 5))]
+  (each f [bytecode compiled]
+    (assert (deep= @[;(seq [i :range [0 5]] @[[:x :pending]])
+                     ;(seq [i :range [5 10]] @[[:x :pending] [5 (signal-name (+ i 4))] [6 :pending]])]
+                   (f :x)) "user signals in a loop")))
+
+# Signals from an instruction instead of a C function, with any number
+(for number 0 20
+  (def raise (asm ~{:arity 1 :slotcount 2 :bytecode @[(sig 1 0 ,number) (ret 1)]}))
+  (def actual (min number 13))
+  (each f (pair '(fn caller [raise]
+                   (def f (fiber/new (fn [] [:end (raise :value)]) :a))
+                   (def result [(resume f) (fiber/status f) (if (fiber/can-resume? f) (resume f 5))])
+                   (def g (fiber/new (fn [] (raise :value)) :a))
+                   (var i 0)
+                   [result (seq [x :in g :until (< 3 (++ i))] [x (fiber/status g)])]))
+    (each target [raise (codegen/compile (asm (disasm raise)))]
+      (def goes-on (or (= actual 2) (= actual 3) (> actual 8)))
+      (assert (deep= [[:value (signal-name actual) (if goes-on [:end 5])]
+                      (if goes-on @[[:value (signal-name actual)]] @[])]
+                     (f target))
+              (string/format "signal instruction with %d" number)))))
+
+# What janet_continue does for fibers that are not simply new or waiting for a value, and going
+# on with the same loop afterwards
+(each f (pair '(fn caller [x]
+                 (def f (fiber/new (fn [] (def g (fiber/new (fn [] (+ 1 (yield 2))) :e)) [:got (resume g)]) :y))
+                 (def nested [(resume f) (resume f 6) (fiber/status f)])
+                 (def g (coro (yield 1) (try (yield 2) ([e] (yield [:caught e]))) (yield 3) 4))
+                 (def canceled [(resume g) (resume g) (cancel g x) (resume g) (resume g) (fiber/status g)])
+                 (def callback (string/replace-all "a" (fn [c] (try (array/pop x) ([e] (string "<" (type e) ">")))) "a-a"))
+                 (def h (coro (yield 1) (def r (signal :yield 2)) (yield [r]) 3))
+                 (def native [(resume h) (resume h) (resume h 8) (resume h) (fiber/status h)])
+                 (def i (coro (def before (fiber/last-value (fiber/current))) (yield 7) [before (fiber/last-value (fiber/current))]))
+                 (resume i)
+                 (def last-values (resume i 6))
+                 (def failing (coro (yield 1) (error x)))
+                 (def values (try (seq [v :in failing] v) ([e] [:failed e])))
+                 (def masked (fiber/new (fn [] (yield 1) (error x)) :ye))
+                 [nested canceled callback native last-values values (seq [v :in masked] v) (fiber/status masked)]))
+  (repeat 3
+    (assert (deep= [[2 [:got 7] :dead] [1 2 [:caught 9] 3 4 :dead] "<string>-<string>" [1 2 [8] 3 :dead] [nil nil]
+                    [:failed 9] @[1] :error]
+                   (f 9)) "fibers in any state")))
+
+# A callback of a C function after a fiber that has run in a loop of its own. Going on with
+# the wrong fiber would end this form without running the rest of it.
+(var finished 0)
+(each f (pair '(fn caller [x]
+                 (def f (coro (yield 1) (try (yield 2) ([_] (yield 3)))))
+                 (def values [(resume f) (resume f) (cancel f x)])
+                 [values (string/replace "a" (fn [_] (try (array/pop x) ([_] "b"))) "a")]))
+  (assert (= [[1 2 3] "b"] (f 9)) "callback after cancel")
+  (++ finished))
+(assert (= 2 finished) "callback after cancel does not return")
+
+# Errors of C functions while others are running leave nothing behind
+(each f (pair '(fn caller [n]
+                 (var caught 0)
+                 (for i 0 n
+                   (try (string/replace "a" (fn [x] (array/pop i)) "a") ([_] (++ caught))))
+                 (def nested (coro (yield caught)))
+                 (resume nested)))
+  (assert (= 5000 (f 5000)) "many errors in callbacks"))
+
+# Many fibers inside of each other. The deepest one fails, which goes through all others.
+(each f (pair '(fn caller [n] (defn nest [k] (if (= k 0) :end (resume (fiber/new (fn [] (nest (- k 1))) :y)))) (nest n)))
+  (repeat 3
+    (assert (= :end (f 200)) "nested fibers")
+    (def [ok err] (protect (f 5000)))
+    (assert (and (not ok) (= err "C stack recursed too deeply")) "too many nested fibers")))
+
+# An error in the callback of a C function does not keep it from collecting garbage later
+(each f (pair '(fn caller [weak]
+                 (def f (fiber/new (fn [] (string/replace "a" (fn [x] (gccollect) (array/pop x)) "a")) :e))
+                 (def g (fiber/new (fn [] (resume f)) :e))
+                 (def r (resume g))
+                 ((fn [] (for i 0 100 (put weak i @[i])) nil))
+                 (gccollect)
+                 r))
+  (def weak (table/weak-values 1))
+  (assert (string? (f weak)) "error in a callback")
+  (assert (> 5 (length weak)) "garbage collection after an error in a callback"))
+
+# Breakpoints and single steps in a fiber that was running directly
+(let [[bytecode compiled] (pair '(fn caller [g] (def f (fiber/new (fn [] (yield 1) (yield (g)) 3) :yd)) [(resume f) (resume f) (fiber/status f) f]))
+      [target compiled-target] (pair '(fn stopped [] (def x 5) (+ x 1)))]
+  (each f [bytecode compiled]
+    (each g [target compiled-target]
+      (debug/fbreak g 0)
+      (def [a b status fib] (f g))
+      (assert (deep= [1 nil :debug] [a b status]) "breakpoint in a fiber")
+      (debug/unfbreak g 0)
+      (assert (= 6 (resume fib)) "after a breakpoint in a fiber")
+      (while (fiber/can-resume? fib) (debug/step fib))
+      (assert (= 3 (fiber/last-value fib)) "steps in a fiber")
+      (assert (deep= [1 6 :pending] (slice (f g) 0 3)) "without the breakpoint"))))
+
 # Types of values, and comparisons with keywords
 (def typed-values
   [nil true false 0 -7.5 math/nan (- math/nan) math/inf math/-inf "a" 'a :a :number :table [1] '[2] @[] {:a 1} @{} @"b"

@@ -203,6 +203,7 @@ void janet_buffer_format(
     Janet *argv);
 
 Janet janet_next_impl(Janet ds, Janet key, int is_interpreter);
+Janet janet_fiber_next_key(JanetSignal sig);
 
 JanetBinding janet_binding_from_entry(Janet entry);
 

@@ -687,4 +687,56 @@
         "binary path does not exist 2 - os/spawn")
 (assert (let [[ok _result] (protect (os/execute [dne-path] :px))] (not ok)) "binary path does not exist 2 - os/execute")
 
+# Waiting, cancellation and interrupts inside of fibers of a task
+(defn collect [n]
+  (seq [i :range [0 n]]
+    (var last nil)
+    (def f
+      (coro
+        (yield i)
+        (try (string/replace "a" (fn [x] (array/pop x)) "a") ([_] nil))
+        (each y (coro (yield i) (yield (try (do (ev/sleep 0) (error [i])) ([e] e))))
+          (set last y)
+          (when (tuple? y) (break)))
+        last))
+    [(resume f) (resume f)]))
+(assert (deep= (ev/gather (collect 10) (collect 20) (collect 30))
+               (array ;(map (fn [n] (seq [i :range [0 n]] [i [i]])) [10 20 30]))) "waiting in nested fibers")
+
+(def log @[])
+(def gate (ev/chan))
+(def waiting
+  (ev/spawn
+    (each x (coro
+              (yield 1)
+              (yield (try (ev/take gate) ([e] [:caught e]))))
+      (array/push log x)
+      (when (tuple? x) (break)))))
+(ev/sleep 0)
+(ev/cancel waiting "first")
+(ev/sleep 0)
+(assert (deep= @[1 [:caught "first"]] log) (string/format "cancel in a nested fiber: %q" log))
+
+# Only the event loop can resume a task
+(def task (ev/go (fiber/new (fn [] (yield 1) 2) :ye) nil (ev/chan 10)))
+(defn try-task [] (try (resume task) ([e] e)))
+(assert (= "cannot resume root fiber, use ev/go" (try-task)) "resume a new task")
+(ev/sleep 0)
+(assert (= :pending (fiber/status task)) "status of a task")
+(assert (= "cannot resume root fiber, use ev/go" (try-task)) "resume a suspended task")
+(each x task (assert false "loop over a suspended task"))
+(assert (= :pending (fiber/status task)) "a loop does not resume a task")
+(ev/cancel task "done")
+(ev/sleep 0)
+(assert (= :error (fiber/status task)) "finish a task")
+
+(defn endless [] (forever (each x (coro (for i 0 1000 (yield (try i ([_] 0))))) x)))
+(repeat 3
+  (def finished (ev/chan 1))
+  (def endless-task (ev/go (fiber/new endless :tp) nil finished))
+  (ev/deadline 0.01 endless-task endless-task true)
+  (def start (os/clock))
+  (while (and (fiber/can-resume? endless-task) (< (- (os/clock) start) 5)) (ev/sleep 0.005))
+  (assert (not (fiber/can-resume? endless-task)) "interrupt nested fibers"))
+
 (end-suite)

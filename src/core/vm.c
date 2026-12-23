@@ -83,11 +83,16 @@
 #define vm_return(sig, val) do { \
     janet_vm.return_reg[0] = (val); \
     vm_commit(); \
-    return (sig); \
+    vm_leave(sig); \
 } while (0)
 #define vm_return_no_restore(sig, val) do { \
     janet_vm.return_reg[0] = (val); \
-    return (sig); \
+    vm_leave(sig); \
+} while (0)
+/* Return from the loop unless another fiber can go on in it */
+#define vm_leave(sig) do { \
+    if (!can_switch || !vm_switch_back(sig)) return (sig); \
+    goto switched; \
 } while (0)
 
 /* Next instruction variations */
@@ -101,6 +106,7 @@
 #define vm_enter_compiled() do { \
     if (func->def->machine_code && func->def->machine_code->active) { \
         janet_codegen_run(fiber, pc); \
+        fiber = janet_vm.fiber; \
         vm_restore(); \
     } \
 } while (0)
@@ -542,6 +548,97 @@ static void vm_op_make(JanetFiber *fiber, uint32_t *pc) {
     fiber->stacktop = fiber->stackstart;
 }
 
+/* Pass the value that a new fiber is resumed with to its function */
+static void vm_pass_argument(JanetFiber *fiber, Janet in) {
+    if (janet_checktype(in, JANET_NIL)) return;
+    Janet *stack = fiber->data + fiber->frame;
+    JanetFunction *func = janet_stack_frame(stack)->func;
+    if (NULL == func) return;
+    if (func->def->arity > 0) {
+        stack[0] = in;
+    } else if (func->def->flags & JANET_FUNCDEF_FLAG_VARARG) {
+        stack[0] = janet_wrap_tuple(janet_tuple_n(&in, 1));
+    }
+}
+
+/*
+ * Fibers in the same loop
+ *
+ * Resuming a fiber usually does not need another call of janet_continue. Instead, the loop that
+ * runs the parent goes on with the child until there is a signal, and then with the parent. Such
+ * a child has fiber->parent set while it is running. All fibers of a loop share the state that
+ * janet_continue has saved for the first one, including where signals from C functions go to.
+ *
+ * This is only possible while no C function is running between both fibers, as it would have
+ * to return first. janet_vm.switch_stackn tells.
+ */
+
+/* Check if the running loop can go on with a fiber. Anything unusual is left to janet_continue. */
+static int vm_can_switch(const JanetFiber *child) {
+    JanetFiberStatus status = janet_fiber_status((JanetFiber *) child);
+#ifdef JANET_EV
+    if (child->ev_callback) return 0;
+#endif
+    return janet_vm.stackn == janet_vm.switch_stackn &&
+           janet_vm.stackn < JANET_RECURSION_GUARD &&
+           (status == JANET_STATUS_NEW || status == JANET_STATUS_PENDING) &&
+           NULL == child->child &&
+           !(child->gc.flags & JANET_FIBER_EV_GCFLAG_ROOT) &&
+           !(child->flags & (JANET_FIBER_RESUME_SIGNAL | JANET_FIBER_BREAKPOINT | JANET_FIBER_DID_LONGJUMP));
+}
+
+/* Make child the running fiber. The parent has to be at the instruction that receives the
+ * value of the child. The loop has to go on in the frame of janet_vm.fiber afterwards. */
+static void vm_switch(JanetFiber *parent, JanetFiber *child, Janet in) {
+    JanetStackFrame *frame = janet_fiber_frame(child);
+    if (janet_fiber_status(child) == JANET_STATUS_NEW) vm_pass_argument(child, in);
+    if (!(child->flags & JANET_FIBER_RESUME_NO_USEVAL)) {
+        uint32_t *pc = frame->pc;
+        child->data[child->frame + A] = in;
+    }
+    if (!(child->flags & JANET_FIBER_RESUME_NO_SKIP)) frame->pc++;
+    child->flags &= ~JANET_FIBER_FLAG_MASK;
+    child->last_value = janet_wrap_nil();
+    child->parent = parent;
+    parent->child = child;
+    janet_fiber_set_status(child, JANET_STATUS_ALIVE);
+    janet_vm.stackn++;
+    janet_vm.switch_stackn++;
+    janet_vm.fiber = child;
+#ifdef JANET_CODEGEN
+    if (frame->pc == frame->func->def->bytecode) vm_auto_compile(frame->func);
+#endif
+}
+
+/* Suspend or finish the running fiber with a signal, whose value is in janet_vm.return_reg. Makes
+ * the closest parent that handles the signal the running fiber, with the value stored and at its
+ * next instruction. If there is none in this loop, the signal is for the first fiber of the loop,
+ * which becomes the running one, and the result is 0. */
+static int vm_switch_back(JanetSignal sig) {
+    JanetFiber *child = janet_vm.fiber;
+    while (child->parent) {
+        JanetFiber *parent = child->parent;
+        Janet value = janet_vm.return_reg[0];
+        child->parent = NULL;
+        child->last_value = value;
+        janet_fiber_set_status(child, sig);
+        janet_vm.stackn--;
+        janet_vm.switch_stackn--;
+        janet_vm.fiber = parent;
+        if (sig == JANET_SIGNAL_OK || (child->flags & (1 << sig))) {
+            Janet *stack = parent->data + parent->frame;
+            uint32_t *pc = janet_stack_frame(stack)->pc;
+            stack[A] = (*pc & 0x7F) == JOP_NEXT ? janet_fiber_next_key(sig) : value;
+            janet_stack_frame(stack)->pc = pc + 1;
+            parent->child = NULL;
+            maybe_collect();
+            return 1;
+        }
+        child = parent;
+    }
+    return 0;
+}
+
 /* Interpreter main loop */
 static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
 
@@ -807,6 +904,7 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
 #endif
 
     /* Interpreter state */
+    const int can_switch = janet_vm.stackn == janet_vm.switch_stackn;
     register Janet *stack;
     register uint32_t *pc;
     register JanetFunction *func;
@@ -863,6 +961,12 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
     /* Main interpreter loop. Semantically is a switch on
      * (*pc & 0xFF) inside of an infinite loop. */
     VM_START();
+
+switched:
+    fiber = janet_vm.fiber;
+    vm_restore();
+    vm_enter_compiled();
+    vm_next();
 
     VM_DEFAULT();
     fiber->flags |= JANET_FIBER_BREAKPOINT | JANET_FIBER_RESUME_NO_USEVAL | JANET_FIBER_RESUME_NO_SKIP;
@@ -1085,6 +1189,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
             vm_pcnext();
         } else {
             vm_commit();
+            if (can_switch && janet_checktype(ds, JANET_FIBER) && vm_can_switch(janet_unwrap_fiber(ds))) {
+                vm_switch(fiber, janet_unwrap_fiber(ds), janet_wrap_nil());
+                goto switched;
+            }
             Janet temp = janet_next_impl(ds, key, 1);
             vm_restore();
             stack[A] = temp;
@@ -1287,6 +1395,11 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         if (janet_check_can_resume(child, &retreg, 0)) {
             vm_commit();
             janet_panicv(retreg);
+        }
+        if (can_switch && vm_can_switch(child)) {
+            vm_commit();
+            vm_switch(fiber, child, stack[C]);
+            goto switched;
         }
         fiber->child = child;
         JanetSignal sig = janet_continue_no_check(child, stack[C], &retreg);
@@ -1671,6 +1784,51 @@ void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc) {
     return janet_codegen_continue(fiber);
 }
 
+void *janet_vm_op_enter_fiber(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    int is_next = (*pc & 0x7F) == JOP_NEXT;
+    if ((is_next || !vm_op_must_suspend()) && janet_checktype(stack[B], JANET_FIBER)) {
+        JanetFiber *child = janet_unwrap_fiber(stack[B]);
+        if (vm_can_switch(child)) {
+            vm_commit();
+            vm_switch(fiber, child, is_next ? janet_wrap_nil() : stack[C]);
+            return janet_codegen_continue(child);
+        }
+    }
+    if (!is_next) return vm_op_interpret(fiber, pc);
+    op_next(fiber, pc);
+    janet_fiber_frame(fiber)->pc = pc + 1;
+    return janet_codegen_continue(fiber);
+}
+
+void *janet_vm_op_leave_fiber(JanetFiber *fiber, uint32_t *pc) {
+    Janet *stack = fiber->data + fiber->frame;
+    JanetSignal sig = JANET_SIGNAL_OK;
+    Janet value = janet_wrap_nil();
+    switch (*pc & 0x7F) {
+        case JOP_SIGNAL:
+            sig = C > JANET_SIGNAL_USER9 ? JANET_SIGNAL_USER9 : (JanetSignal)(C);
+            value = stack[B];
+            break;
+        case JOP_ERROR:
+            sig = JANET_SIGNAL_ERROR;
+            value = stack[D];
+            break;
+        case JOP_RETURN:
+            value = stack[D];
+            break;
+    }
+    /* Only the interpreter can leave the loop */
+    if (NULL == fiber->parent || janet_vm.stackn != janet_vm.switch_stackn ||
+            (sig != JANET_SIGNAL_OK && !(fiber->flags & (1 << sig))))
+        return vm_op_interpret(fiber, pc);
+    vm_commit();
+    janet_vm.return_reg[0] = value;
+    if (sig == JANET_SIGNAL_OK && (*pc & 0x7F) != JOP_SIGNAL) janet_fiber_popframe(fiber);
+    vm_switch_back(sig);
+    return janet_codegen_continue(janet_vm.fiber);
+}
+
 #endif
 
 /*
@@ -1869,6 +2027,15 @@ void janet_try_init(JanetTryState *state) {
     janet_vm.coerce_error = 0;
 }
 
+static void vm_restore_scratch(const JanetTryState *state) {
+    /* scratch count = min(scratch capacity, old count) */
+    if (janet_vm.string_scratch.capacity < state->scratch_count) {
+        janet_vm.string_scratch.count = janet_vm.string_scratch.capacity;
+    } else {
+        janet_vm.string_scratch.count = state->scratch_count;
+    }
+}
+
 void janet_restore(JanetTryState *state) {
     janet_vm.stackn = state->stackn;
     janet_vm.gc_suspend = state->gc_handle;
@@ -1876,12 +2043,7 @@ void janet_restore(JanetTryState *state) {
     janet_vm.signal_buf = state->vm_jmp_buf;
     janet_vm.return_reg = state->vm_return_reg;
     janet_vm.coerce_error = state->coerce_error;
-    /* scratch count = min(scratch capacity, old count) */
-    if (janet_vm.string_scratch.capacity < state->scratch_count) {
-        janet_vm.string_scratch.count = janet_vm.string_scratch.capacity;
-    } else {
-        janet_vm.string_scratch.count = state->scratch_count;
-    }
+    vm_restore_scratch(state);
 }
 
 static JanetSignal janet_continue_no_check(JanetFiber *fiber, Janet in, Janet *out) {
@@ -1910,40 +2072,11 @@ static JanetSignal janet_continue_no_check(JanetFiber *fiber, Janet in, Janet *o
             fiber->last_value = child->last_value;
             return sig;
         }
-        /* Check if we need any special handling for certain opcodes */
-        switch (instr & 0x7F) {
-            default:
-                break;
-            case JOP_NEXT: {
-                if (sig == JANET_SIGNAL_OK ||
-                        sig == JANET_SIGNAL_ERROR ||
-                        sig == JANET_SIGNAL_USER0 ||
-                        sig == JANET_SIGNAL_USER1 ||
-                        sig == JANET_SIGNAL_USER2 ||
-                        sig == JANET_SIGNAL_USER3 ||
-                        sig == JANET_SIGNAL_USER4) {
-                    in = janet_wrap_nil();
-                } else {
-                    in = janet_wrap_integer(0);
-                }
-                break;
-            }
-        }
+        if ((instr & 0x7F) == JOP_NEXT) in = janet_fiber_next_key(sig);
         fiber->child = NULL;
     }
 
-    /* Handle new fibers being resumed with a non-nil value */
-    if (old_status == JANET_STATUS_NEW && !janet_checktype(in, JANET_NIL)) {
-        Janet *stack = fiber->data + fiber->frame;
-        JanetFunction *func = janet_stack_frame(stack)->func;
-        if (func) {
-            if (func->def->arity > 0) {
-                stack[0] = in;
-            } else if (func->def->flags & JANET_FUNCDEF_FLAG_VARARG) {
-                stack[0] = janet_wrap_tuple(janet_tuple_n(&in, 1));
-            }
-        }
-    }
+    if (old_status == JANET_STATUS_NEW) vm_pass_argument(fiber, in);
 
     /* If this is a nested continue (root_fiber already set), root the fiber
      * so it survives GC. janet_collect only marks root_fiber and its children,
@@ -1957,14 +2090,28 @@ static JanetSignal janet_continue_no_check(JanetFiber *fiber, Janet in, Janet *o
 
     /* Save global state */
     JanetTryState tstate;
+    const int switch_stackn = janet_vm.switch_stackn;
     JanetSignal sig = janet_try(&tstate);
     if (!sig) {
         /* Normal setup */
         if (janet_vm.root_fiber == NULL) janet_vm.root_fiber = fiber;
         janet_vm.fiber = fiber;
         janet_fiber_set_status(fiber, JANET_STATUS_ALIVE);
+        janet_vm.switch_stackn = janet_vm.stackn;
         sig = run_vm(fiber, in);
+    } else if (janet_vm.fiber != fiber) {
+        /* A C function has raised this in another fiber of the loop, which may go on with one
+         * of its parents. The C functions that were running are gone. */
+        janet_vm.stackn = janet_vm.switch_stackn;
+        janet_vm.gc_suspend = tstate.gc_handle;
+        janet_vm.coerce_error = 0;
+        vm_restore_scratch(&tstate);
+        if (vm_switch_back(sig)) {
+            janet_vm.fiber->flags |= JANET_FIBER_RESUME_NO_USEVAL | JANET_FIBER_RESUME_NO_SKIP;
+            sig = run_vm(janet_vm.fiber, janet_wrap_nil());
+        }
     }
+    janet_vm.switch_stackn = switch_stackn;
 
     /* Restore */
     if (janet_vm.root_fiber == fiber) janet_vm.root_fiber = NULL;
@@ -2129,6 +2276,7 @@ int janet_init(void) {
     janet_vm.fiber = NULL;
     janet_vm.root_fiber = NULL;
     janet_vm.stackn = 0;
+    janet_vm.switch_stackn = 0;
 
 #ifdef JANET_EV
     janet_ev_init();

@@ -118,6 +118,9 @@ extern const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT];
 void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */
+/* These can change the running fiber as well */
+void *janet_vm_op_enter_fiber(JanetFiber *fiber, uint32_t *pc); /* resume, or next of a fiber */
+void *janet_vm_op_leave_fiber(JanetFiber *fiber, uint32_t *pc); /* signal, error, or return from its first frame */
 
 /* Functions of one argument that take only a few machine instructions. All of them
  * take a number, except for those from JANET_INTRINSIC_TYPE on. The type and not take

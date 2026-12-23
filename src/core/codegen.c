@@ -93,7 +93,7 @@ typedef enum {
 } Reg;
 
 /* Registers with a fixed role in compiled code. All of them are callee saved,
- * and only CG_STACK ever changes. */
+ * and only CG_STACK changes, except that CG_FIBER does when another fiber goes on. */
 #define CG_STACK RBX /* fiber->data + fiber->frame */
 #define CG_FIBER R12
 #define CG_VM R13    /* &janet_vm */
@@ -2706,6 +2706,24 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case CG_NATIVE:
             cg_jump_slow(c, CC_ALWAYS, pc);
             break;
+        case JOP_RESUME:
+            cg_load_slot(c, RAX, CG_IB(instr));
+            cg_load_slot(c, R8, CG_IC(instr));
+            cg_load_pc(c, RSI, pc);
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_enter_fiber));
+            break;
+        case JOP_SIGNAL:
+            cg_load_slot(c, RAX, CG_IB(instr));
+            cg_mov_imm64(c, RDX, CG_IC(instr) > JANET_SIGNAL_USER9 ? JANET_SIGNAL_USER9 : CG_IC(instr));
+            cg_load_pc(c, RSI, pc);
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_leave_fiber));
+            break;
+        case JOP_ERROR:
+            cg_load_slot(c, RAX, CG_ID(instr));
+            cg_mov_imm64(c, RDX, JANET_SIGNAL_ERROR);
+            cg_load_pc(c, RSI, pc);
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_leave_fiber));
+            break;
         case CG_INTRINSIC:
             cg_intrinsic(c, pc);
             break;
@@ -2726,7 +2744,7 @@ static void cg_compile_instruction(Codegen *c, int32_t pc) {
         case JOP_RETURN_NIL:
             cg_op_rm(c, 0xF6, 0, CG_STACK, CG_FRAME(flags)); /* test byte, imm */
             cg_emit1(c, JANET_STACKFRAME_ENTRANCE);
-            cg_jump_to(c, CC_NE, TO_INTERPRETER, pc);
+            cg_jump_slow(c, CC_NE, pc);
             if (CG_OPCODE(instr) == JOP_RETURN) cg_load_slot(c, RAX, CG_ID(instr));
             else cg_mov_imm64(c, RAX, janet_wrap_nil().u64);
             cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_return));
@@ -2946,12 +2964,23 @@ static uint8_t *cg_map_code(const Codegen *c, size_t *mapped_size) {
 typedef void (*EnterStub)(JanetFiber *fiber, const void *address, JanetVM *vm, const JanetVMOp *ops);
 
 /* Call an out of line instruction with the fiber and rsi, and continue at the
- * address that it returns. */
+ * address that it returns, which can be in another fiber. */
 static void cg_stub_transfer(Codegen *c, void *(*fn)(JanetFiber *, uint32_t *)) {
     cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
     cg_mov_imm64(c, RAX, (uint64_t)(uintptr_t) fn);
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_CALL, RAX);
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, CG_FIBER, CG_VM, CG_FIELD(JanetVM, fiber));
     cg_reload_stack(c);
+    cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
+}
+
+/* Continue at the instruction in rcx. Clobbers rax. */
+static void cg_continue(Codegen *c, Reg mc, Reg def) {
+    /* Bytecode and the offset table both have 4 bytes per instruction */
+    cg_op_rm(c, CG_W | CG_SUB_LOAD, RCX, def, CG_FIELD(JanetFuncDef, bytecode));
+    cg_op_rx(c, CG_W | CG_LEA, RCX, mc, RCX, 0);
+    cg_op_rm(c, CG_MOV_LOAD, RAX, RCX, CG_FIELD(JanetMachineCode, offsets));
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, mc, CG_FIELD(JanetMachineCode, code));
     cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
 }
 
@@ -2973,13 +3002,7 @@ static void cg_finish_call(Codegen *c, SlowJumps *interpret, int collect) {
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, CG_STACK, CG_FRAME(func));
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RDX, RDX, CG_FIELD(JanetFunction, def));
     cg_load_machine_code(c, interpret, R8, RDX);
-
-    /* Bytecode and the offset table both have 4 bytes per instruction */
-    cg_op_rm(c, CG_W | CG_SUB_LOAD, RCX, RDX, CG_FIELD(JanetFuncDef, bytecode));
-    cg_op_rx(c, CG_W | CG_LEA, RCX, R8, RCX, 0);
-    cg_op_rm(c, CG_MOV_LOAD, RAX, RCX, CG_FIELD(JanetMachineCode, offsets));
-    cg_op_rm(c, CG_W | CG_ADD_LOAD, RAX, R8, CG_FIELD(JanetMachineCode, code));
-    cg_op_rr(c, CG_GROUP5, CG_GROUP5_JMP, RAX);
+    cg_continue(c, R8, RDX);
 }
 
 /* Run an operator from the core library on two numbers without a call, which
@@ -3042,18 +3065,171 @@ static void cg_call_operator(Codegen *c, SlowJumps *slow, SlowJumps *interpret) 
     cg_finish_call(c, interpret, 0);
 }
 
-/* Return the value in rax from the current frame, which is not an entrance frame. This
- * includes janet_fiber_popframe. */
-static void cg_return(Codegen *c, SlowJumps *interpret, int collect) {
+/* The same as janet_fiber_popframe. Does not change rax. */
+static void cg_pop_frame(Codegen *c) {
     cg_detach_env(c);
     cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, frame));
     cg_op_rm(c, CG_MOVSXD_LOAD, RDX, CG_STACK, CG_FRAME(prevframe));
     cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stackstart));
     cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, stacktop));
     cg_op_rm(c, CG_MOV_STORE, RDX, CG_FIBER, CG_FIELD(JanetFiber, frame));
+}
+
+/* Return the value in rax from the current frame, which is not an entrance frame */
+static void cg_return(Codegen *c, SlowJumps *interpret, int collect) {
+    cg_pop_frame(c);
     cg_reload_stack(c);
     cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_STACK, CG_FRAME(pc));
     cg_finish_call(c, interpret, collect);
+}
+
+/* Use C code unless the running loop can go on with another fiber. Clobbers rcx. */
+static void cg_check_switch(Codegen *c, SlowJumps *use_c) {
+    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, stackn));
+    cg_op_rm(c, CG_CMP_LOAD, RCX, CG_VM, CG_FIELD(JanetVM, switch_stackn));
+    cg_slow_if(c, use_c, CC_NE);
+}
+
+/* Go on with the fiber in rax for the instruction at rsi, which passes the value in r8. This
+ * includes vm_can_switch and vm_switch. */
+static void cg_stub_enter_fiber(Codegen *c) {
+    const int32_t pending = JANET_STATUS_PENDING << JANET_FIBER_STATUS_OFFSET;
+    const int32_t created = JANET_STATUS_NEW << JANET_FIBER_STATUS_OFFSET |
+                            JANET_FIBER_RESUME_NO_USEVAL | JANET_FIBER_RESUME_NO_SKIP;
+    const int32_t changed = JANET_FIBER_STATUS_MASK | JANET_FIBER_RESUME_SIGNAL | JANET_FIBER_FLAG_MASK;
+    const Reg child = RAX, value = R8, flags = RDX, state = R11, stack = R9, def = RDI, mc = R10;
+    SlowJumps use_c = { {0}, 0 };
+
+    cg_split_pointer(c, child, RCX);
+    cg_cmp_imm(c, RCX, CG_TAG(JANET_FIBER));
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_cmp_mem_imm(c, CG_VM, CG_FIELD(JanetVM, auto_suspend), 0);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_check_switch(c, &use_c);
+    cg_cmp_imm(c, RCX, JANET_RECURSION_GUARD);
+    cg_slow_if(c, &use_c, CC_GE);
+    cg_op_rm(c, CG_TEST_IMM, 0, child, CG_FIELD(JanetFiber, gc.flags));
+    cg_emit4(c, JANET_FIBER_EV_GCFLAG_ROOT);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_op_rm(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_CMP, child, CG_FIELD(JanetFiber, child));
+    cg_emit1(c, 0);
+    cg_slow_if(c, &use_c, CC_NE);
+#ifdef JANET_EV
+    cg_op_rm(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_CMP, child, CG_FIELD(JanetFiber, ev_callback));
+    cg_emit1(c, 0);
+    cg_slow_if(c, &use_c, CC_NE);
+#endif
+    cg_op_rm(c, CG_MOV_LOAD, flags, child, CG_FIELD(JanetFiber, flags));
+    cg_op_rr(c, CG_MOV_STORE, flags, state);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, state);
+    cg_emit4(c, changed);
+    cg_cmp_imm(c, state, pending);
+    size_t can_enter = cg_jump_start(c, CC_E);
+    cg_cmp_imm(c, state, created);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_mov_imm64(c, RCX, janet_wrap_nil().u64);
+    cg_op_rr(c, CG_W | CG_CMP, RCX, value);
+    cg_slow_if(c, &use_c, CC_NE);
+    cg_jump_here(c, can_enter);
+    cg_op_rm(c, CG_MOVSXD_LOAD, stack, child, CG_FIELD(JanetFiber, frame));
+    cg_shift_imm(c, CG_W, CG_SHIFT_SHL, stack, 3);
+    cg_op_rm(c, CG_W | CG_ADD_LOAD, stack, child, CG_FIELD(JanetFiber, data));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, def, stack, CG_FRAME(func));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, def, def, CG_FIELD(JanetFunction, def));
+    cg_load_machine_code(c, &use_c, mc, def);
+
+    /* From here on there is no way back */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, stack, CG_FRAME(pc));
+    cg_cmp_imm(c, state, pending);
+    size_t is_new = cg_jump_start(c, CC_NE);
+    cg_op_rm(c, CG_MOVZX_LOAD8, state, RCX, 1); /* A */
+    cg_op_rx(c, CG_W | CG_MOV_STORE, value, stack, state, 3);
+    cg_op_rm(c, CG_W | CG_LEA, RCX, RCX, sizeof(uint32_t));
+    cg_jump_here(c, is_new);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, flags);
+    cg_emit4(c, ~changed);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_OR, flags);
+    cg_emit4(c, JANET_STATUS_ALIVE << JANET_FIBER_STATUS_OFFSET);
+    cg_op_rm(c, CG_MOV_STORE, flags, child, CG_FIELD(JanetFiber, flags));
+    cg_mov_imm64(c, state, janet_wrap_nil().u64);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, state, child, CG_FIELD(JanetFiber, last_value));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, RSI, CG_STACK, CG_FRAME(pc));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, CG_FIBER, child, CG_FIELD(JanetFiber, parent));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, child, CG_FIBER, CG_FIELD(JanetFiber, child));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, child, CG_VM, CG_FIELD(JanetVM, fiber));
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, stackn));
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_INC, CG_VM, CG_FIELD(JanetVM, switch_stackn));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, child, CG_FIBER);
+    cg_op_rr(c, CG_W | CG_MOV_STORE, stack, CG_STACK);
+    cg_continue(c, mc, def);
+
+    cg_slow_here(c, &use_c);
+    cg_stub_transfer(c, janet_vm_op_enter_fiber);
+}
+
+/* Go on with the parent of the running fiber, which receives the value in rax. The
+ * instruction at rsi either raises the signal in edx, or returns from the first frame of
+ * the fiber. This includes vm_switch_back if the parent handles the signal. */
+static void cg_stub_leave_fiber(Codegen *c, int is_return) {
+    const Reg value = RAX, sig = RDX, parent = RDI, temp = R8;
+    SlowJumps use_c = { {0}, 0 };
+    SlowJumps interpret = { {0}, 0 };
+    SlowJumps has_value = { {0}, 0 };
+
+    cg_op_rm(c, CG_W | CG_ALU_IMM8, CG_ALU_IMM_CMP, CG_FIBER, CG_FIELD(JanetFiber, parent));
+    cg_emit1(c, 0);
+    cg_slow_if(c, &use_c, CC_E);
+    cg_check_switch(c, &use_c);
+    if (is_return) {
+        cg_pop_frame(c);
+        cg_mov_imm64(c, sig, JANET_SIGNAL_OK);
+    } else {
+        cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, flags));
+        cg_op_rr(c, CG_BT, sig, RCX);
+        cg_slow_if(c, &use_c, CC_AE);
+        cg_op_rm(c, CG_W | CG_MOV_STORE, RSI, CG_STACK, CG_FRAME(pc));
+    }
+    cg_op_rm(c, CG_W | CG_MOV_STORE, value, CG_FIBER, CG_FIELD(JanetFiber, last_value));
+    cg_op_rm(c, CG_MOV_LOAD, RCX, CG_FIBER, CG_FIELD(JanetFiber, flags));
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, RCX);
+    cg_emit4(c, ~JANET_FIBER_STATUS_MASK);
+    cg_op_rr(c, CG_MOV_STORE, sig, temp);
+    cg_shift_imm(c, 0, CG_SHIFT_SHL, temp, JANET_FIBER_STATUS_OFFSET);
+    cg_op_rr(c, CG_OR, temp, RCX);
+    cg_op_rm(c, CG_MOV_STORE, RCX, CG_FIBER, CG_FIELD(JanetFiber, flags));
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, parent, CG_FIBER, CG_FIELD(JanetFiber, parent));
+    cg_mov_imm64(c, temp, 0);
+    cg_op_rm(c, CG_W | CG_MOV_STORE, temp, CG_FIBER, CG_FIELD(JanetFiber, parent));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, temp, parent, CG_FIELD(JanetFiber, child));
+    cg_op_rm(c, CG_W | CG_MOV_STORE, parent, CG_VM, CG_FIELD(JanetVM, fiber));
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_DEC, CG_VM, CG_FIELD(JanetVM, stackn));
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_DEC, CG_VM, CG_FIELD(JanetVM, switch_stackn));
+    cg_op_rr(c, CG_W | CG_MOV_STORE, parent, CG_FIBER);
+    cg_reload_stack(c);
+
+    /* Same as janet_fiber_next_key */
+    cg_op_rm(c, CG_W | CG_MOV_LOAD, RCX, CG_STACK, CG_FRAME(pc));
+    cg_op_rm(c, CG_MOVZX_LOAD8, temp, RCX, 0);
+    cg_op_rr(c, CG_ALU_IMM, CG_ALU_IMM_AND, temp);
+    cg_emit4(c, 0x7F);
+    cg_cmp_imm(c, temp, JOP_NEXT);
+    cg_slow_if(c, &has_value, CC_NE);
+    cg_mov_imm64(c, value, janet_wrap_nil().u64);
+    if (!is_return) {
+        cg_cmp_imm(c, sig, JANET_SIGNAL_ERROR);
+        cg_slow_if(c, &has_value, CC_BE);
+        cg_op_rm(c, CG_LEA, temp, sig, -JANET_SIGNAL_USER0);
+        cg_cmp_imm(c, temp, JANET_SIGNAL_USER4 - JANET_SIGNAL_USER0);
+        cg_slow_if(c, &has_value, CC_BE);
+        cg_mov_imm64(c, value, janet_wrap_integer(0).u64);
+    }
+    cg_slow_here(c, &has_value);
+    cg_finish_call(c, &interpret, 1);
+
+    cg_slow_here(c, &interpret);
+    cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_exit));
+    cg_slow_here(c, &use_c);
+    cg_stub_transfer(c, janet_vm_op_leave_fiber);
 }
 
 /* Call a C function, get a value from a data structure that is called with a key, or
@@ -4692,6 +4868,12 @@ static int cg_ensure_stubs(void) {
     cg_stub_find(&c, FIND_PUT);
     size_t find_next_offset = c.count;
     cg_stub_find(&c, FIND_NEXT);
+    size_t enter_fiber_offset = c.count;
+    cg_stub_enter_fiber(&c);
+    size_t leave_fiber_offset = c.count;
+    cg_stub_leave_fiber(&c, 0);
+    size_t finish_fiber_offset = c.count;
+    cg_stub_leave_fiber(&c, 1);
     size_t length_offset = c.count;
     cg_stub_length(&c);
     size_t compare_offset = c.count;
@@ -4729,6 +4911,9 @@ static int cg_ensure_stubs(void) {
     janet_vm.codegen_grow_table = code + grow_table_offset;
     janet_vm.codegen_find_put = code + find_put_offset;
     janet_vm.codegen_find_next = code + find_next_offset;
+    janet_vm.codegen_enter_fiber = code + enter_fiber_offset;
+    janet_vm.codegen_leave_fiber = code + leave_fiber_offset;
+    janet_vm.codegen_finish_fiber = code + finish_fiber_offset;
     janet_vm.codegen_length = code + length_offset;
     janet_vm.codegen_compare = code + compare_offset;
     janet_vm.codegen_tuple = code + tuple_offset;
@@ -5071,6 +5256,12 @@ static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
         cg_call_native(c, pc, target);
     } else if (CG_OPCODE(instr) == CG_COLLECT) {
         cg_call_c(c, (uintptr_t) janet_collect);
+    } else if (CG_OPCODE(instr) == JOP_RETURN || CG_OPCODE(instr) == JOP_RETURN_NIL) {
+        if (CG_OPCODE(instr) == JOP_RETURN) cg_load_slot(c, RAX, CG_ID(instr));
+        else cg_mov_imm64(c, RAX, janet_wrap_nil().u64);
+        cg_load_pc(c, RSI, pc);
+        cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_finish_fiber));
+        return;
     } else if (CG_OPCODE(instr) == CG_INTRINSIC) {
         /* The type of an abstract value. This cannot fail, and needs no frame. */
         cg_mov_imm64(c, RDI, 1);
@@ -5091,8 +5282,18 @@ static void cg_compile_slow(Codegen *c, int32_t pc, Target target) {
             has_value = cg_jump_start(c, CC_ALWAYS);
             cg_jump_here(c, use_c);
         }
-        cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
         cg_load_pc(c, RSI, pc);
+        if (CG_OPCODE(instr) == JOP_NEXT) {
+            cg_load_slot(c, RAX, CG_IB(instr));
+            cg_op_rr(c, CG_W | CG_MOV_STORE, RAX, RCX);
+            cg_shift_imm(c, CG_W, CG_SHIFT_SHR, RCX, 47);
+            cg_cmp_imm(c, RCX, CG_TAG(JANET_FIBER));
+            size_t not_fiber = cg_jump_start(c, CC_NE);
+            cg_mov_imm64(c, R8, janet_wrap_nil().u64);
+            cg_op_rm(c, CG_GROUP5, CG_GROUP5_JMP, CG_VM, CG_FIELD(JanetVM, codegen_enter_fiber));
+            cg_jump_here(c, not_fiber);
+        }
+        cg_op_rr(c, CG_W | CG_MOV_STORE, CG_FIBER, RDI);
         cg_op_rm(c, CG_GROUP5, CG_GROUP5_CALL, CG_OPS, CG_SLOT(CG_OPCODE(instr)));
         cg_reload_stack(c);
         if (cc != CC_ALWAYS) cg_jump_here(c, has_value);
@@ -5156,9 +5357,11 @@ static void cg_compile_body(Codegen *c) {
     }
 
     for (int32_t pc = 0; pc < length; pc++) {
-        /* Also continue in specialized code after calls and the interpreter */
+        /* Also continue in specialized code after calls, other fibers and the interpreter */
+        uint32_t previous = pc > 0 ? CG_OPCODE(c->def->bytecode[pc - 1]) : JOP_NOOP;
         int from_outside = pc > 0 && cg_in_loop(c, pc) && !cg_is_inlined(c, pc - 1) &&
-                           (CG_OPCODE(c->def->bytecode[pc - 1]) == JOP_CALL ||
+                           (previous == JOP_CALL || previous == JOP_RESUME ||
+                            previous == JOP_SIGNAL || previous == JOP_NEXT ||
                             (c->needed[pc - 1] & (1 << TO_INTERPRETER)));
         if (from_outside || (c->needed[pc] & (1 << TO_LOOP_GUARD))) cg_compile_guard(c, pc);
     }
