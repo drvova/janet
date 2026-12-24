@@ -162,6 +162,13 @@ enum {
     JANET_KNOWN_COUNT
 };
 
+/* Where machine code goes on after a call */
+#define JANET_RETURN_ADDRESSES 256
+typedef struct {
+    const uint32_t *pc; /* of the call, or NULL */
+    const void *address;
+} JanetReturnAddress;
+
 struct JanetVM {
     /* Place for user data */
     void *user;
@@ -280,8 +287,13 @@ struct JanetVM {
     int codegen_depth; /* Number of functions being compiled */
     void *codegen_stubs;
     size_t codegen_stubs_size;
-    void *codegen_exit;
+    void *codegen_exit; /* The fields from here on have a short encoding */
+    Janet codegen_booleans[2]; /* false and true */
+    void *codegen_return_address; /* of the last call */
+    uint64_t codegen_deactivations; /* How often the debugger made the interpreter run a function */
+    int codegen_far; /* If machine code got mapped too far away from the stubs for direct jumps */
     void *codegen_call;
+    void *codegen_remainder;
     void *codegen_return;
     void *codegen_tailcall;
     void *codegen_detach;
@@ -308,6 +320,7 @@ struct JanetVM {
     void *codegen_array;
     void *codegen_hash;
     void *codegen_sample;
+    JanetReturnAddress codegen_returns[JANET_RETURN_ADDRESSES];
 
     /* Random number generator */
     JanetRNG rng;

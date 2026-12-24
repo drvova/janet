@@ -104,7 +104,7 @@
 /* Continue in machine code if the current function has some */
 #ifdef JANET_CODEGEN
 #define vm_enter_compiled() do { \
-    if (func->def->machine_code && func->def->machine_code->active) { \
+    if (func->def->machine_entry) { \
         janet_codegen_run(fiber, pc); \
         fiber = janet_vm.fiber; \
         vm_restore(); \
@@ -978,7 +978,7 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
     /* A function with a breakpoint has no active machine code, so
      * JANET_FIBER_BREAKPOINT needs no special care here. */
     if (pc == func->def->bytecode) vm_auto_compile(func);
-    if (func->def->machine_code && func->def->machine_code->active) {
+    if (func->def->machine_entry) {
         fiber->flags &= ~JANET_FIBER_FLAG_MASK;
         vm_enter_compiled();
     }
@@ -1909,9 +1909,12 @@ JanetSignal janet_step(JanetFiber *fiber, Janet in, Janet *out) {
     }
 
     /* Breakpoints only work in the interpreter */
-    JanetMachineCode *code = janet_fiber_frame(fiber)->func ? janet_fiber_frame(fiber)->func->def->machine_code : NULL;
-    int code_active = code && code->active;
-    if (code_active) code->active = 0;
+    JanetFunction *func = janet_fiber_frame(fiber)->func;
+    int code_active = func && func->def->machine_entry;
+    if (code_active) {
+        janet_codegen_set_active(func->def, 0);
+        janet_gcroot(janet_wrap_function(func)); /* It can return during the step */
+    }
 
     /* Go */
     JanetSignal signal = janet_continue(fiber, in, out);
@@ -1919,7 +1922,10 @@ JanetSignal janet_step(JanetFiber *fiber, Janet in, Janet *out) {
     /* Restore */
     if (nexta) *nexta = olda;
     if (nextb) *nextb = oldb;
-    if (code_active) code->active = 1;
+    if (code_active) {
+        janet_codegen_set_active(func->def, 1);
+        janet_gcunroot(janet_wrap_function(func));
+    }
 
     return signal;
 }
@@ -2261,6 +2267,8 @@ int janet_init(void) {
     janet_vm.codegen_auto = 0;
     janet_vm.codegen_depth = 0;
     janet_vm.codegen_stubs = NULL;
+    janet_vm.codegen_deactivations = 0;
+    janet_vm.codegen_far = 0;
 
     /* Initialize registry */
     janet_vm.registry = NULL;

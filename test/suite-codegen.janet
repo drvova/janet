@@ -2936,10 +2936,10 @@
       (def weak (table/weak-values 1))
       ((fn [] (put weak 1 @[1 2 3])))
       ((fn [& xs] (length xs)) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
-      (def steps (f weak 100000))
+      (def steps (f weak 200000))
       (gcsetinterval before)
       steps))
-  (assert (< 100 (results 0) 100000) "garbage was collected")
+  (assert (< 100 (results 0) 200000) "garbage was collected")
   # What surrounds the loop allocates less when it is compiled as well
   (assert (< (math/abs (- ;results)) (* 0.02 (results 0))) (string/format "%n collected after %n" form results)))
 
@@ -2987,5 +2987,178 @@
   (assert (deep= @["a" "b"] (sort (collect-each identity {:x "a" :y "b"}))) "struct")
   (assert (deep= @[104 105] (collect-each identity "hi")) "string")
   (assert (deep= @[1 2] (collect-each identity (coro (yield 1) (yield 2)))) "fiber"))
+
+# Calls remember where to go on after them. Everything that can happen until then has to be noticed.
+(def after-call-forms
+  '[(fn caller [f x n] (var s 0) (for i 0 n (+= s (f x i))) [s (f x n)])
+    (fn caller [f x n] (def a (f x 1)) (def b (f x 2)) (def c (f x a)) [a b c n])
+    (fn caller [f x n] (if (= n 0) (f x 0) (+ (f x n) (caller f x (- n 1)) (f x 1))))])
+(defn- other-stack [x i]
+  (+ (resume (coro (+ (yield 1) x i))) (length (string x i))))
+(defn- raises [x i]
+  (def [ok err] (protect (if (odd? i) (error i) (+ x i))))
+  (if ok err (* 3 err)))
+(defn- collects [x i]
+  (def kept [x i])
+  (gccollect)
+  (+ ;kept))
+(defn- deep [x i]
+  (defn down [n] (if (= n 0) x (+ 1 (down (- n 1)))))
+  (down (* 50 (+ 1 (mod i 4)))))
+(defn- evaluates [x i]
+  # The functions are garbage soon, and later ones can be at the same addresses
+  (def f (codegen/compile (eval ~(fn [g y] (+ ,i (g y))))))
+  (when (= 0 (mod i 5)) (gccollect))
+  (f (codegen/compile (eval ~(fn [y] (* y ,(+ i 1))))) x))
+(each form after-call-forms
+  (def [expected actual] (pair form))
+  (each callee [+ * - / < = other-stack raises collects deep evaluates (fn [& xs] (length xs))
+                (fn [x &opt i] (default i 5) (- x i)) (fn [x &named k] x) math/pow max @{3 {0 1}}]
+    (each f (if (function? callee) [callee (codegen/compile (asm (disasm callee)))] [callee])
+      (def outcomes
+        (seq [caller :in [expected actual]]
+          (protect (caller f 3 12))))
+      (def [a b] outcomes)
+      (assert (= (a 0) (b 0)) (string/format "%n calls %n" form callee))
+      (when (a 0) (assert (deep= (a 1) (b 1)) (string/format "%n calls %n: %n %n" form callee ;outcomes)))))
+  # Functions that get a breakpoint while they wait for a call
+  (loop [pc :range [0 (length ((disasm expected) :bytecode))]
+         compile :in [identity codegen/compile]]
+    (def results
+      (seq [caller :in [(eval form) (codegen/compile (eval form))]]
+        (var calls 0)
+        (defn callee [x i]
+          (when (= 3 (++ calls)) (debug/fbreak caller pc))
+          (+ x i))
+        (compile callee)
+        (def fib (fiber/new (fn [] (def result (caller callee 3 4)) result) :yed))
+        (def signals @[])
+        (while (fiber/can-resume? fib)
+          (def result (resume fib))
+          (array/push signals (fiber/status fib))
+          (when (= :dead (fiber/status fib)) (array/push signals result)))
+        (debug/unfbreak caller pc)
+        signals))
+    (assert (deep= ;results) (string/format "breakpoint in %n at %d: %n" form pc results))))
+
+# The caller is compiled again while calls wait to return to it
+(let [caller (codegen/compile (eval '(fn caller [f n] (if (= n 0) 0 (+ (f n) (caller f (- n 1)) (f 1))))))
+      small (codegen/compile (fn small [x] (* 2 x)))]
+  (codegen/auto true)
+  (repeat 40 (assert (= 10300 (caller small 100)) "compiled again"))
+  (codegen/auto false))
+
+# Loops that are written as tail calls
+(each [form & calls]
+  '[[(fn f [i acc] (if (= i 0) acc (f (- i 1) (+ acc i)))) [0 0] [1 5] [1000 0]]
+    [(fn f [i a b c d] (if (= i 0) [a b c d] (f (- i 1) b c d a))) [0 1 2 3 4] [7 1 2 3 4]]
+    [(fn f [i a] (if (= i 0) a (f (- i 1) (string a i)))) [30 ""]]
+    [(fn f [i fs] (if (= i 0) (map |($) fs) (do (var k i) (f (- i 1) [;fs (fn [] (++ k))])))) [5 []]]
+    [(fn f [] (if (< 20 (length (dyn :seen))) (length (dyn :seen)) (do (array/push (dyn :seen) 1) (f)))) []]
+    [(fn f [i &opt acc] (default acc 7) (if (= i 0) acc (if (= i 5) (f (- i 1)) (f (- i 1) (+ acc i))))) [9] [9 1]]
+    [(fn f [i & xs] (if (= i 0) xs (f (- i 1) i ;xs))) [5] [5 1 2]]
+    [(fn f [i a] (if (= i 0) a (f (- i 1)))) [0 3] [4 3]]
+    [(fn f [i a] (def g (if (= i 3) (fn [x y] [:other x y]) f)) (if (= i 0) a (g (- i 1) [a]))) [2 1] [6 1]]
+    [(fn f [i a] (var x nil) (var y nil) (if (= i 2) (set x a)) (if (= i 1) (set y a))
+       (if (= i 0) [x y a] (f (- i 1) [x y]))) [4 1]]]
+  (def functions (pair form))
+  (each arguments calls
+    (def [a b] (seq [f :in functions] (setdyn :seen @[]) (protect (f ;arguments))))
+    (assert (= (a 0) (b 0)) (string/format "%n with %n" form arguments))
+    (if (a 0)
+      (assert (deep= (a 1) (b 1)) (string/format "%n with %n: %n %n" form arguments a b))
+      (assert (= (mask-addresses (string (a 1))) (mask-addresses (string (b 1)))) "same error"))))
+(let [f (codegen/compile (eval '(fn f [i g] (if (= i 50) (debug/fbreak g 0)) (if (= i 0) :done (f (- i 1) g)))))
+      fib (fiber/new (fn [] (def result (f 100 f)) result) :yed)]
+  (resume fib)
+  (assert (= :debug (fiber/status fib)) "breakpoint in a loop of tail calls")
+  (debug/unfbreak f 0)
+  (assert (= :done (resume fib)) "goes on after the breakpoint"))
+(let [f (codegen/compile (eval '(fn f [i t] (def x (+ t i)) (if (= x 0) :done (f (- x 1) t)))))
+      adder @{:+ (fn [t i] (if (= i 50) (debug/fbreak f 0)) i)}
+      fib (fiber/new (fn [] (def result (f 100 adder)) result) :yed)]
+  (resume fib)
+  (assert (= :debug (fiber/status fib)) "breakpoint set by a method in a loop of tail calls")
+  (assert (= 49 (get-in (debug/stack fib) [0 :slots 0])) "at the next call")
+  (debug/unfbreak f 0)
+  (assert (= :done (resume fib)) "goes on after the method"))
+# A function that returns during a step, after which nothing else keeps it
+(let [holder @[(codegen/compile (eval '(fn [x] (debug) (def y (tuple x x)) (length y))))]
+      go (fn [] ((array/pop holder) 1))
+      fib (fiber/new (fn [] (def n (go)) (repeat 3 (gccollect) (array/new-filled 100 n)) n) :yed)]
+  (resume fib)
+  (while (fiber/can-resume? fib) (debug/step fib))
+  (assert (= [:dead 2] [(fiber/status fib) (fiber/last-value fib)]) "step out of a function"))
+# C functions that set a breakpoint in their caller
+(each form
+  '[(fn caller [f g pc] (f g pc) (def x (f g pc)) [x pc])
+    (fn caller [f g pc] (var n 0) (for i 0 3 (f g pc) (++ n)) n)]
+  (loop [pc :range [0 (length ((disasm (eval form)) :bytecode))]]
+    (def results
+      (seq [caller :in (pair form)]
+        (def fib (fiber/new (fn [] (def result (caller debug/fbreak caller pc)) result) :yed))
+        (resume fib)
+        (def status (fiber/status fib))
+        (def at (if (= :debug status) (get-in (debug/stack fib) [0 :pc])))
+        (debug/unfbreak caller pc)
+        [status at]))
+    (assert (deep= ;results) (string/format "%n sets a breakpoint at %d: %n" form pc results))))
+(let [f (codegen/compile (eval '(fn f [i a] (if (= i 0) a (f (- i 1) [a])))))
+      out @""]
+  (trace f)
+  (with-dyns [:err out] (f 5 1))
+  (untrace f)
+  (assert (= 6 (length (string/find-all "trace" out))) "trace of tail calls"))
+# The closest instruction that sets the callee does not always run, and slots start as nil
+(let [other (fn [& xs] [:other ;xs])
+      sources [{:arity 2 :min-arity 2 :max-arity 2 :slotcount 5 :constants [other]
+                :bytecode '[(ldc 2 0) (eqim 3 0 3) (jmpif 3 2) (lds 2) (eqim 3 0 0) (jmpif 3 4) (addim 4 0 -1) (push2 4 1) (tcall 2) (ret 1)]}
+               {:arity 1 :min-arity 1 :max-arity 1 :slotcount 6
+                :bytecode '[(lds 1) (eqim 2 0 0) (jmpif 2 7) (ldt 3) (ldt 4) (ldt 5) (addim 0 0 -1) (push 0)
+                            (tcall 1) (push3 3 4 5) (mktup 2) (ret 2)]}]]
+  (each source sources
+    (def [f g] [(asm source) (codegen/compile (asm source))])
+    (each arguments [[5 1] [2 1] [0 1]]
+      (def arguments (tuple/slice arguments 0 (source :arity)))
+      (assert (deep= (f ;arguments) (g ;arguments))
+              (string/format "%n with %n: %n %n" source arguments (f ;arguments) (g ;arguments))))))
+(let [f (codegen/compile (eval '(fn f [i weak] (string i "garbage") (if (= i 0) (length weak) (f (- i 1) weak)))))
+      weak (table/weak-values 1)
+      before (gcinterval)]
+  (gcsetinterval 100000)
+  ((fn [] (put weak 1 @[1 2 3])))
+  ((fn [& xs] (length xs)) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+  (assert (= 0 (f 100000 weak)) "garbage of tail calls")
+  (gcsetinterval before))
+
+# Remainders with every kind of operand, in loops and outside of them
+(def numbers [0 -0 1 -1 2 7 -7 7.5 -7.5 1e9 -1e9 0x7FFFFFFF -0x80000000 4294967296 1e15 1e300 math/inf (- math/inf) math/nan])
+(defn- bits [x] (if (number? x) [(string x) (if (= x 0) (/ 1 x))] x))
+(each divisor [0 1 -1 2 -2 3 7 10 97 0.5 -2.5 65536 0x7FFFFFFF -0x80000000 1e10]
+  (each form [~(fn [x] (% x ,divisor)) ~(fn [x] (% ,divisor x)) ~(fn [x] (def y ,divisor) (% x y))
+              ~(fn [x] (var r nil) (for i 0 2 (set r (% x ,divisor))) r)
+              ~(fn [x] (var r 0) (for i 0 9 (set r (+ (* 10 r) (% i ,divisor)))) (% r x))]
+    (def [f g] (pair form))
+    (each x numbers
+      (assert (deep= (bits (f x)) (bits (g x))) (string/format "%n of %n: %n %n" form x (f x) (g x))))))
+
+# Comparisons with constants, whose bits can differ although they are equal
+(each constant [0 -0 1 -1 0.5 math/nan 1e300 :a "a" nil true false]
+  (each form [~(fn [x] (= x ,constant)) ~(fn [x] (not= x ,constant)) ~(fn [x] (if (= x ,constant) 1 2))
+              ~(fn [x] (if (not= ,constant x) 1 2))]
+    (def [f g] (pair form))
+    (each x [;numbers :a "a" (string/slice "xa" 1) nil true false @"" [] 'a]
+      (assert (= (f x) (g x)) (string/format "%n of %n" form x)))))
+
+# Any number of arguments, some of which are only known to be there at runtime
+(each form
+  '[(fn [f a b c] [(f) (f a) (f a b) (f a b c) (f a b c a) (f a b c a b) (f a b c a b c) (f a b c a b c a)])
+    (fn [f a b c] [(f ;[]) (f ;[a]) (f a ;[b c]) (f ;[a b] c) (f a ;[b] c ;[] b a) (f a b c ;[a b] a b c)])
+    (fn [f a b c] (f a (f b c) (f a (f b) c (f)) b (if a (f c b) (f c)) c (f a b c a)))]
+  (def [f g] (pair form))
+  (each arguments [[1 2 3] [nil false true] [:a "b" [3]]]
+    (each callee [tuple (fn [& xs] xs) (codegen/compile (fn [& xs] xs))
+                  (codegen/compile (fn [&opt a b c d e f g h] [a b c d e f g h]))]
+      (assert (deep= (f callee ;arguments) (g callee ;arguments)) (string/format "%n with %n" form arguments)))))
 
 (end-suite)

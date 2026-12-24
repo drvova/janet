@@ -28,6 +28,9 @@ All notable changes to this project will be documented in this file.
 - Make `try`, `defer` and loops over generators cheaper. Run `fiber/status` in machine code, and use
   the stacks of dead fibers again.
 - Make calls of data structures such as `(row i)` about as fast as `(in row i)` in machine code.
+- Return from functions to an address that calls leave in a small cache, and jump to shared machine code
+  directly, which makes programs with many different functions faster. Loops that are written as tail
+  calls of the same function are about 20% faster.
 - Run `array/push` in machine code.
 - Compile `get-in` with a literal path, such as `(get-in x [:a 0])`, to a lookup for each key.
 - Speed up common number formats of `string/format`, such as `%d`, `%5x` and `%.2f`.
