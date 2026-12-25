@@ -43,6 +43,7 @@
 (testmarsh -5000 "marshal small integers (-5000)")
 (testmarsh 10000 "marshal large integers (10000)")
 (testmarsh -10000 "marshal large integers (-10000)")
+(assert (= math/-inf (/ 1 (unmarshal (marshal (* -1 0))))) "marshal negative zero")
 (testmarsh 1.0 "marshal double")
 (testmarsh "doctordolittle" "marshal string")
 (testmarsh :chickenshwarma "marshal symbol")

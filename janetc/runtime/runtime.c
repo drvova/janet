@@ -26,6 +26,23 @@
 #include "core/util.h"
 #include <stdio.h>
 
+int32_t janetc_length_of_other(Janet ds) {
+    switch (janet_type(ds)) {
+        default:
+            return -1;
+        case JANET_STRING:
+        case JANET_SYMBOL:
+        case JANET_KEYWORD:
+            return janet_string_length(janet_unwrap_string(ds));
+        case JANET_BUFFER:
+            return janet_unwrap_buffer(ds)->count;
+        case JANET_STRUCT:
+            return janet_struct_length(janet_unwrap_struct(ds));
+        case JANET_TABLE:
+            return janet_unwrap_table(ds)->count;
+    }
+}
+
 static void attach(JanetFuncDef **defs, int32_t def_count, const JanetNativeCode *functions, int32_t function_count) {
     if (def_count != function_count) {
         fprintf(stderr, "janetc: expected %d functions, got %d\n", function_count, def_count);

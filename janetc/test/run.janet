@@ -54,6 +54,7 @@
 
 (defer (when (os/stat executable) (os/rm executable))
   (compare-program "numbers")
+  (compare-program "variables")
   (compare-program "calls" ["a" "b c" "\xC3\xA9"])
   (compare-program "fibers")
   (compare-program "data")

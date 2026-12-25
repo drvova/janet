@@ -24,7 +24,7 @@ the C code for the core library, which `make janetc` uses.
 1. `runtime/frontend.c` runs the top level with Janet itself, which expands all macros. It writes
    an image of `main`, and the bytecode of every function in the image.
 2. `src/` is the compiler proper. `dump.ml` reads the bytecode, `bytecode.ml` decodes it to an
-   OCaml type, `numbers.ml` finds the slots that always hold numbers, and `emit.ml` writes a C
+   OCaml type, `numbers.ml` finds the slots that certainly hold numbers, and `emit.ml` writes a C
    function for each Janet function.
 3. The C compiler makes an executable from that, `runtime/runtime.c`, the core library in C, and
    `libjanet.a`.
@@ -35,6 +35,10 @@ interpreter still runs the instructions that switch fibers or raise errors, and 
 functions with a breakpoint. Stack traces, the garbage collector, tail calls and fibers do not
 know the difference. `JanetNativeCode` in `janet.h` is the interface.
 
+Numbers are the exception: they stay in C variables, and go to the stack frame when something else
+can look at it. A function with a loop can get two versions. The first assumes that operands of
+arithmetic are numbers, and goes on in the second, general one when one of them is not.
+
 The output is C without anything specific to a processor, unlike the `-g` flag of Janet, which
 only makes x86-64 code. That flag makes faster code because it sees how a program behaves.
 
@@ -43,6 +47,7 @@ only makes x86-64 code. That flag makes faster code because it sees how a progra
 - Functions created while the program runs, by `eval`, `compile` or `unmarshal`, are
   interpreted. So are functions in threads other than the main one.
 - Native modules cannot be linked into the executable yet.
+- A debugger can see an old number in a slot whose value is not needed any more.
 - The sign of NaN, which only shows in its text, can differ from the interpreter.
 
 ## Tests

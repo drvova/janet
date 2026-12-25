@@ -40,14 +40,41 @@
 
 #define JANETC_IS_NUMBER(x) janet_checktype((x), JANET_NUMBER)
 
+/* The value of a C variable for a number, where otherwise a Janet value would be needed */
+#define JANETC_NUMBER(x) ((double) (x))
+
+/* A label before any statement, which not every version of the code uses */
+#ifdef __GNUC__
+#define JANETC_LABEL __attribute__((unused));
+#else
+#define JANETC_LABEL ;
+#endif
+
+/* For the common cases, which are short. A call would move the numbers in all C variables out of
+ * the registers, and the C compiler does not see how often each of the cases happens. */
+#ifdef __GNUC__
+#define JANETC_INLINE static inline __attribute__((always_inline))
+#else
+#define JANETC_INLINE static inline
+#endif
+
+/* For conditions that nearly always hold, to keep the code for the other case out of the way */
+#ifdef __GNUC__
+#define JANETC_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define JANETC_LIKELY(x) (x)
+#endif
+
 /* The start of each function */
 #define JANETC_BEGIN \
     uint32_t *const code = func->def->bytecode; \
     Janet *stack = fiber->data + fiber->frame; \
     Janet *upvalue; \
     int truth; \
+    int32_t length; \
     (void) upvalue; \
     (void) truth; \
+    (void) length; \
     (void) stack;
 
 /* Leave the instruction at an offset to the interpreter */
@@ -171,34 +198,19 @@ static inline int janetc_leave(JanetFiber *fiber, Janet value) {
     stack = fiber->data + fiber->frame; \
 } while (0)
 
-#define JANETC_TAILCALL(at, callee) do { \
-    if (janetc_replace(fiber, callee)) JANETC_CONTINUE_FRAME(); \
-    return janet_vm_native_tailcall(fiber, code + (at)); \
-} while (0)
-
-#define JANETC_RETURN(at, value) do { \
-    if (janetc_leave(fiber, value)) JANETC_CONTINUE_FRAME(); \
-    return janet_vm_native_return(fiber, code + (at), value); \
-} while (0)
-
-/* Before a jump backwards. The interpreter suspends the fiber. */
-#define JANETC_LOOP(at) do { \
-    if (JANETC_MUST_SUSPEND()) JANETC_INTERPRET(at); \
-} while (0)
-
 /* Point upvalue to a variable of an enclosing function. The interpreter handles the errors, and
  * environments of which it is not known yet whether they are still on a stack. */
-#define JANETC_UPVALUE(at, env_index, index) do { \
+#define JANETC_UPVALUE(env_index, index, interpret) do { \
     JanetFuncEnv *env; \
     if (func->def->environments_length <= (env_index) || \
             (env = func->envs[env_index])->length <= (index) || env->offset < 0) \
-        JANETC_INTERPRET(at); \
+        interpret \
     upvalue = (env->offset ? env->as.fiber->data + env->offset : env->as.values) + (index); \
-} while (0)
+} while (0);
 
 /* The remainder of natural numbers does not need the C library, which is slow. The others can
  * have a result of -0. */
-static inline double janetc_remainder(double x, double y) {
+JANETC_INLINE double janetc_remainder(double x, double y) {
     if (x >= 0 && x <= INT32_MAX && y >= 1 && y <= INT32_MAX) {
         int32_t a = (int32_t) x, b = (int32_t) y;
         if (a == x && b == y) return a % b;
@@ -214,32 +226,33 @@ static inline double janetc_modulo(double x, double y) {
     return y == 0 ? x : x - y * floor(x / y);
 }
 
-/* The operands are numbers here, but can be out of range, which is an error */
-#define JANETC_BITOP(type, in_range, dst, x, y, expression, slow) do { \
+/* The operands are numbers here, but can be out of range, which is an error. Wrap makes the
+ * result fit dst, a slot or a C variable. */
+#define JANETC_BITOP(type, in_range, dst, x, y, expression, slow, wrap) do { \
     double left = (x), right = (y); \
     if (in_range(left) && janet_checkintrange(right)) { \
         type a = (type) left; \
         int32_t b = (int32_t) right; \
-        dst = janet_wrap_number((type) (expression)); \
+        dst = wrap((type) (expression)); \
     } else { \
         slow \
     } \
 } while (0);
-#define JANETC_BAND(dst, x, y, slow) \
-    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a & b, slow)
-#define JANETC_BOR(dst, x, y, slow) \
-    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a | b, slow)
-#define JANETC_BXOR(dst, x, y, slow) \
-    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a ^ b, slow)
+#define JANETC_BAND(dst, x, y, slow, wrap) \
+    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a & b, slow, wrap)
+#define JANETC_BOR(dst, x, y, slow, wrap) \
+    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a | b, slow, wrap)
+#define JANETC_BXOR(dst, x, y, slow, wrap) \
+    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a ^ b, slow, wrap)
 /* Processors use the lowest bits of the distance, but in C it has to be in range */
-#define JANETC_SHIFT_LEFT(dst, x, y, slow) \
-    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, (uint32_t) a << (b & 31), slow)
-#define JANETC_SHIFT_RIGHT(dst, x, y, slow) \
-    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a >> (b & 31), slow)
-#define JANETC_SHIFT_RIGHT_UNSIGNED(dst, x, y, slow) \
-    JANETC_BITOP(uint32_t, janet_checkuintrange, dst, x, y, a >> (b & 31), slow)
+#define JANETC_SHIFT_LEFT(dst, x, y, slow, wrap) \
+    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, (uint32_t) a << (b & 31), slow, wrap)
+#define JANETC_SHIFT_RIGHT(dst, x, y, slow, wrap) \
+    JANETC_BITOP(int32_t, janet_checkintrange, dst, x, y, a >> (b & 31), slow, wrap)
+#define JANETC_SHIFT_RIGHT_UNSIGNED(dst, x, y, slow, wrap) \
+    JANETC_BITOP(uint32_t, janet_checkuintrange, dst, x, y, a >> (b & 31), slow, wrap)
 
-static inline int janetc_equals(Janet x, Janet y) {
+JANETC_INLINE int janetc_equals(Janet x, Janet y) {
     if (JANETC_IS_NUMBER(x) && JANETC_IS_NUMBER(y))
         return janet_unwrap_number(x) == janet_unwrap_number(y);
     return janet_equals(x, y);
@@ -248,15 +261,17 @@ static inline int janetc_equals(Janet x, Janet y) {
 /* The functions below handle the common cases of an instruction, or return 0 */
 
 /* Resolve key to an index into a sequence of len elements */
-static inline int janetc_index(Janet key, int32_t len, int32_t *index) {
-    if (!JANETC_IS_NUMBER(key)) return 0;
-    double d = janet_unwrap_number(key);
-    if (!(d >= 0 && d < (double) len)) return 0;
-    *index = (int32_t) d;
-    return (double) *index == d;
+JANETC_INLINE int janetc_index_at(double key, int32_t len, int32_t *index) {
+    if (!(key >= 0 && key < (double) len)) return 0;
+    *index = (int32_t) key;
+    return (double) *index == key;
 }
 
-static inline int janetc_view(Janet ds, const Janet **data, int32_t *len) {
+JANETC_INLINE int janetc_index(Janet key, int32_t len, int32_t *index) {
+    return JANETC_IS_NUMBER(key) && janetc_index_at(janet_unwrap_number(key), len, index);
+}
+
+JANETC_INLINE int janetc_view(Janet ds, const Janet **data, int32_t *len) {
     if (janet_checktype(ds, JANET_ARRAY)) {
         *data = janet_unwrap_array(ds)->data;
         *len = janet_unwrap_array(ds)->count;
@@ -289,7 +304,19 @@ static inline int janetc_get(Janet ds, Janet key, Janet *out) {
     return 0;
 }
 
-static inline int janetc_get_index(Janet ds, int32_t index, Janet *out) {
+/* With a number as the key */
+JANETC_INLINE int janetc_get_at(Janet ds, double key, Janet *out) {
+    const Janet *data;
+    int32_t len, index;
+    if (janetc_view(ds, &data, &len)) {
+        if (!janetc_index_at(key, len, &index)) return 0;
+        *out = data[index];
+        return 1;
+    }
+    return janetc_get(ds, janet_wrap_number(key), out);
+}
+
+JANETC_INLINE int janetc_get_index(Janet ds, int32_t index, Janet *out) {
     const Janet *data;
     int32_t len;
     if (!janetc_view(ds, &data, &len)) return 0;
@@ -310,7 +337,16 @@ static inline int janetc_put(Janet ds, Janet key, Janet value) {
     return 1;
 }
 
-static inline int janetc_put_index(Janet ds, int32_t index, Janet value) {
+JANETC_INLINE int janetc_put_at(Janet ds, double key, Janet value) {
+    int32_t index;
+    if (!janet_checktype(ds, JANET_ARRAY)) return janetc_put(ds, janet_wrap_number(key), value);
+    JanetArray *array = janet_unwrap_array(ds);
+    if (!janetc_index_at(key, array->count, &index)) return 0;
+    array->data[index] = value;
+    return 1;
+}
+
+JANETC_INLINE int janetc_put_index(Janet ds, int32_t index, Janet value) {
     if (!janet_checktype(ds, JANET_ARRAY)) return 0;
     JanetArray *array = janet_unwrap_array(ds);
     if (index >= array->count) return 0;
@@ -328,12 +364,13 @@ static inline int janetc_next(Janet ds, Janet key, Janet *out) {
     return 1;
 }
 
-static inline int janetc_length(Janet ds, Janet *out) {
+/* The length of the types built into Janet, or -1 */
+int32_t janetc_length_of_other(Janet ds);
+
+JANETC_INLINE int32_t janetc_length(Janet ds) {
     const Janet *data;
     int32_t len;
-    if (!janetc_view(ds, &data, &len)) return 0;
-    *out = janet_wrap_integer(len);
-    return 1;
+    return janetc_view(ds, &data, &len) ? len : janetc_length_of_other(ds);
 }
 
 /* Run a compiled program, whose main function is in the image. The functions are in the order

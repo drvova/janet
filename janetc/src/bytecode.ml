@@ -39,10 +39,10 @@ type instruction =
   | Put_index of slot * int * slot  (** data structure, index, value *)
   | Next of slot * slot * slot
   | Length of slot * slot
-  | Out_of_line of slot option  (** Run by janet_vm_ops, with the slot it writes *)
+  | Out_of_line of { dst : slot option; reads : slot list }  (** Run by janet_vm_ops *)
   | Creates_closure of slot
-  | Interpreted of slot  (** Run by the interpreter, which writes the slot upon return *)
-  | Raise  (** Run by the interpreter, never goes on *)
+  | Interpreted of { dst : slot; reads : slot list }  (** Run by the interpreter *)
+  | Raise of slot  (** Run by the interpreter, never goes on *)
 
 (* In the order of enum JanetOpCode. The generated C checks that the numbers agree. *)
 let opcode_names =
@@ -79,7 +79,7 @@ let decode ~pc word =
   let c' = Slot c in
   match opcode word with
   | "NOOP" -> Noop
-  | "ERROR" -> Raise
+  | "ERROR" -> Raise a
   | "TYPECHECK" -> Typecheck (a, e)
   | "RETURN" -> Return (Some d)
   | "RETURN_NIL" -> Return None
@@ -121,7 +121,7 @@ let decode ~pc word =
   | "EQUALS_IMMEDIATE" -> Compare (Equal, a, b, cs)
   | "NOT_EQUALS" -> Compare (Not_equal, a, b, c')
   | "NOT_EQUALS_IMMEDIATE" -> Compare (Not_equal, a, b, cs)
-  | "COMPARE" -> Out_of_line (Some a)
+  | "COMPARE" -> Out_of_line { dst = Some a; reads = [ b; c ] }
   | "LOAD_NIL" -> Load_nil d
   | "LOAD_TRUE" -> Load_boolean (d, true)
   | "LOAD_FALSE" -> Load_boolean (d, false)
@@ -134,10 +134,11 @@ let decode ~pc word =
   | "PUSH" -> Push [ d ]
   | "PUSH_2" -> Push [ a; e ]
   | "PUSH_3" -> Push [ a; b; c ]
-  | "PUSH_ARRAY" -> Out_of_line None
+  | "PUSH_ARRAY" -> Out_of_line { dst = None; reads = [ d ] }
   | "CALL" -> Call { dst = a; callee = e }
   | "TAILCALL" -> Tailcall d
-  | "RESUME" | "SIGNAL" | "PROPAGATE" | "CANCEL" -> Interpreted a
+  | "RESUME" | "PROPAGATE" | "CANCEL" -> Interpreted { dst = a; reads = [ b; c ] }
+  | "SIGNAL" -> Interpreted { dst = a; reads = [ b ] }
   | "IN" -> Lookup (In, a, b, c)
   | "GET" -> Lookup (Get, a, b, c)
   | "PUT" -> Put (a, b, c)
@@ -147,14 +148,14 @@ let decode ~pc word =
   | "NEXT" -> Next (a, b, c)
   | "MAKE_ARRAY" | "MAKE_BUFFER" | "MAKE_STRING" | "MAKE_STRUCT" | "MAKE_TABLE" | "MAKE_TUPLE"
   | "MAKE_BRACKET_TUPLE" ->
-      Out_of_line (Some d)
+      Out_of_line { dst = Some d; reads = [] }
   | name -> failwith ("no translation for instruction " ^ name)
 
 (* Where control can go from the instruction at pc *)
 let successors ~pc = function
   | Jump target -> [ target ]
   | Branch (_, _, target) -> [ pc + 1; target ]
-  | Return _ | Tailcall _ | Raise -> []
+  | Return _ | Tailcall _ | Raise _ -> []
   | _ -> [ pc + 1 ]
 
 type constant = Number of float | Other

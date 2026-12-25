@@ -509,7 +509,8 @@ static void marshal_one(MarshalState *st, Janet x, int flags) {
             return;
         case JANET_NUMBER: {
             double xval = janet_unwrap_number(x);
-            if (janet_checkintrange(xval)) {
+            /* An integer cannot be -0 */
+            if (janet_checkintrange(xval) && !(xval == 0 && signbit(xval))) {
                 pushint(st, (int32_t) xval);
                 return;
             }
