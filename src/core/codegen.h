@@ -89,6 +89,23 @@ JanetFuncDef *janet_codegen_next_target(const JanetFuncDef *def, int32_t *positi
 /* Release per VM state */
 void janet_codegen_deinit(void);
 
+/* Out of line instructions, implemented in vm.c next to the interpreter. Indexed by opcode,
+ * and NULL for instructions that only the interpreter implements. The functions run one
+ * instruction to completion. */
+typedef void (*JanetVMOp)(JanetFiber *fiber, uint32_t *pc);
+extern const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT];
+
+/* Calls and returns for functions from janetc, also in vm.c. The first two are what a
+ * JanetNativeCode returns. */
+typedef enum {
+    JANET_NATIVE_INTERPRET, /* The interpreter has to run the instruction */
+    JANET_NATIVE_SWITCH, /* Go on with the current frame, which has changed */
+    JANET_NATIVE_NEXT /* Done, go on with the next instruction */
+} JanetNativeResult;
+JanetNativeResult janet_vm_native_call(JanetFiber *fiber, uint32_t *pc);
+JanetNativeResult janet_vm_native_tailcall(JanetFiber *fiber, uint32_t *pc); /* Never next */
+JanetNativeResult janet_vm_native_return(JanetFiber *fiber, uint32_t *pc, Janet value); /* Never next */
+
 #ifdef JANET_CODEGEN
 
 /* Run compiled code for the current frame of the fiber, starting at pc. Upon
@@ -105,15 +122,8 @@ void janet_codegen_used(JanetFuncDef *def);
  * code or by leaving to the interpreter. */
 void *janet_codegen_continue(JanetFiber *fiber);
 
-/* Out of line instructions, implemented in vm.c next to the interpreter.
- *
- * janet_vm_ops is indexed by opcode, and is NULL for instructions that only the
- * interpreter implements. The functions run one instruction to completion.
- *
- * The other functions change the current frame, and return the address at which
- * to continue. */
-typedef void (*JanetVMOp)(JanetFiber *fiber, uint32_t *pc);
-extern const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT];
+/* These are implemented in vm.c as well. They change the current frame, and return the
+ * address at which to continue. */
 void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc);
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc); /* only collects garbage */

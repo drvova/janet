@@ -292,6 +292,48 @@ calltest: $(JANET_TARGET) $(TEST_SCRIPTS) $(EXAMPLE_SCRIPTS)
 	for f in test/suite*.janet; do $(CALLGRIND_COMMAND) ./$(JANET_TARGET) "$$f" || exit; done
 	for f in examples/*.janet; do $(CALLGRIND_COMMAND) ./$(JANET_TARGET) -k "$$f"; done
 
+##################
+##### janetc #####
+##################
+
+# The ahead of time compiler, see janetc/README.md. Needs OCaml and dune.
+
+JANETC_FLAGS=-Isrc -Ijanetc/runtime
+JANETC_HEADERS=janetc/runtime/janetc.h $(JANET_HEADERS) $(JANET_LOCAL_HEADERS)
+JANETC_FILES=build/janetc build/janetc-frontend build/libjanetc.a
+
+janetc: $(JANETC_FILES)
+
+build/janetc: janetc/dune-project $(wildcard janetc/src/*) $(JANET_STATIC_LIBRARY)
+	dune build --profile release --root janetc --build-dir '$(CURDIR)/build/janetc-dune' src/janetc.exe
+	rm -f $@
+	cp build/janetc-dune/default/src/janetc.exe $@
+
+build/janetc-frontend: janetc/runtime/frontend.c $(JANETC_HEADERS) $(JANET_STATIC_LIBRARY)
+	$(HOSTCC) $(BUILD_CFLAGS) $(JANETC_FLAGS) $(LDFLAGS) -rdynamic -o $@ $< $(JANET_STATIC_LIBRARY) $(CLIBS)
+
+build/janetc-core.c: build/janetc build/janetc-frontend
+	build/janetc --core -o $@
+
+build/janetc-core.o: build/janetc-core.c $(JANETC_HEADERS)
+	$(HOSTCC) $(BUILD_CFLAGS) $(JANETC_FLAGS) -o $@ -c $<
+
+build/janetc-runtime.o: janetc/runtime/runtime.c $(JANETC_HEADERS)
+	$(HOSTCC) $(BUILD_CFLAGS) $(JANETC_FLAGS) -o $@ -c $<
+
+build/libjanetc.a: build/janetc-runtime.o build/janetc-core.o
+	rm -f $@
+	$(HOSTAR) rcs $@ $^
+
+# The janet command with a core library from janetc, to run the test suites with it
+build/janet-native: janetc/test/native_shell.c build/shell.o build/libjanetc.a $(JANET_STATIC_LIBRARY)
+	$(HOSTCC) $(BUILD_CFLAGS) $(JANETC_FLAGS) $(LDFLAGS) -rdynamic -Wl,--wrap=janet_core_env -o $@ \
+		$< build/shell.o build/libjanetc.a $(JANET_STATIC_LIBRARY) $(CLIBS)
+
+test-janetc: $(JANET_TARGET) $(JANETC_FILES) build/janet-native
+	./$(JANET_TARGET) janetc/test/run.janet
+	for f in test/suite*.janet; do $(RUN) ./build/janet-native "$$f" || exit; done
+
 ########################
 ##### Distribution #####
 ########################
@@ -431,6 +473,8 @@ help:
 	@echo '   make repl       Start a REPL from a built Janet'
 	@echo
 	@echo '   make test       Test a built Janet'
+	@echo '   make janetc     Build the ahead of time compiler, which needs OCaml and dune'
+	@echo '   make test-janetc Test the ahead of time compiler'
 	@echo '   make valgrind   Assess Janet with Valgrind'
 	@echo '   make callgrind  Assess Janet with Valgrind, using Callgrind'
 	@echo '   make valtest    Run the test suite and examples with Valgrind to check for memory leaks'
@@ -449,4 +493,4 @@ help:
 	@echo
 
 .PHONY: clean install install-jpm-git install-spork-git repl debug valgrind test \
-	valtest callgrind callgrind-test dist uninstall docs grammar format help compile-commands
+	valtest callgrind callgrind-test dist uninstall docs grammar format help compile-commands janetc test-janetc

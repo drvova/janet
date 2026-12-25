@@ -1161,6 +1161,12 @@ struct JanetSymbolMap {
     const uint8_t *symbol;
 };
 
+/* A function that janetc translated to C. Runs the current frame of the fiber, which belongs
+ * to func, from pc on. Uses the same stack frames as the interpreter. Returns 0 if the
+ * interpreter has to run the instruction at the pc stored in the current frame, and 1 to go
+ * on with the current frame, which can be a different one. */
+typedef int (*JanetNativeCode)(JanetFiber *fiber, JanetFunction *func, uint32_t *pc);
+
 /* A function definition. Contains information needed to instantiate closures. */
 struct JanetFuncDef {
     JanetGCObject gc;
@@ -1193,6 +1199,7 @@ struct JanetFuncDef {
     uint32_t unloaded; /* For functions of the core library that have not been used yet. All arrays,
                         * their lengths, name and source are only set once this is 0. */
     const void *machine_entry; /* Start of the active machine code, or NULL to interpret the function */
+    JanetNativeCode native; /* Compiled ahead of time by janetc, or NULL */
 };
 
 /* A function environment */

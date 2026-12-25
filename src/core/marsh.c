@@ -1770,6 +1770,17 @@ Janet janet_unmarshal(
     int flags,
     JanetTable *reg,
     const uint8_t **next) {
+    return janet_unmarshal_defs(bytes, len, flags, reg, next, NULL, NULL);
+}
+
+Janet janet_unmarshal_defs(
+    const uint8_t *bytes,
+    size_t len,
+    int flags,
+    JanetTable *reg,
+    const uint8_t **next,
+    JanetFuncDef ***defs,
+    int32_t *def_count) {
     UnmarshalState st;
     st.start = bytes;
     st.end = bytes + len;
@@ -1782,6 +1793,10 @@ Janet janet_unmarshal(
     Janet out;
     const uint8_t *nextbytes = unmarshal_one(&st, bytes, &out, flags);
     if (next) *next = nextbytes;
+    if (defs) {
+        *def_count = janet_v_count(st.lookup_defs);
+        *defs = janet_v_flatten(st.lookup_defs);
+    }
     janet_v_free(st.lookup_defs);
     janet_v_free(st.lookup_envs);
     janet_v_free(st.lookup);

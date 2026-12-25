@@ -348,6 +348,10 @@ void janet_lib_marsh(JanetTable *env);
  * gets a definition from a function value and reads more of it has to load it first. */
 Janet janet_unmarshal_core(const uint8_t *image, size_t size, JanetTable *reg);
 void janet_funcdef_load_body(JanetFuncDef *def);
+/* As janet_unmarshal, but also gives all function definitions in the order of the image.
+ * Free the array with janet_free. */
+Janet janet_unmarshal_defs(const uint8_t *bytes, size_t len, int flags, JanetTable *reg,
+                           const uint8_t **next, JanetFuncDef ***defs, int32_t *def_count);
 #define janet_funcdef_load(def) do { if ((def)->unloaded) janet_funcdef_load_body(def); } while (0)
 void janet_lib_parse(JanetTable *env);
 #ifdef JANET_ASSEMBLER

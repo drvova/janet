@@ -101,6 +101,15 @@
 #define vm_pcnext() pc++; vm_next()
 #define vm_checkgc_pcnext() maybe_collect(); vm_pcnext()
 
+/* Continue with what janetc compiled if the current function comes from there */
+#define vm_enter_native() do { \
+    if (func->def->native) { \
+        vm_commit(); \
+        vm_run_native(fiber); \
+        vm_restore(); \
+    } \
+} while (0)
+
 /* Continue in machine code if the current function has some */
 #ifdef JANET_CODEGEN
 #define vm_enter_compiled() do { \
@@ -109,6 +118,7 @@
         fiber = janet_vm.fiber; \
         vm_restore(); \
     } \
+    vm_enter_native(); \
 } while (0)
 #define vm_auto_compile(func) do { \
     if (janet_vm.codegen_auto && !(func)->def->machine_code) janet_codegen_used((func)->def); \
@@ -120,7 +130,7 @@
     } \
 } while (0)
 #else
-#define vm_enter_compiled()
+#define vm_enter_compiled() vm_enter_native()
 #define vm_auto_compile(func)
 #define vm_auto_compile_loop()
 #endif
@@ -669,6 +679,14 @@ static int vm_switch_back(JanetSignal sig) {
     return 0;
 }
 
+/* Run functions from janetc until the interpreter has to go on at the pc of the current frame */
+static void vm_run_native(JanetFiber *fiber) {
+    JanetStackFrame *frame;
+    do {
+        frame = janet_fiber_frame(fiber);
+    } while (frame->func->def->native && frame->func->def->native(fiber, frame->func, frame->pc));
+}
+
 /* Interpreter main loop */
 static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
 
@@ -983,6 +1001,10 @@ static JanetSignal run_vm(JanetFiber *fiber, Janet in) {
         vm_enter_compiled();
     }
 #endif
+    if (func->def->native) {
+        fiber->flags &= ~JANET_FIBER_FLAG_MASK;
+        vm_enter_native();
+    }
 
     uint8_t first_opcode = *pc & ((fiber->flags & JANET_FIBER_BREAKPOINT) ? 0x7F : 0xFF);
 
@@ -1221,7 +1243,9 @@ switched:
             Janet temp = janet_next_impl(ds, key, 1);
             vm_restore();
             stack[A] = temp;
-            vm_pcnext();
+            pc++;
+            vm_enter_compiled();
+            vm_next();
         }
     }
 
@@ -1559,8 +1583,6 @@ switched:
     VM_END()
 }
 
-#ifdef JANET_CODEGEN
-
 /* Instructions for compiled code. These reuse the interpreter templates, but
  * return to compiled code instead of dispatching the next instruction. */
 #undef vm_next
@@ -1724,22 +1746,6 @@ const JanetVMOp janet_vm_ops[JOP_INSTRUCTION_COUNT] = {
     [JOP_MAKE_BRACKET_TUPLE] = op_make
 };
 
-/* Leave the instruction at pc to the interpreter */
-static void *vm_op_interpret(JanetFiber *fiber, uint32_t *pc) {
-    janet_fiber_frame(fiber)->pc = pc;
-    return janet_vm.codegen_exit;
-}
-
-/* Finish a call instruction in the current frame, with its value */
-static void *vm_op_finish_call(JanetFiber *fiber, Janet value) {
-    Janet *stack = fiber->data + fiber->frame;
-    uint32_t *pc = janet_stack_frame(stack)->pc;
-    stack[A] = value;
-    janet_stack_frame(stack)->pc = pc + 1;
-    maybe_collect();
-    return janet_codegen_continue(fiber);
-}
-
 static int vm_op_must_suspend(void) {
 #ifdef JANET_NO_INTERPRETER_INTERRUPT
     return 0;
@@ -1748,8 +1754,17 @@ static int vm_op_must_suspend(void) {
 #endif
 }
 
+/* Finish a call instruction in the current frame, with its value */
+static void vm_op_store_result(JanetFiber *fiber, Janet value) {
+    Janet *stack = fiber->data + fiber->frame;
+    uint32_t *pc = janet_stack_frame(stack)->pc;
+    stack[A] = value;
+    janet_stack_frame(stack)->pc = pc + 1;
+    maybe_collect();
+}
+
 /* Shared by calls and tail calls once the callee is known to be a function */
-static void *vm_op_enter_function(JanetFiber *fiber, uint32_t *pc, Janet callee, int tail) {
+static void vm_op_push_function(JanetFiber *fiber, uint32_t *pc, Janet callee, int tail) {
     JanetFunction *func = janet_unwrap_function(callee);
     if (func->gc.flags & JANET_FUNCFLAG_TRACE) {
         vm_do_trace(func, fiber->stacktop - fiber->stackstart, fiber->data + fiber->stackstart);
@@ -1762,7 +1777,6 @@ static void *vm_op_enter_function(JanetFiber *fiber, uint32_t *pc, Janet callee,
     }
     maybe_collect();
     vm_auto_compile(func);
-    return janet_codegen_continue(fiber);
 }
 
 /* Call something that is not a Janet function */
@@ -1775,32 +1789,79 @@ static Janet vm_op_call_native(JanetFiber *fiber, Janet callee) {
     return ret;
 }
 
-void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc) {
-    if (vm_op_must_suspend()) return vm_op_interpret(fiber, pc);
-    Janet *stack = fiber->data + fiber->frame;
-    Janet callee = stack[E];
-    vm_commit();
+/* The callee of a call instruction, after the checks that come before every call */
+static Janet vm_op_callee(JanetFiber *fiber, uint32_t *pc, Janet callee) {
+    janet_fiber_frame(fiber)->pc = pc;
     if (fiber->stacktop > fiber->maxstack) janet_panic("stack overflow");
-    if (janet_checktype(callee, JANET_KEYWORD)) callee = resolve_method(callee, fiber);
-    if (janet_checktype(callee, JANET_FUNCTION)) return vm_op_enter_function(fiber, pc, callee, 0);
-    return vm_op_finish_call(fiber, vm_op_call_native(fiber, callee));
+    return janet_checktype(callee, JANET_KEYWORD) ? resolve_method(callee, fiber) : callee;
 }
 
-void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc) {
+JanetNativeResult janet_vm_native_call(JanetFiber *fiber, uint32_t *pc) {
+    janet_fiber_frame(fiber)->pc = pc;
+    if (vm_op_must_suspend()) return JANET_NATIVE_INTERPRET;
+    Janet callee = vm_op_callee(fiber, pc, (fiber->data + fiber->frame)[E]);
+    if (janet_checktype(callee, JANET_FUNCTION)) {
+        vm_op_push_function(fiber, pc, callee, 0);
+        return JANET_NATIVE_SWITCH;
+    }
+    vm_op_store_result(fiber, vm_op_call_native(fiber, callee));
+    /* It might have set a breakpoint in the calling function */
+    return janet_fiber_frame(fiber)->func->def->native ? JANET_NATIVE_NEXT : JANET_NATIVE_INTERPRET;
+}
+
+JanetNativeResult janet_vm_native_tailcall(JanetFiber *fiber, uint32_t *pc) {
     Janet *stack = fiber->data + fiber->frame;
     Janet callee = stack[D];
+    janet_stack_frame(stack)->pc = pc;
     /* Only the interpreter can return from an entrance frame */
     if (vm_op_must_suspend() ||
             (!janet_checktype(callee, JANET_FUNCTION) &&
              (janet_stack_frame(stack)->flags & JANET_STACKFRAME_ENTRANCE)))
-        return vm_op_interpret(fiber, pc);
-    vm_commit();
-    if (fiber->stacktop > fiber->maxstack) janet_panic("stack overflow");
-    if (janet_checktype(callee, JANET_KEYWORD)) callee = resolve_method(callee, fiber);
-    if (janet_checktype(callee, JANET_FUNCTION)) return vm_op_enter_function(fiber, pc, callee, 1);
-    Janet ret = vm_op_call_native(fiber, callee);
+        return JANET_NATIVE_INTERPRET;
+    callee = vm_op_callee(fiber, pc, callee);
+    if (janet_checktype(callee, JANET_FUNCTION)) {
+        vm_op_push_function(fiber, pc, callee, 1);
+    } else {
+        Janet ret = vm_op_call_native(fiber, callee);
+        janet_fiber_popframe(fiber);
+        vm_op_store_result(fiber, ret);
+    }
+    return JANET_NATIVE_SWITCH;
+}
+
+JanetNativeResult janet_vm_native_return(JanetFiber *fiber, uint32_t *pc, Janet value) {
+    JanetStackFrame *frame = janet_fiber_frame(fiber);
+    if (frame->flags & JANET_STACKFRAME_ENTRANCE) {
+        frame->pc = pc;
+        return JANET_NATIVE_INTERPRET;
+    }
     janet_fiber_popframe(fiber);
-    return vm_op_finish_call(fiber, ret);
+    vm_op_store_result(fiber, value);
+    return JANET_NATIVE_SWITCH;
+}
+
+#ifdef JANET_CODEGEN
+
+/* Leave the instruction at pc to the interpreter */
+static void *vm_op_interpret(JanetFiber *fiber, uint32_t *pc) {
+    janet_fiber_frame(fiber)->pc = pc;
+    return janet_vm.codegen_exit;
+}
+
+void *janet_vm_op_call(JanetFiber *fiber, uint32_t *pc) {
+    if (vm_op_must_suspend()) return vm_op_interpret(fiber, pc);
+    Janet callee = vm_op_callee(fiber, pc, (fiber->data + fiber->frame)[E]);
+    if (janet_checktype(callee, JANET_FUNCTION)) {
+        vm_op_push_function(fiber, pc, callee, 0);
+    } else {
+        vm_op_store_result(fiber, vm_op_call_native(fiber, callee));
+    }
+    return janet_codegen_continue(fiber);
+}
+
+void *janet_vm_op_tailcall(JanetFiber *fiber, uint32_t *pc) {
+    if (janet_vm_native_tailcall(fiber, pc) == JANET_NATIVE_INTERPRET) return janet_vm.codegen_exit;
+    return janet_codegen_continue(fiber);
 }
 
 void *janet_vm_op_collect(JanetFiber *fiber, uint32_t *pc) {
@@ -1910,6 +1971,7 @@ JanetSignal janet_step(JanetFiber *fiber, Janet in, Janet *out) {
 
     /* Breakpoints only work in the interpreter */
     JanetFunction *func = janet_fiber_frame(fiber)->func;
+    if (func) func->def->native = NULL;
     int code_active = func && func->def->machine_entry;
     if (code_active) {
         janet_codegen_set_active(func->def, 0);

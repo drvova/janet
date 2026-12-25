@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
   Loops are specialized for numbers, which are kept in registers, and use integers as indices without
   checking them again. Pointers to the arrays that a loop uses most are kept in registers, too.
   Patterns from `peg/compile` can be compiled as well.
+- Add `janetc`, a compiler from Janet programs to standalone executables of machine code by way of C, so that
+  it is not limited to x86-64. It is written in OCaml, and built by `make janetc`. See `janetc/README.md`.
 - Start faster by loading functions of the core library when they are first used. C code that reads the
   definition of a function from the core library finds it empty until then, see `JanetFuncDef`.
 - Exit faster. The `janet` program and `os/exit` still run the finalizers of all abstract values, but leave

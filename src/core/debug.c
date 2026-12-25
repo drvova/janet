@@ -41,6 +41,7 @@ void janet_debug_break(JanetFuncDef *def, int32_t pc) {
     if (pc >= def->bytecode_length || pc < 0)
         janet_panic("invalid bytecode offset");
     janet_codegen_set_active(def, 0);
+    def->native = NULL; /* Has no breakpoints */
     def->bytecode[pc] |= 0x80;
 }
 
